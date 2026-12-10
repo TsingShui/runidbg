@@ -366,13 +366,14 @@ impl TimeTravelPlayer {
             id
         };
 
-        let res = {
+        let (res, unhandled_intr) = {
             let uc = self.emu.try_uc_mut().expect("Unicorn backend");
             {
-                let tracer = &mut uc.get_data_mut().tracer;
-                tracer.clear_pending_fast_block();
-                tracer.mark_regs_dirty();
-                tracer.invalidate_insn_cache();
+                let d = uc.get_data_mut();
+                d.vfs.unhandled_intr = None;
+                d.tracer.clear_pending_fast_block();
+                d.tracer.mark_regs_dirty();
+                d.tracer.invalidate_insn_cache();
             }
             let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
             let handle = uc.get_handle();
@@ -384,12 +385,20 @@ impl TimeTravelPlayer {
             let _ = uc.remove_hook(hook_id);
             let d = uc.get_data_mut();
             d.tt_stopped_at_pc = false;
-            let is_fault = r.is_err() && !stopped_by_hook.load(Ordering::Relaxed);
+            let unhandled = d.vfs.unhandled_intr.take();
+            let is_fault =
+                (r.is_err() && !stopped_by_hook.load(Ordering::Relaxed)) || unhandled.is_some();
             d.tracer.flush_pending_at_emu_exit(handle, is_fault);
             d.tracer.mark_regs_dirty();
-            r
+            (r, unhandled)
         };
         self.cur_insn = self.bus.cur_insn();
+        if let Some((intno, fault_pc)) = unhandled_intr {
+            return Err(EmuError::Backend(format!(
+                "时间旅行块级重放未处理异常 @ insn={} (target={stop_insn}): UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x}",
+                self.cur_insn
+            )));
+        }
         if let Err(err) = res {
             if !stopped_by_hook.load(Ordering::Relaxed) {
                 return Err(EmuError::Backend(format!(
@@ -436,25 +445,34 @@ impl TimeTravelPlayer {
             return Err(err);
         }
 
-        let res = {
+        let (res, unhandled_intr) = {
             let uc = self.emu.try_uc_mut().expect("Unicorn backend");
             {
-                let tracer = &mut uc.get_data_mut().tracer;
-                tracer.clear_pending_fast_block();
-                tracer.mark_regs_dirty();
-                tracer.invalidate_insn_cache();
+                let d = uc.get_data_mut();
+                d.vfs.unhandled_intr = None;
+                d.tracer.clear_pending_fast_block();
+                d.tracer.mark_regs_dirty();
+                d.tracer.invalidate_insn_cache();
             }
             let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
             let handle = uc.get_handle();
             let _ = uc.remove_hook(hook_id);
             let d = uc.get_data_mut();
             d.tt_stopped_at_pc = false;
-            let is_fault = r.is_err() && !stopped_by_hook.load(Ordering::Relaxed);
+            let unhandled = d.vfs.unhandled_intr.take();
+            let is_fault =
+                (r.is_err() && !stopped_by_hook.load(Ordering::Relaxed)) || unhandled.is_some();
             d.tracer.flush_pending_at_emu_exit(handle, is_fault);
             d.tracer.mark_regs_dirty();
-            r
+            (r, unhandled)
         };
         self.cur_insn = self.bus.cur_insn();
+        if let Some((intno, fault_pc)) = unhandled_intr {
+            return Err(EmuError::Backend(format!(
+                "时间旅行重放未处理异常 @ insn={} (target={stop_insn}): UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x}",
+                self.cur_insn
+            )));
+        }
         if let Err(err) = res {
             if !stopped_by_hook.load(Ordering::Relaxed) {
                 return Err(EmuError::Backend(format!(
@@ -859,13 +877,14 @@ impl TimeTravelPlayer {
                 return Err(err);
             }
 
-            let res = {
+            let (res, unhandled_intr) = {
                 let uc = self.emu.try_uc_mut().expect("Unicorn backend");
                 {
-                    let tracer = &mut uc.get_data_mut().tracer;
-                    tracer.clear_pending_fast_block();
-                    tracer.mark_regs_dirty();
-                    tracer.invalidate_insn_cache();
+                    let d = uc.get_data_mut();
+                    d.vfs.unhandled_intr = None;
+                    d.tracer.clear_pending_fast_block();
+                    d.tracer.mark_regs_dirty();
+                    d.tracer.invalidate_insn_cache();
                 }
                 let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
                 let handle = uc.get_handle();
@@ -875,12 +894,20 @@ impl TimeTravelPlayer {
                 }
                 let d = uc.get_data_mut();
                 d.tt_stopped_at_pc = false;
-                let is_fault = r.is_err() && !stopped_by_hook.load(Ordering::Relaxed);
+                let unhandled = d.vfs.unhandled_intr.take();
+                let is_fault = (r.is_err() && !stopped_by_hook.load(Ordering::Relaxed))
+                    || unhandled.is_some();
                 d.tracer.flush_pending_at_emu_exit(handle, is_fault);
                 d.tracer.mark_regs_dirty();
-                r
+                (r, unhandled)
             };
             self.cur_insn = self.bus.cur_insn();
+            if let Some((intno, fault_pc)) = unhandled_intr {
+                return Err(EmuError::Backend(format!(
+                    "时间旅行窗口扫描未处理异常 @ insn={} ([{win_start}, {win_end})): UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x}",
+                    self.cur_insn
+                )));
+            }
             if let Err(err) = res {
                 if !stopped_by_hook.load(Ordering::Relaxed) {
                     return Err(EmuError::Backend(format!(
@@ -1035,7 +1062,7 @@ impl TimeTravelPlayer {
         Ok(kf_count)
     }
 
-    /// 格式化当前 PC 附近的模块+偏移与寄存器摘要（供 MCP / GDB monitor / Web UI 使用）
+    /// 格式化当前 PC 附近的模块+偏移与寄存器摘要（供 MCP / GDB monitor 使用）
     pub fn describe_location(&self, pc: u64) -> String {
         for m in self.emu.linker().all_modules() {
             if pc >= m.base_addr && pc < m.base_addr.saturating_add(m.image_size) {
@@ -1045,7 +1072,7 @@ impl TimeTravelPlayer {
         format!("0x{pc:016x}")
     }
 
-    /// 按固定顺序读取全部 31 个 GPR + SP + PC + NZCV + TPIDR_EL0（供 JS / MCP / Web UI 确定性输出）
+    /// 按固定顺序读取全部 31 个 GPR + SP + PC + NZCV + TPIDR_EL0（供 JS / MCP 确定性输出）
     pub fn snapshot_regs_ordered(&self) -> EmuResult<Vec<(String, u64)>> {
         let g = capture_generic_context(self.emu.cpu())?;
         let mut out = Vec::with_capacity(35);

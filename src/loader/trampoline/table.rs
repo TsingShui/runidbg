@@ -7,7 +7,7 @@ use crate::error::EmuResult;
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
 
 use super::builtin::{
-    HleBuiltin, ARM64_RET_INSN, HLE_DATA_BASE, HLE_DATA_SIZE, TRAMPOLINE_BASE, TRAMPOLINE_SIZE,
+    HleBuiltin, ARM64_RET_INSN, HLE_DATA_BASE, HLE_DATA_SIZE, TRAMPOLINE_BASE,
 };
 use super::hle_helpers::{build_bionic_ctype_table, write_bionic_file_struct};
 use super::zlib::ZlibStreamState;
@@ -777,9 +777,11 @@ impl TrampolineTable {
         mem: &MemoryManager,
         state: TrampolineTapeState,
     ) -> EmuResult<()> {
-        if (state.slot_names.len() as u64).saturating_mul(4) > TRAMPOLINE_SIZE {
+        if (state.slot_names.len() as u64).saturating_mul(4)
+            > (PTHREAD_ONCE_STUB_ADDR - TRAMPOLINE_BASE)
+        {
             return Err(crate::error::EmuError::Backend(format!(
-                "磁带 HLE 跳板槽位数量超界: {}",
+                "磁带 HLE 跳板槽位数量超界（不得覆盖内置回调桩区）: {}",
                 state.slot_names.len()
             )));
         }

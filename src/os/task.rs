@@ -322,17 +322,37 @@ impl ThreadManager {
 
     /// 注册一个协作式工作线程（独立栈池与 TLS 槽位由外层在首次切换前按需映射）
     pub fn register_worker(&mut self, entry_pc: u64, arg_x0: u64) -> u64 {
+        const MAX_WORKER_VA: u64 = 0x0001_0000_0000_0000;
         let tid = self.next_tid;
-        self.next_tid += 1;
+        self.next_tid = self.next_tid.saturating_add(1);
         if entry_pc == 0 {
             return tid;
         }
         let slot = self.next_slot;
-        self.next_slot += 1;
+        let Some(stack_base) = slot
+            .checked_mul(WORKER_STACK_SIZE)
+            .and_then(|off| WORKER_STACK_POOL_BASE.checked_add(off))
+        else {
+            return 0;
+        };
+        let Some(stack_end) = stack_base.checked_add(WORKER_STACK_SIZE) else {
+            return 0;
+        };
+        let Some(tls_base) = slot
+            .checked_mul(WORKER_TLS_SIZE)
+            .and_then(|off| WORKER_TLS_POOL_BASE.checked_add(off))
+        else {
+            return 0;
+        };
+        let Some(tls_end) = tls_base.checked_add(WORKER_TLS_SIZE) else {
+            return 0;
+        };
+        if stack_end > MAX_WORKER_VA || tls_end > MAX_WORKER_VA {
+            return 0;
+        }
+        self.next_slot = self.next_slot.saturating_add(1);
 
-        let stack_base = WORKER_STACK_POOL_BASE + slot * WORKER_STACK_SIZE;
-        let stack_top = (stack_base + WORKER_STACK_SIZE - 0x100) & !0xFu64;
-        let tls_base = WORKER_TLS_POOL_BASE + slot * WORKER_TLS_SIZE;
+        let stack_top = (stack_end - 0x100) & !0xFu64;
         let errno_addr = tls_base + 0x2000;
 
         self.threads.insert(
@@ -511,6 +531,19 @@ impl ThreadManager {
     }
 
     pub fn mutex_try_acquire(&mut self, addr: u64, tid: u64) -> MutexAcquireResult {
+        self.mutex_try_acquire_with_mode(addr, tid, false)
+    }
+
+    pub fn mutex_try_acquire_trylock(&mut self, addr: u64, tid: u64) -> MutexAcquireResult {
+        self.mutex_try_acquire_with_mode(addr, tid, true)
+    }
+
+    fn mutex_try_acquire_with_mode(
+        &mut self,
+        addr: u64,
+        tid: u64,
+        is_trylock: bool,
+    ) -> MutexAcquireResult {
         if addr == 0 {
             return MutexAcquireResult::Acquired;
         }
@@ -521,14 +554,15 @@ impl ThreadManager {
                 m.lock_count = 1;
                 MutexAcquireResult::Acquired
             }
-            Some(owner) if owner == tid => {
-                if m.mutex_type == PTHREAD_MUTEX_ERRORCHECK {
-                    MutexAcquireResult::Deadlock
-                } else {
+            Some(owner) if owner == tid => match m.mutex_type {
+                PTHREAD_MUTEX_RECURSIVE => {
                     m.lock_count = m.lock_count.saturating_add(1);
                     MutexAcquireResult::Acquired
                 }
-            }
+                PTHREAD_MUTEX_ERRORCHECK => MutexAcquireResult::Deadlock,
+                _ if is_trylock => MutexAcquireResult::Busy,
+                _ => MutexAcquireResult::Acquired,
+            },
             Some(_) => MutexAcquireResult::Busy,
         }
     }
@@ -793,8 +827,19 @@ impl ThreadManager {
         max_wake: usize,
         max_requeue: usize,
     ) -> usize {
+        let (woken, requeued) = self.futex_requeue_counts(uaddr, uaddr2, max_wake, max_requeue);
+        woken + requeued
+    }
+
+    pub fn futex_requeue_counts(
+        &mut self,
+        uaddr: u64,
+        uaddr2: u64,
+        max_wake: usize,
+        max_requeue: usize,
+    ) -> (usize, usize) {
         let Some(mut q) = self.futex_waiters.remove(&uaddr) else {
-            return 0;
+            return (0, 0);
         };
         let mut woken = Vec::new();
         let mut requeued = Vec::new();
@@ -842,7 +887,7 @@ impl ThreadManager {
                 }
             }
         }
-        woken.len() + requeued.len()
+        (woken.len(), requeued.len())
     }
 
     // ========================================================================
@@ -1786,5 +1831,81 @@ impl ThreadManager {
         self.pthread_keys.clear();
         self.pthread_key_destructors.clear();
         self.pending_yield = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mutex_self_trylock_and_lock_abi() {
+        let mut tm = ThreadManager::new();
+        let m_normal = 0x1000u64;
+        let m_rec = 0x2000u64;
+        let m_err = 0x3000u64;
+        let attr_rec = 0x4000u64;
+        let attr_err = 0x4100u64;
+
+        tm.mutex_init(m_normal, 0);
+        tm.mutexattr_settype(attr_rec, PTHREAD_MUTEX_RECURSIVE);
+        tm.mutex_init(m_rec, attr_rec);
+        tm.mutexattr_settype(attr_err, PTHREAD_MUTEX_ERRORCHECK);
+        tm.mutex_init(m_err, attr_err);
+
+        // NORMAL: self-trylock -> Busy (no lock_count bump), single unlock frees mutex
+        assert_eq!(tm.mutex_try_acquire(m_normal, MAIN_THREAD_TID), MutexAcquireResult::Acquired);
+        assert_eq!(
+            tm.mutex_try_acquire_trylock(m_normal, MAIN_THREAD_TID),
+            MutexAcquireResult::Busy
+        );
+        assert_eq!(tm.mutex_unlock(m_normal, MAIN_THREAD_TID), 0);
+        assert_eq!(
+            tm.mutex_try_acquire_trylock(m_normal, 0x1001),
+            MutexAcquireResult::Acquired
+        );
+
+        // RECURSIVE: self-trylock increments lock_count, requires matching unlocks
+        assert_eq!(tm.mutex_try_acquire(m_rec, MAIN_THREAD_TID), MutexAcquireResult::Acquired);
+        assert_eq!(
+            tm.mutex_try_acquire_trylock(m_rec, MAIN_THREAD_TID),
+            MutexAcquireResult::Acquired
+        );
+        assert_eq!(tm.mutex_unlock(m_rec, MAIN_THREAD_TID), 0);
+        assert_eq!(tm.mutex_try_acquire_trylock(m_rec, 0x1001), MutexAcquireResult::Busy);
+        assert_eq!(tm.mutex_unlock(m_rec, MAIN_THREAD_TID), 0);
+        assert_eq!(tm.mutex_try_acquire_trylock(m_rec, 0x1001), MutexAcquireResult::Acquired);
+
+        // ERRORCHECK: self-lock and self-trylock return Deadlock
+        assert_eq!(tm.mutex_try_acquire(m_err, MAIN_THREAD_TID), MutexAcquireResult::Acquired);
+        assert_eq!(tm.mutex_try_acquire(m_err, MAIN_THREAD_TID), MutexAcquireResult::Deadlock);
+        assert_eq!(
+            tm.mutex_try_acquire_trylock(m_err, MAIN_THREAD_TID),
+            MutexAcquireResult::Deadlock
+        );
+    }
+
+    #[test]
+    fn test_futex_requeue_counts_and_worker_slot_bounds() {
+        let mut tm = ThreadManager::new();
+        let w1 = tm.register_worker(0x4000_0000, 1);
+        let w2 = tm.register_worker(0x4000_0000, 2);
+        let w3 = tm.register_worker(0x4000_0000, 3);
+        assert!(w1 != 0 && w2 != 0 && w3 != 0);
+
+        let u1 = 0x5000_0000;
+        let u2 = 0x5000_0004;
+        tm.enqueue_futex_waiter(u1, u32::MAX, 1, w1, None);
+        tm.enqueue_futex_waiter(u1, u32::MAX, 1, w2, None);
+        tm.enqueue_futex_waiter(u1, u32::MAX, 1, w3, None);
+
+        let (woken, requeued) = tm.futex_requeue_counts(u1, u2, 1, 1);
+        assert_eq!((woken, requeued), (1, 1));
+        assert_eq!(tm.futex_wake(u2, 10, u32::MAX), 1);
+        assert_eq!(tm.futex_wake(u1, 10, u32::MAX), 1);
+
+        // Overflowing next_slot must fail cleanly with tid == 0
+        tm.next_slot = u64::MAX / WORKER_STACK_SIZE + 1;
+        assert_eq!(tm.register_worker(0x4000_0000, 0), 0);
     }
 }

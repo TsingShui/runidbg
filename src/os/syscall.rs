@@ -1038,6 +1038,9 @@ where
                 }
                 // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
                 1 | 10 => {
+                    if (val as i32) < 0 {
+                        return EINVAL;
+                    }
                     let bitset = if op == 10 { args[5] as u32 } else { u32::MAX };
                     if op == 10 && bitset == 0 {
                         return EINVAL;
@@ -1047,6 +1050,11 @@ where
                 }
                 // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4)
                 3 | 4 => {
+                    let nr_wake_i32 = val as i32;
+                    let nr_requeue_u32 = args[3] as u32;
+                    if nr_wake_i32 < 0 || (nr_requeue_u32 as i32) < 0 {
+                        return EINVAL;
+                    }
                     if op == 4 {
                         let mut cur = [0u8; 4];
                         if uaddr == 0 || uc.mem_read(uaddr, &mut cur).is_err() {
@@ -1056,11 +1064,17 @@ where
                             return -11; // -EAGAIN
                         }
                     }
-                    let max_wake = val as usize;
-                    let max_requeue = args[3] as usize;
+                    let max_wake = nr_wake_i32 as usize;
+                    let max_requeue = nr_requeue_u32 as usize;
                     let uaddr2 = args[4];
                     let (_, _, threads) = get_state(uc.get_data_mut());
-                    threads.futex_requeue(uaddr, uaddr2, max_wake, max_requeue) as i64
+                    let (woken, requeued) =
+                        threads.futex_requeue_counts(uaddr, uaddr2, max_wake, max_requeue);
+                    if op == 3 {
+                        woken as i64
+                    } else {
+                        (woken + requeued) as i64
+                    }
                 }
                 _ => 0,
             }
@@ -1194,14 +1208,29 @@ where
                 .saturating_mul(1_000_000_000)
                 .saturating_add(nsec as u64);
             let abs_time = (flags & 1) != 0;
-            {
+            let delta_ns = {
                 let (_, vfs, _) = get_state(uc.get_data_mut());
-                if let Err(e) = vfs.clock_nanosleep(clk_id, abs_time, req_ns) {
-                    return e;
+                match vfs.clock_nanosleep_delta_ns(clk_id, abs_time, req_ns) {
+                    Ok(d) => d,
+                    Err(e) => return e,
                 }
-            }
+            };
             if !abs_time && rem_addr != 0 && rem_addr != req_addr {
                 let _ = uc.mem_write(rem_addr, &[0u8; 16]);
+            }
+            if delta_ns > 0 {
+                let (_, vfs, threads) = get_state(uc.get_data_mut());
+                let cur_tid = threads.current_tid;
+                if threads.in_scheduler_loop && threads.has_other_live_threads(cur_tid) {
+                    let wake_ns = vfs.clock_nanos().saturating_add(delta_ns);
+                    threads.pending_yield = Some(ThreadYieldRequest::YieldNow {
+                        resume_ret: 0,
+                        wake_ns: Some(wake_ns),
+                        from_syscall: true,
+                    });
+                } else {
+                    vfs.advance_clock_nanos(delta_ns);
+                }
             }
             0
         }
@@ -1278,5 +1307,122 @@ where
             tracing::warn!(target: "runidbg::syscall", nr, x0 = format_args!("0x{:x}", args[0]), "未实现的 ARM64 Syscall");
             ENOSYS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emulator::AndroidEmulatorBuilder;
+    use crate::os::MAIN_THREAD_TID;
+
+    #[test]
+    fn test_sys_futex_negative_counts_val2_truncation_and_op3_vs_op4() {
+        let mut emu = AndroidEmulatorBuilder::new().build().unwrap();
+        let uaddr1 = crate::cpu::STACK_BASE + 0x1000;
+        let uaddr2 = uaddr1 + 8;
+
+        let (w1, w2) = {
+            let uc = emu.try_uc_mut().unwrap();
+            uc.mem_write(uaddr1, &42u32.to_le_bytes()).unwrap();
+            let tm = &mut uc.get_data_mut().trampolines.threads;
+            let w1 = tm.register_worker(0x4000_0000, 1);
+            let w2 = tm.register_worker(0x4000_0000, 2);
+            tm.enqueue_futex_waiter(uaddr1, u32::MAX, 1, w1, None);
+            tm.enqueue_futex_waiter(uaddr1, u32::MAX, 1, w2, None);
+            (w1, w2)
+        };
+        assert!(w1 != 0 && w2 != 0);
+
+        let uc = emu.try_uc_mut().unwrap();
+        // FUTEX_WAKE with negative val (-1) -> -EINVAL (-22)
+        let rc_wake_neg = dispatch_syscall(
+            uc,
+            SYS_FUTEX,
+            [uaddr1, 128 | 1, (-1i32 as u32) as u64, 0, 0, 0],
+            &mut |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
+        );
+        assert_eq!(rc_wake_neg, EINVAL);
+
+        // FUTEX_REQUEUE with negative val or negative low-32 val2 -> -EINVAL
+        let rc_rq_neg1 = dispatch_syscall(
+            uc,
+            SYS_FUTEX,
+            [uaddr1, 128 | 3, (-1i32 as u32) as u64, 1, uaddr2, 0],
+            &mut |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
+        );
+        assert_eq!(rc_rq_neg1, EINVAL);
+        let rc_rq_neg2 = dispatch_syscall(
+            uc,
+            SYS_FUTEX,
+            [uaddr1, 128 | 3, 1, 0x0000_0001_FFFF_FFFF, uaddr2, 0],
+            &mut |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
+        );
+        assert_eq!(rc_rq_neg2, EINVAL);
+
+        // FUTEX_REQUEUE (op 3) with high bits set in val2 truncates to low 32 bits (1)
+        // and returns ONLY woken (1), not woken + requeued (2)
+        let rc_op3 = dispatch_syscall(
+            uc,
+            SYS_FUTEX,
+            [uaddr1, 128 | 3, 1, 0xFFFF_0000_0000_0001, uaddr2, 0],
+            &mut |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
+        );
+        assert_eq!(rc_op3, 1);
+
+        // Re-enqueue both on uaddr1 and test FUTEX_CMP_REQUEUE (op 4) returns woken + requeued (2)
+        {
+            let tm = &mut uc.get_data_mut().trampolines.threads;
+            let _ = tm.futex_wake(uaddr2, 10, u32::MAX);
+            tm.enqueue_futex_waiter(uaddr1, u32::MAX, 1, w1, None);
+            tm.enqueue_futex_waiter(uaddr1, u32::MAX, 1, w2, None);
+        }
+        let rc_op4 = dispatch_syscall(
+            uc,
+            SYS_FUTEX,
+            [uaddr1, 128 | 4, 1, 0x0000_0005_0000_0001, uaddr2, 42],
+            &mut |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
+        );
+        assert_eq!(rc_op4, 2);
+    }
+
+    #[test]
+    fn test_sys_clock_nanosleep_yields_cooperatively_in_multithreaded_mode() {
+        let mut emu = AndroidEmulatorBuilder::new().build().unwrap();
+        let req_addr = crate::cpu::STACK_BASE + 0x1000;
+        // Relative sleep: 5ms on CLOCK_MONOTONIC (clk_id = 1)
+        let mut ts = [0u8; 16];
+        ts[0..8].copy_from_slice(&0i64.to_le_bytes());
+        ts[8..16].copy_from_slice(&5_000_000i64.to_le_bytes());
+
+        let uc = emu.try_uc_mut().unwrap();
+        uc.mem_write(req_addr, &ts).unwrap();
+        let before_ns = uc.get_data().vfs.clock_nanos();
+        {
+            let tm = &mut uc.get_data_mut().trampolines.threads;
+            tm.ensure_main_thread(0x7000_0000, 0x707f_ff00, 0x6000_0000, 0x6000_0100);
+            tm.current_tid = MAIN_THREAD_TID;
+            tm.in_scheduler_loop = true;
+            let _ = tm.register_worker(0x4000_0000, 0);
+        }
+
+        let rc = dispatch_syscall(
+            uc,
+            SYS_CLOCK_NANOSLEEP,
+            [1, 0, req_addr, 0, 0, 0],
+            &mut |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
+        );
+        assert_eq!(rc, 0);
+        // Global clock must NOT have been fast-forwarded immediately
+        assert_eq!(uc.get_data().vfs.clock_nanos(), before_ns);
+        // Must emit cooperative YieldNow with wake_ns = before_ns + 5ms and from_syscall = true
+        assert_eq!(
+            uc.get_data().trampolines.threads.pending_yield,
+            Some(ThreadYieldRequest::YieldNow {
+                resume_ret: 0,
+                wake_ns: Some(before_ns + 5_000_000),
+                from_syscall: true,
+            })
+        );
     }
 }

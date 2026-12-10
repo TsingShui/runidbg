@@ -21,8 +21,6 @@ mod slice;
 mod types;
 
 pub(crate) use event_bus::EventLogBus;
-#[allow(unused_imports)]
-pub(crate) use jni_handlers::{RecordJniHandler, SharedJniHandlerSlot};
 pub use player::TimeTravelPlayer;
 pub(crate) use recorder::ActiveTimeTravelRecorder;
 pub use types::{

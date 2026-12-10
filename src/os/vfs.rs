@@ -335,6 +335,7 @@ impl VirtualFs {
         self.real_clock_advance_ns = snap.real_clock_advance_ns;
         self.boot_clock_explicit = snap.boot_clock_explicit;
         self.use_real_clock = snap.use_real_clock;
+        self.unhandled_intr = None;
     }
 
     pub(crate) fn export_tape_state(&self) -> VfsTapeState {
@@ -686,12 +687,13 @@ impl VirtualFs {
         }
     }
 
-    /// 统一实现 Linux `clock_nanosleep(clk_id, flags, req)` 语义：
-    /// - 仅支持 `CLOCK_REALTIME (0)`、`CLOCK_MONOTONIC (1)`、`CLOCK_PROCESS_CPUTIME_ID (2)`、`CLOCK_BOOTTIME (7)`、`CLOCK_REALTIME_ALARM (8)`、`CLOCK_BOOTTIME_ALARM (9)`、`CLOCK_TAI (11)`；
-    /// - `CLOCK_MONOTONIC_RAW (4)` / `CLOCK_REALTIME_COARSE (5)` / `CLOCK_MONOTONIC_COARSE (6)` 返回 `-EOPNOTSUPP (-95)`；
-    /// - `CLOCK_THREAD_CPUTIME_ID (3)` 及未知 `clk_id` 返回 `-EINVAL (-22)`；
-    /// - `abs_time == true` (`TIMER_ABSTIME`) 在对应 `clk_id` 的无截断 `i128` 域内计算差值并快进虚拟时钟。
-    pub fn clock_nanosleep(&mut self, clk_id: i32, abs_time: bool, req_ns: u64) -> Result<(), i64> {
+    /// 计算 Linux `clock_nanosleep(clk_id, flags, req)` 需要等待的相对纳秒时长（不推进虚拟时钟）
+    pub fn clock_nanosleep_delta_ns(
+        &self,
+        clk_id: i32,
+        abs_time: bool,
+        req_ns: u64,
+    ) -> Result<u64, i64> {
         self.validate_clock_nanosleep_id(clk_id)?;
         if abs_time {
             let base = i128::from(self.clock_nanos());
@@ -703,11 +705,24 @@ impl VirtualFs {
             };
             let diff = i128::from(req_ns) - cur_i128;
             if diff > 0 {
-                let delta = diff.min(i128::from(u64::MAX)) as u64;
-                self.advance_clock_nanos(delta);
+                Ok(diff.min(i128::from(u64::MAX)) as u64)
+            } else {
+                Ok(0)
             }
         } else {
-            self.advance_clock_nanos(req_ns);
+            Ok(req_ns)
+        }
+    }
+
+    /// 统一实现 Linux `clock_nanosleep(clk_id, flags, req)` 语义：
+    /// - 仅支持 `CLOCK_REALTIME (0)`、`CLOCK_MONOTONIC (1)`、`CLOCK_PROCESS_CPUTIME_ID (2)`、`CLOCK_BOOTTIME (7)`、`CLOCK_REALTIME_ALARM (8)`、`CLOCK_BOOTTIME_ALARM (9)`、`CLOCK_TAI (11)`；
+    /// - `CLOCK_MONOTONIC_RAW (4)` / `CLOCK_REALTIME_COARSE (5)` / `CLOCK_MONOTONIC_COARSE (6)` 返回 `-EOPNOTSUPP (-95)`；
+    /// - `CLOCK_THREAD_CPUTIME_ID (3)` 及未知 `clk_id` 返回 `-EINVAL (-22)`；
+    /// - `abs_time == true` (`TIMER_ABSTIME`) 在对应 `clk_id` 的无截断 `i128` 域内计算差值并快进虚拟时钟。
+    pub fn clock_nanosleep(&mut self, clk_id: i32, abs_time: bool, req_ns: u64) -> Result<(), i64> {
+        let delta = self.clock_nanosleep_delta_ns(clk_id, abs_time, req_ns)?;
+        if delta > 0 {
+            self.advance_clock_nanos(delta);
         }
         Ok(())
     }

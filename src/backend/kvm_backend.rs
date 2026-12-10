@@ -50,6 +50,7 @@ mod imp {
     const KVM_CREATE_VCPU: c_ulong = 0xAE41;
     const KVM_SET_USER_MEMORY_REGION: c_ulong = 0x4020_AE46;
     const KVM_RUN: c_ulong = 0xAE80;
+    const KVM_SET_SIGNAL_MASK: c_ulong = 0x4004_AE8B;
     const KVM_SET_GUEST_DEBUG: c_ulong = 0x4208_AE9B;
     const KVM_GET_ONE_REG: c_ulong = 0x4010_AEAB;
     const KVM_SET_ONE_REG: c_ulong = 0x4010_AEAC;
@@ -73,6 +74,7 @@ mod imp {
 
     const EINTR: c_int = 4;
     const SIGUSR1: c_int = 10;
+    const SIG_BLOCK: c_int = 0;
 
     const KVM_GUESTDBG_ENABLE: u32 = 0x0000_0001;
     const KVM_GUESTDBG_USE_SW_BP: u32 = 0x0001_0000;
@@ -153,12 +155,27 @@ mod imp {
         arch_pad: [u64; 64],
     }
 
+    /// Linux UAPI `struct kvm_signal_mask { __u32 len; __u8 sigset[0]; }`（内核固定 8 字节 sigset）
     #[repr(C)]
     #[allow(dead_code)]
+    struct KvmSignalMask {
+        len: u32,
+        sigset: [u8; 8],
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<KvmSignalMask>() == 12);
+        assert!(std::mem::offset_of!(KvmSignalMask, sigset) == 4);
+    };
+
+    #[repr(C)]
     struct SigSet {
         val: [c_ulong; 16],
     }
 
+    /// Linux AArch64 用户态 `struct sigaction` 布局：
+    /// glibc 与 musl（经 `libc` 及 `aarch64-unknown-linux-musl` `libc.a` `__libc_sigaction` 核验）
+    /// 均采用 `(sa_handler @ 0x00, sa_mask @ 0x08, sa_flags @ 0x88, sa_restorer @ 0x90)`。
     #[repr(C)]
     #[allow(dead_code)]
     struct SigAction {
@@ -167,6 +184,11 @@ mod imp {
         sa_flags: c_int,
         sa_restorer: Option<extern "C" fn()>,
     }
+
+    const _: () = {
+        assert!(std::mem::offset_of!(SigAction, sa_mask) == 0x08);
+        assert!(std::mem::offset_of!(SigAction, sa_flags) == 0x88);
+    };
 
     unsafe extern "C" {
         fn close(fd: c_int) -> c_int;
@@ -182,6 +204,7 @@ mod imp {
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
         fn sigemptyset(set: *mut SigSet) -> c_int;
         fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
+        fn pthread_sigmask(how: c_int, set: *const SigSet, oldset: *mut SigSet) -> c_int;
         fn pthread_self() -> c_ulong;
         fn pthread_kill(thread: c_ulong, sig: c_int) -> c_int;
     }
@@ -202,6 +225,27 @@ mod imp {
             let _ = sigemptyset(&mut sa.sa_mask);
             let _ = sigaction(SIGUSR1, &sa, ptr::null_mut());
         });
+    }
+
+    /// 配置 `KVM_SET_SIGNAL_MASK`：在 `KVM_RUN` 期间继承当前线程信号掩码并确保 `SIGUSR1` 未被屏蔽。
+    /// `KVM_SET_SIGNAL_MASK` 仅在进入 `KVM_RUN` 期间替换内核信号掩码，退出后自动恢复宿主线程原掩码，
+    /// 既防止宿主屏蔽 `SIGUSR1` 导致超时失效，又不污染宿主机正常信号屏蔽策略。
+    fn configure_vcpu_sigmask(vcpu_fd: c_int) -> EmuResult<()> {
+        let mut cur_mask = SigSet { val: [0; 16] };
+        let rc = unsafe { pthread_sigmask(SIG_BLOCK, ptr::null(), &mut cur_mask) };
+        let mut mask_u64 = if rc == 0 { cur_mask.val[0] } else { 0 };
+        mask_u64 &= !(1u64 << ((SIGUSR1 - 1) as u32));
+        let kvm_mask = KvmSignalMask {
+            len: 8,
+            sigset: mask_u64.to_ne_bytes(),
+        };
+        if unsafe { ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, &kvm_mask) } < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(EmuError::Backend(format!(
+                "KVM_SET_SIGNAL_MASK 失败: {err}"
+            )));
+        }
+        Ok(())
     }
 
     #[derive(Clone, Copy)]
@@ -495,6 +539,15 @@ mod imp {
             }
 
             ensure_sigusr1_handler();
+            if let Err(e) = configure_vcpu_sigmask(vcpu_fd) {
+                unsafe {
+                    munmap(run_ptr, run_size);
+                    close(vcpu_fd);
+                    close(vm_fd);
+                    close(kvm_fd);
+                }
+                return Err(e);
+            }
             let watchdog = match KvmWatchdog::new() {
                 Ok(w) => w,
                 Err(e) => {

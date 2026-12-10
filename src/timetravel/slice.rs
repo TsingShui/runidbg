@@ -144,11 +144,12 @@ impl TimeTravelPlayer {
                 }
 
                 stopped_by_hook.store(false, Ordering::Relaxed);
-                let res = {
+                let (res, unhandled_intr) = {
                     let uc = self.emu.try_uc_mut().expect("Unicorn backend");
                     {
                         let d = uc.get_data_mut();
                         d.tt_stopped_at_pc = false;
+                        d.vfs.unhandled_intr = None;
                         d.tracer.clear_pending_fast_block();
                         d.tracer.mark_regs_dirty();
                         d.tracer.invalidate_insn_cache();
@@ -157,12 +158,20 @@ impl TimeTravelPlayer {
                     let handle = uc.get_handle();
                     let d = uc.get_data_mut();
                     d.tt_stopped_at_pc = false;
-                    let is_fault = r.is_err() && !stopped_by_hook.load(Ordering::Relaxed);
+                    let unhandled = d.vfs.unhandled_intr.take();
+                    let is_fault = (r.is_err() && !stopped_by_hook.load(Ordering::Relaxed))
+                        || unhandled.is_some();
                     d.tracer.flush_pending_at_emu_exit(handle, is_fault);
                     d.tracer.mark_regs_dirty();
-                    r
+                    (r, unhandled)
                 };
                 self.cur_insn = self.bus.cur_insn();
+                if let Some((intno, fault_pc)) = unhandled_intr {
+                    return Err(EmuError::Backend(format!(
+                        "时间旅行切片重放未处理异常 @ insn={} ([{clamped_start}, {clamped_end})): UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x}",
+                        self.cur_insn
+                    )));
+                }
                 if let Err(err) = res {
                     if !stopped_by_hook.load(Ordering::Relaxed) {
                         return Err(EmuError::Backend(format!(
@@ -292,11 +301,12 @@ impl TimeTravelPlayer {
                 }
 
                 stopped_by_hook.store(false, Ordering::Relaxed);
-                let res = {
+                let (res, unhandled_intr) = {
                     let uc = self.emu.try_uc_mut().expect("Unicorn backend");
                     {
                         let d = uc.get_data_mut();
                         d.tt_stopped_at_pc = false;
+                        d.vfs.unhandled_intr = None;
                         d.tracer.clear_pending_fast_block();
                         d.tracer.mark_regs_dirty();
                         d.invalidate_all_tracer_insn_caches();
@@ -305,12 +315,20 @@ impl TimeTravelPlayer {
                     let handle = uc.get_handle();
                     let d = uc.get_data_mut();
                     d.tt_stopped_at_pc = false;
-                    let is_fault = r.is_err() && !stopped_by_hook.load(Ordering::Relaxed);
+                    let unhandled = d.vfs.unhandled_intr.take();
+                    let is_fault = (r.is_err() && !stopped_by_hook.load(Ordering::Relaxed))
+                        || unhandled.is_some();
                     d.tracer.flush_pending_at_emu_exit(handle, is_fault);
                     d.tracer.mark_regs_dirty();
-                    r
+                    (r, unhandled)
                 };
                 self.cur_insn = self.bus.cur_insn();
+                if let Some((intno, fault_pc)) = unhandled_intr {
+                    return Err(EmuError::Backend(format!(
+                        "时间旅行每线程切片重放未处理异常 @ insn={} ([{clamped_start}, {clamped_end})): UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x}",
+                        self.cur_insn
+                    )));
+                }
                 if let Err(err) = res {
                     if !stopped_by_hook.load(Ordering::Relaxed) {
                         return Err(EmuError::Backend(format!(

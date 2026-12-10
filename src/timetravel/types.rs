@@ -98,7 +98,7 @@ pub enum TimeTravelStop {
     LogEnd { insn: u64, pc: u64 },
 }
 
-/// 内存观察点命中详情（供 JS / MCP / CLI / Web UI 结构化返回）
+/// 内存观察点命中详情（供 JS / MCP / CLI 结构化返回）
 #[derive(Debug, Clone)]
 pub struct WatchHit {
     pub insn: u64,

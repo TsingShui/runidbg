@@ -42,7 +42,8 @@ use crate::os::device::DeviceProfile;
 use crate::os::net::{NetConfig, NetTapeState, NetVirtualFdTape, PipeChannelTape, VirtualNic};
 use crate::os::task::{
     BarrierTapeState, ManagedThread, MutexTapeState, RwLockTapeState, SemTapeState,
-    ThreadBlockState, ThreadManagerTapeState,
+    ThreadBlockState, ThreadManagerTapeState, WORKER_STACK_POOL_BASE, WORKER_STACK_SIZE,
+    WORKER_TLS_POOL_BASE, WORKER_TLS_SIZE,
 };
 use crate::os::vfs::{OpenFile, OpenFileKind, VfsTapeState};
 
@@ -2447,6 +2448,20 @@ fn decode_thread_manager_state(r: &mut BinReader<'_>) -> EmuResult<ThreadManager
     let current_tid = r.u64()?;
     let next_tid = r.u64()?;
     let next_slot = r.u64()?;
+    let next_stack_end = next_slot
+        .checked_mul(WORKER_STACK_SIZE)
+        .and_then(|off| WORKER_STACK_POOL_BASE.checked_add(off));
+    let next_tls_end = next_slot
+        .checked_mul(WORKER_TLS_SIZE)
+        .and_then(|off| WORKER_TLS_POOL_BASE.checked_add(off));
+    match (next_stack_end, next_tls_end) {
+        (Some(se), Some(te)) if se <= MAX_GUEST_VA && te <= MAX_GUEST_VA => {}
+        _ => {
+            return Err(EmuError::Backend(format!(
+                ".rtape ThreadManager next_slot 溢出或越界: next_slot={next_slot}"
+            )));
+        }
+    }
     let slice_insns = r.usize_from_u64()?;
     let max_switches = r.usize_from_u64()?;
 
@@ -2460,6 +2475,41 @@ fn decode_thread_manager_state(r: &mut BinReader<'_>) -> EmuResult<ThreadManager
         let stack_top = r.u64()?;
         let tls_base = r.u64()?;
         let errno_addr = r.u64()?;
+        if stack_base != 0 {
+            let stack_end = stack_base.checked_add(WORKER_STACK_SIZE).ok_or_else(|| {
+                EmuError::Backend(format!(
+                    ".rtape ManagedThread(tid={tid}) stack_base 溢出: 0x{stack_base:x}"
+                ))
+            })?;
+            if (stack_base & (PAGE_SIZE - 1)) != 0
+                || !(MIN_GUEST_VA..MAX_GUEST_VA).contains(&stack_base)
+                || stack_end > MAX_GUEST_VA
+            {
+                return Err(EmuError::Backend(format!(
+                    ".rtape ManagedThread(tid={tid}) stack_base 未页对齐或越界: 0x{stack_base:x}"
+                )));
+            }
+        }
+        if tls_base != 0 {
+            let tls_end = tls_base.checked_add(WORKER_TLS_SIZE).ok_or_else(|| {
+                EmuError::Backend(format!(
+                    ".rtape ManagedThread(tid={tid}) tls_base 溢出: 0x{tls_base:x}"
+                ))
+            })?;
+            if (tls_base & (PAGE_SIZE - 1)) != 0
+                || !(MIN_GUEST_VA..MAX_GUEST_VA).contains(&tls_base)
+                || tls_end > MAX_GUEST_VA
+            {
+                return Err(EmuError::Backend(format!(
+                    ".rtape ManagedThread(tid={tid}) tls_base 未页对齐或越界: 0x{tls_base:x}"
+                )));
+            }
+        }
+        if errno_addr != 0 && !(MIN_GUEST_VA..MAX_GUEST_VA).contains(&errno_addr) {
+            return Err(EmuError::Backend(format!(
+                ".rtape ManagedThread(tid={tid}) errno_addr 越界: 0x{errno_addr:x}"
+            )));
+        }
         let mapped = r.bool()?;
         let detached = r.bool()?;
         let joined = r.bool()?;
@@ -3818,4 +3868,59 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
         host_files,
         events,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os::task::ThreadManager;
+
+    fn roundtrip_tm(state: &ThreadManagerTapeState) -> EmuResult<ThreadManagerTapeState> {
+        let mut bytes = Vec::new();
+        let mut w = BinWriter::new(&mut bytes);
+        encode_thread_manager_state(&mut w, state)?;
+        let mut r = BinReader::new(&bytes);
+        decode_thread_manager_state(&mut r)
+    }
+
+    #[test]
+    fn test_decode_thread_manager_validates_next_slot_and_thread_va_bounds() {
+        let mut tm = ThreadManager::new();
+        let _ = tm.register_worker(0x4000_0000, 1);
+        let base = tm.export_tape_state();
+        assert!(roundtrip_tm(&base).is_ok());
+
+        // 1. Overflowing / out-of-bounds next_slot rejected
+        let mut bad_slot = base.clone();
+        bad_slot.next_slot = u64::MAX;
+        assert!(roundtrip_tm(&bad_slot).is_err());
+
+        let mut huge_slot = base.clone();
+        huge_slot.next_slot = (MAX_GUEST_VA - WORKER_STACK_POOL_BASE) / WORKER_STACK_SIZE + 1;
+        assert!(roundtrip_tm(&huge_slot).is_err());
+
+        // 2. Unaligned stack_base rejected
+        let mut bad_stack = base.clone();
+        bad_stack.threads[0].stack_base = WORKER_STACK_POOL_BASE + 0x10;
+        assert!(roundtrip_tm(&bad_stack).is_err());
+
+        // 3. Overflowing stack_base + WORKER_STACK_SIZE rejected
+        let mut oob_stack = base.clone();
+        oob_stack.threads[0].stack_base = MAX_GUEST_VA - PAGE_SIZE;
+        assert!(roundtrip_tm(&oob_stack).is_err());
+
+        // 4. Unaligned / OOB tls_base rejected
+        let mut bad_tls = base.clone();
+        bad_tls.threads[0].tls_base = WORKER_TLS_POOL_BASE + 8;
+        assert!(roundtrip_tm(&bad_tls).is_err());
+
+        let mut oob_tls = base.clone();
+        oob_tls.threads[0].tls_base = MAX_GUEST_VA - PAGE_SIZE;
+        assert!(roundtrip_tm(&oob_tls).is_err());
+
+        // 5. Out-of-range errno_addr rejected
+        let mut bad_errno = base.clone();
+        bad_errno.threads[0].errno_addr = MAX_GUEST_VA;
+        assert!(roundtrip_tm(&bad_errno).is_err());
+    }
 }

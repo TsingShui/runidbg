@@ -35,7 +35,7 @@ use crate::jni::{DefaultJniHandler, JObjectRef, JniHandler, JniVm};
 use crate::loader::ApkPackage;
 use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
 use crate::loader::{dispatch_trampoline_slot, DynamicLinker, LoadedModule, TrampolineTable};
-use crate::memory::MemoryManager;
+use crate::memory::{MemoryManager, PAGE_SIZE};
 use crate::os::task::{WORKER_STACK_SIZE, WORKER_TLS_SIZE};
 use crate::os::{
     attach_syscall_hook_with_post, dispatch_syscall, DeviceProfile, ThreadBlockState,
@@ -957,6 +957,45 @@ impl AndroidEmulator {
             }
         };
         let (stack_base, tls_base, errno_addr) = info;
+        const MIN_WORKER_VA: u64 = 0x1_0000;
+        const MAX_WORKER_VA: u64 = 0x0001_0000_0000_0000;
+        let stack_end = stack_base.checked_add(WORKER_STACK_SIZE).ok_or_else(|| {
+            EmuError::Backend(format!(
+                "worker(tid={tid}) stack_base 溢出: 0x{stack_base:x}"
+            ))
+        })?;
+        let tls_end = tls_base.checked_add(WORKER_TLS_SIZE).ok_or_else(|| {
+            EmuError::Backend(format!("worker(tid={tid}) tls_base 溢出: 0x{tls_base:x}"))
+        })?;
+        let pthread_struct_addr = tls_base.checked_add(0x1000).ok_or_else(|| {
+            EmuError::Backend(format!(
+                "worker(tid={tid}) pthread_struct_addr 溢出: 0x{tls_base:x}"
+            ))
+        })?;
+        let pthread_tid_addr = pthread_struct_addr.checked_add(0x10).ok_or_else(|| {
+            EmuError::Backend(format!(
+                "worker(tid={tid}) pthread_tid_addr 溢出: 0x{pthread_struct_addr:x}"
+            ))
+        })?;
+        let errno_end = errno_addr.checked_add(4).ok_or_else(|| {
+            EmuError::Backend(format!(
+                "worker(tid={tid}) errno_addr 溢出: 0x{errno_addr:x}"
+            ))
+        })?;
+        if (stack_base & (PAGE_SIZE - 1)) != 0
+            || (tls_base & (PAGE_SIZE - 1)) != 0
+            || !(MIN_WORKER_VA..MAX_WORKER_VA).contains(&stack_base)
+            || stack_end > MAX_WORKER_VA
+            || !(MIN_WORKER_VA..MAX_WORKER_VA).contains(&tls_base)
+            || tls_end > MAX_WORKER_VA
+            || !(tls_base..tls_end).contains(&pthread_tid_addr)
+            || !(MIN_WORKER_VA..MAX_WORKER_VA).contains(&errno_addr)
+            || errno_end > MAX_WORKER_VA
+        {
+            return Err(EmuError::Backend(format!(
+                "worker(tid={tid}) 栈/TLS/errno 地址非法: stack=0x{stack_base:x}, tls=0x{tls_base:x}, errno=0x{errno_addr:x}"
+            )));
+        }
         let mut mem = std::mem::replace(
             &mut self.engine.get_data_mut().mem,
             MemoryManager::new(0, 0),
@@ -978,7 +1017,6 @@ impl AndroidEmulator {
                 format!("[tls:tid={tid}]"),
                 0,
             )?;
-            let pthread_struct_addr = tls_base + 0x1000;
             mem.write_u64(&mut self.engine, tls_base + TLS_SLOT_SELF * 8, tls_base)?;
             mem.write_u64(
                 &mut self.engine,
@@ -991,7 +1029,7 @@ impl AndroidEmulator {
                 tls_base + TLS_SLOT_STACK_GUARD * 8,
                 DEFAULT_STACK_GUARD,
             )?;
-            mem.write_u32(&mut self.engine, pthread_struct_addr + 0x10, tid as u32)?;
+            mem.write_u32(&mut self.engine, pthread_tid_addr, tid as u32)?;
             mem.write_u32(&mut self.engine, errno_addr, 0)?;
             Ok(())
         })();
@@ -1410,11 +1448,22 @@ impl AndroidEmulator {
             return Ok(SchedStepResult::EndWithoutRetMagic { end_pc });
         }
 
+        let step_deadline =
+            (remaining_us > 0).then(|| Instant::now() + Duration::from_micros(remaining_us));
         let mut step_pc = cur_pc;
         loop {
+            let iter_timeout_us = if let Some(dl) = step_deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(SchedStepResult::ExternalTimeout { pc: step_pc });
+                }
+                dl.saturating_duration_since(now).as_micros().max(1) as u64
+            } else {
+                0
+            };
             match self
                 .engine
-                .run_external_step(step_pc, remaining_us, max_insns)?
+                .run_external_step(step_pc, iter_timeout_us, max_insns)?
             {
                 RunStopReason::Svc { imm, next_pc } => match imm {
                     SVC_IMM_RET_MAGIC => return Ok(SchedStepResult::RetMagic),

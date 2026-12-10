@@ -87,10 +87,14 @@ where
                 .0
                 .threads
                 .register_worker(x2, x3);
-            if tid_ptr != 0 {
-                let _ = uc.mem_write(tid_ptr, &tid.to_le_bytes());
+            if tid == 0 {
+                11 // EAGAIN
+            } else {
+                if tid_ptr != 0 {
+                    let _ = uc.mem_write(tid_ptr, &tid.to_le_bytes());
+                }
+                0
             }
-            0
         }
         HleBuiltin::PthreadJoin => {
             // int pthread_join(pthread_t thread, void **retval)
@@ -207,7 +211,7 @@ where
         HleBuiltin::PthreadMutexTrylock => {
             let (table, _, _) = get_state(uc.get_data_mut());
             let tid = table.threads.current_tid;
-            match table.threads.mutex_try_acquire(x0, tid) {
+            match table.threads.mutex_try_acquire_trylock(x0, tid) {
                 crate::os::MutexAcquireResult::Acquired => 0,
                 crate::os::MutexAcquireResult::Busy | crate::os::MutexAcquireResult::Deadlock => {
                     crate::os::PTHREAD_EBUSY

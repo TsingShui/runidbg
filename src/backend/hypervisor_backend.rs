@@ -265,15 +265,17 @@ mod imp {
     }
 
     impl HvWatchdogGuard {
-        fn disarm_and_take_timed_out(&mut self) -> bool {
+        fn is_timed_out(&self) -> bool {
             if !self.active {
                 return false;
             }
-            self.active = false;
+            if Instant::now() >= self.deadline {
+                return true;
+            }
             let (lock, _) = &*self.shared;
-            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.armed = None;
-            st.timed_out || Instant::now() >= self.deadline
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .timed_out
         }
 
         fn disarm(&mut self) {
@@ -457,113 +459,124 @@ mod imp {
                 None
             };
 
-            let run_res = hv_check(unsafe { hv_vcpu_run(self.vcpu) }, "hv_vcpu_run");
-            let timed_out = watchdog_guard
-                .as_mut()
-                .is_some_and(HvWatchdogGuard::disarm_and_take_timed_out);
+            let stop_reason = loop {
+                let run_res = hv_check(unsafe { hv_vcpu_run(self.vcpu) }, "hv_vcpu_run");
+                if let Err(e) = run_res {
+                    break RunStopReason::IllegalInstruction {
+                        pc: start_pc,
+                        detail: e.to_string(),
+                    };
+                }
 
-            if let Err(e) = run_res {
-                return RunStopReason::IllegalInstruction {
-                    pc: start_pc,
-                    detail: e.to_string(),
-                };
-            }
-
-            let exit = unsafe { &*self.exit };
-            match exit.reason {
-                HV_EXIT_REASON_EXCEPTION => {
-                    let el2_esr = exit.exception.syndrome;
-                    match decode_esr_el1(el2_esr) {
-                        // 由 EL1 向量表中的 HVC #0 陷入 EL2 -> 读取 EL1 保存的真实 ESR/ELR/FAR
-                        EsrException::Hvc64 { .. } => {
-                            let esr_el1 = self.get_sys_reg(HV_SYS_REG_ESR_EL1).unwrap_or(0);
-                            let elr_el1 =
-                                self.get_sys_reg(HV_SYS_REG_ELR_EL1).unwrap_or(start_pc);
-                            let far_el1 = self.get_sys_reg(HV_SYS_REG_FAR_EL1).unwrap_or(0);
-                            let spsr_el1 =
-                                self.get_sys_reg(HV_SYS_REG_SPSR_EL1).unwrap_or(PSTATE_EL0T);
-                            let _ = self.set_reg(HV_REG_CPSR, spsr_el1);
-                            let _ = self.set_reg(HV_REG_PC, elr_el1);
-                            match decode_esr_el1(esr_el1) {
-                                EsrException::Svc64 { imm16 } => RunStopReason::Svc {
-                                    imm: imm16,
-                                    next_pc: elr_el1,
-                                },
-                                EsrException::DataAbort { is_write, fsc, .. } => {
-                                    RunStopReason::MemoryFault {
-                                        pc: elr_el1,
-                                        addr: far_el1,
-                                        is_write,
-                                        detail: format!(
-                                            "Hypervisor DataAbort(fsc=0x{fsc:x}, write={is_write}, far=0x{far_el1:016x})"
-                                        ),
+                let exit = unsafe { &*self.exit };
+                match exit.reason {
+                    HV_EXIT_REASON_EXCEPTION => {
+                        let el2_esr = exit.exception.syndrome;
+                        break match decode_esr_el1(el2_esr) {
+                            // 由 EL1 向量表中的 HVC #0 陷入 EL2 -> 读取 EL1 保存的真实 ESR/ELR/FAR
+                            EsrException::Hvc64 { .. } => {
+                                let esr_el1 = self.get_sys_reg(HV_SYS_REG_ESR_EL1).unwrap_or(0);
+                                let elr_el1 =
+                                    self.get_sys_reg(HV_SYS_REG_ELR_EL1).unwrap_or(start_pc);
+                                let far_el1 = self.get_sys_reg(HV_SYS_REG_FAR_EL1).unwrap_or(0);
+                                let spsr_el1 =
+                                    self.get_sys_reg(HV_SYS_REG_SPSR_EL1).unwrap_or(PSTATE_EL0T);
+                                let _ = self.set_reg(HV_REG_CPSR, spsr_el1);
+                                let _ = self.set_reg(HV_REG_PC, elr_el1);
+                                match decode_esr_el1(esr_el1) {
+                                    EsrException::Svc64 { imm16 } => RunStopReason::Svc {
+                                        imm: imm16,
+                                        next_pc: elr_el1,
+                                    },
+                                    EsrException::DataAbort { is_write, fsc, .. } => {
+                                        RunStopReason::MemoryFault {
+                                            pc: elr_el1,
+                                            addr: far_el1,
+                                            is_write,
+                                            detail: format!(
+                                                "Hypervisor DataAbort(fsc=0x{fsc:x}, write={is_write}, far=0x{far_el1:016x})"
+                                            ),
+                                        }
                                     }
+                                    EsrException::InsnAbort { fsc, .. } => {
+                                        RunStopReason::MemoryFault {
+                                            pc: elr_el1,
+                                            addr: far_el1,
+                                            is_write: false,
+                                            detail: format!(
+                                                "Hypervisor InsnAbort(fsc=0x{fsc:x}, far=0x{far_el1:016x})"
+                                            ),
+                                        }
+                                    }
+                                    other => RunStopReason::IllegalInstruction {
+                                        pc: elr_el1,
+                                        detail: format!(
+                                            "Hypervisor EL1 Exception({other:?}, esr=0x{esr_el1:x})"
+                                        ),
+                                    },
                                 }
-                                EsrException::InsnAbort { fsc, .. } => RunStopReason::MemoryFault {
-                                    pc: elr_el1,
-                                    addr: far_el1,
+                            }
+                            EsrException::DataAbort { is_write, fsc, .. } => {
+                                let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
+                                let addr = exit.exception.physical_address;
+                                RunStopReason::MemoryFault {
+                                    pc,
+                                    addr,
+                                    is_write,
+                                    detail: format!(
+                                        "Hypervisor Stage-2 DataAbort(fsc=0x{fsc:x}, ipa=0x{addr:016x})"
+                                    ),
+                                }
+                            }
+                            EsrException::InsnAbort { fsc, .. } => {
+                                let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
+                                let addr = exit.exception.physical_address;
+                                RunStopReason::MemoryFault {
+                                    pc,
+                                    addr,
                                     is_write: false,
                                     detail: format!(
-                                        "Hypervisor InsnAbort(fsc=0x{fsc:x}, far=0x{far_el1:016x})"
+                                        "Hypervisor Stage-2 InsnAbort(fsc=0x{fsc:x}, ipa=0x{addr:016x})"
                                     ),
-                                },
-                                other => RunStopReason::IllegalInstruction {
-                                    pc: elr_el1,
+                                }
+                            }
+                            other => {
+                                let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
+                                RunStopReason::IllegalInstruction {
+                                    pc,
                                     detail: format!(
-                                        "Hypervisor EL1 Exception({other:?}, esr=0x{esr_el1:x})"
+                                        "Hypervisor EL2 Exception({other:?}, esr=0x{el2_esr:x})"
                                     ),
-                                },
+                                }
                             }
-                        }
-                        EsrException::DataAbort { is_write, fsc, .. } => {
+                        };
+                    }
+                    HV_EXIT_REASON_CANCELED | HV_EXIT_REASON_VTIMER_ACTIVATED => {
+                        if watchdog_guard
+                            .as_ref()
+                            .is_some_and(HvWatchdogGuard::is_timed_out)
+                        {
                             let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
-                            let addr = exit.exception.physical_address;
-                            RunStopReason::MemoryFault {
-                                pc,
-                                addr,
-                                is_write,
-                                detail: format!(
-                                    "Hypervisor Stage-2 DataAbort(fsc=0x{fsc:x}, ipa=0x{addr:016x})"
-                                ),
-                            }
+                            break RunStopReason::Timeout { pc };
                         }
-                        EsrException::InsnAbort { fsc, .. } => {
-                            let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
-                            let addr = exit.exception.physical_address;
-                            RunStopReason::MemoryFault {
-                                pc,
-                                addr,
-                                is_write: false,
-                                detail: format!(
-                                    "Hypervisor Stage-2 InsnAbort(fsc=0x{fsc:x}, ipa=0x{addr:016x})"
-                                ),
-                            }
+                        if self.stop_requested {
+                            break RunStopReason::Stopped;
                         }
-                        other => {
-                            let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
-                            RunStopReason::IllegalInstruction {
-                                pc,
-                                detail: format!(
-                                    "Hypervisor EL2 Exception({other:?}, esr=0x{el2_esr:x})"
-                                ),
-                            }
-                        }
+                        continue;
+                    }
+                    other => {
+                        break RunStopReason::IllegalInstruction {
+                            pc: self.get_reg(HV_REG_PC).unwrap_or(start_pc),
+                            detail: format!("Hypervisor 未预期退出码: reason={other}"),
+                        };
                     }
                 }
-                HV_EXIT_REASON_CANCELED => {
-                    if timed_out && !self.stop_requested {
-                        let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
-                        RunStopReason::Timeout { pc }
-                    } else {
-                        RunStopReason::Stopped
-                    }
-                }
-                HV_EXIT_REASON_VTIMER_ACTIVATED => RunStopReason::Stopped,
-                other => RunStopReason::IllegalInstruction {
-                    pc: self.get_reg(HV_REG_PC).unwrap_or(start_pc),
-                    detail: format!("Hypervisor 未预期退出码: reason={other}"),
-                },
+            };
+
+            if let Some(guard) = watchdog_guard.as_mut() {
+                guard.disarm();
             }
+            stop_reason
         }
     }
 
