@@ -38,7 +38,7 @@ use crate::loader::{dispatch_trampoline_slot, DynamicLinker, LoadedModule, Tramp
 use crate::memory::MemoryManager;
 use crate::os::task::{WORKER_STACK_SIZE, WORKER_TLS_SIZE};
 use crate::os::{
-    attach_syscall_hook_with_interceptor, dispatch_syscall, DeviceProfile, ThreadBlockState,
+    attach_syscall_hook_with_post, dispatch_syscall, DeviceProfile, ThreadBlockState,
     ThreadYieldRequest, VirtualFs, MAIN_THREAD_TID,
 };
 use crate::snapshot::EmuSnapshot;
@@ -487,19 +487,15 @@ impl AndroidEmulatorBuilder {
 
         // 3. Unicorn 后端挂载 Syscall / HLE / JNI Hook；非 Unicorn 后端通过 SVC #imm16 统一外部循环分派
         let (trampoline_hook_id, jni_hook_id) = if let Some(uc) = engine.as_unicorn_mut() {
-            attach_syscall_hook_with_interceptor(
+            attach_syscall_hook_with_post(
                 uc,
-                |s| (&mut s.mem, &mut s.vfs),
+                |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
                 |uc, nr, args| {
                     {
                         let handle = uc.get_handle();
                         let d = uc.get_data_mut();
                         d.tracer.flush_pending_at_interrupt(handle);
                         d.tracer.mark_regs_dirty();
-                        // mmap(222) / munmap(215) / mremap(216) / mprotect(226) / read(63) / pread64(67) 可能变更可执行映射或代码内容
-                        if matches!(nr, 63 | 67 | 215 | 216 | 222 | 226) {
-                            d.invalidate_all_tracer_insn_caches();
-                        }
                     }
                     let mut cb = uc.get_data_mut().syscall_interceptor.take()?;
                     let res = cb(uc, nr, args);
@@ -507,6 +503,19 @@ impl AndroidEmulatorBuilder {
                         uc.get_data_mut().syscall_interceptor = Some(cb);
                     }
                     res
+                },
+                |uc, nr, args| match nr {
+                    63 | 67 => {
+                        let ret = uc.reg_read(RegisterARM64::X0).unwrap_or(0) as i64;
+                        if ret > 0 {
+                            uc.get_data_mut()
+                                .invalidate_all_tracer_insn_range(args[1], ret as usize);
+                        }
+                    }
+                    215 | 216 | 222 | 226 => {
+                        uc.get_data_mut().invalidate_all_tracer_insn_caches();
+                    }
+                    _ => {}
                 },
             )?;
             let (t_id, j_id) = attach_builtin_code_hooks(uc)?;
@@ -844,6 +853,8 @@ impl AndroidEmulator {
             d.trampolines.threads.in_scheduler_loop = true;
             d.manual_stop = false;
             d.vfs.stop_requested = false;
+            // 外层调度入口失效一次指令缓存，捕获调用间隙的宿主 mem_write 补丁，内层时间片切换保持热缓存
+            d.invalidate_all_tracer_insn_caches();
         }
 
         let mut total_slices = 0u64;
@@ -877,15 +888,7 @@ impl AndroidEmulator {
                     }
                     SchedStepResult::RetMagic => {
                         let retval = self.engine.reg_read(RegisterARM64::X0)?;
-                        let ptrs = self
-                            .engine
-                            .get_data_mut()
-                            .trampolines
-                            .threads
-                            .finish_thread_collect_join_ptrs(next_tid, retval);
-                        for p in ptrs {
-                            let _ = self.engine.mem_write(p, &retval.to_le_bytes());
-                        }
+                        self.handle_worker_exit(next_tid, retval)?;
                     }
                     SchedStepResult::ManualStop => {
                         let d = self.engine.get_data_mut();
@@ -1041,7 +1044,16 @@ impl AndroidEmulator {
             return Err(EmuError::Backend(format!("未知的托管线程 tid={tid}")));
         }
         self.swap_active_thread_tracer(tid)?;
-        let (errno_addr, saved_ctx, pending_ret, entry_pc, arg_x0, stack_top, tls_base) = {
+        let (
+            errno_addr,
+            saved_ctx,
+            pending_ret,
+            pending_errno,
+            entry_pc,
+            arg_x0,
+            stack_top,
+            tls_base,
+        ) = {
             let d = self.engine.get_data_mut();
             let t = d
                 .trampolines
@@ -1053,6 +1065,7 @@ impl AndroidEmulator {
                 t.errno_addr,
                 t.saved_ctx.clone(),
                 t.pending_resume_ret.take(),
+                t.pending_resume_errno.take(),
                 t.entry_pc,
                 t.arg_x0,
                 t.stack_top,
@@ -1063,8 +1076,10 @@ impl AndroidEmulator {
             d.vfs.tid = tid as u32;
             info
         };
-        let _ = errno_addr;
         self.engine.get_data_mut().tracer.mark_regs_dirty();
+        if let Some(errno_val) = pending_errno {
+            let _ = self.engine.mem_write(errno_addr, &errno_val.to_le_bytes());
+        }
         if let Some(ctx) = saved_ctx {
             restore_generic_context(&mut self.engine, &ctx)?;
             if let Some(ret) = pending_ret {
@@ -1092,67 +1107,144 @@ impl AndroidEmulator {
         }
     }
 
-    fn handle_thread_yield(&mut self, active_tid: u64, req: ThreadYieldRequest) -> EmuResult<()> {
-        let mut ctx = capture_generic_context(&self.engine)?;
-        // 阻塞发生在 HLE 跳板槽位内，恢复执行必须回到调用方 LR (`X30`)
-        ctx.pc = ctx.x[30];
-        let join_ptrs = {
+    fn handle_worker_exit(&mut self, worker_tid: u64, raw_retval: u64) -> EmuResult<()> {
+        let (next_dtor, final_retval) = {
             let threads = &mut self.engine.get_data_mut().trampolines.threads;
-            if let Some(t) = threads.thread_mut(active_tid) {
-                t.saved_ctx = Some(ctx);
-            }
-            match req {
-                ThreadYieldRequest::BlockMutex { mutex, resume_ret } => {
-                    threads.enqueue_mutex_waiter(mutex, active_tid, resume_ret);
-                    Vec::new()
-                }
-                ThreadYieldRequest::BlockCond {
-                    cond,
-                    mutex,
-                    clk_id,
-                    deadline_ns,
-                } => {
-                    threads.enqueue_cond_waiter(cond, mutex, clk_id, active_tid, deadline_ns);
-                    Vec::new()
-                }
-                ThreadYieldRequest::BlockJoin {
-                    target_tid,
-                    retval_ptr,
-                } => {
-                    if let Some(t) = threads.thread_mut(active_tid) {
-                        t.state = ThreadBlockState::BlockedJoin {
-                            target_tid,
-                            retval_ptr,
-                        };
-                    }
-                    Vec::new()
-                }
-                ThreadYieldRequest::YieldNow {
-                    resume_ret,
-                    wake_ns,
-                } => {
-                    if let Some(wn) = wake_ns {
-                        if let Some(t) = threads.thread_mut(active_tid) {
-                            t.state = ThreadBlockState::Sleeping { wake_ns: wn };
-                            t.pending_resume_ret = Some(resume_ret);
-                        }
-                    } else {
-                        if let Some(t) = threads.thread_mut(active_tid) {
-                            t.pending_resume_ret = Some(resume_ret);
-                        }
-                        threads.push_ready(active_tid);
-                    }
-                    Vec::new()
-                }
-                ThreadYieldRequest::ExitWorker { retval } => {
-                    threads.finish_thread_collect_join_ptrs(active_tid, retval)
-                }
-            }
+            let saved = if let Some(t) = threads.thread_mut(worker_tid) {
+                *t.exit_retval.get_or_insert(raw_retval)
+            } else {
+                raw_retval
+            };
+            (threads.pop_next_key_destructor(worker_tid), saved)
         };
-        if let ThreadYieldRequest::ExitWorker { retval } = req {
-            for p in join_ptrs {
-                let _ = self.engine.mem_write(p, &retval.to_le_bytes());
+        if let Some((dtor_pc, val)) = next_dtor {
+            let (stack_base, stack_top, tls_base) = {
+                let threads = &self.engine.get_data().trampolines.threads;
+                threads
+                    .thread(worker_tid)
+                    .map(|t| (t.stack_base, t.stack_top, t.tls_base))
+                    .unwrap_or((self.cpu.stack_base, self.cpu.stack_top, self.cpu.tls_base))
+            };
+            let cur_sp = self.engine.reg_read(RegisterARM64::SP).unwrap_or(stack_top);
+            let dtor_sp = if cur_sp >= stack_base.saturating_add(0x1000) && cur_sp <= stack_top {
+                cur_sp & !0xFu64
+            } else {
+                stack_top
+            };
+            let dtor_ctx = crate::backend::GenericCpuContext {
+                x: {
+                    let mut x = [0u64; 31];
+                    x[0] = val;
+                    x[30] = RET_MAGIC_ADDR;
+                    x
+                },
+                sp: dtor_sp,
+                pc: dtor_pc,
+                pstate: 0,
+                tpidr_el0: tls_base,
+                q: [0u128; 32],
+                fpcr: 0,
+                fpsr: 0,
+            };
+            let threads = &mut self.engine.get_data_mut().trampolines.threads;
+            if let Some(t) = threads.thread_mut(worker_tid) {
+                t.saved_ctx = Some(dtor_ctx);
+                t.pending_resume_ret = None;
+                t.pending_resume_errno = None;
             }
+            threads.push_ready(worker_tid);
+            return Ok(());
+        }
+        let ptrs = self
+            .engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .finish_thread_collect_join_ptrs(worker_tid, final_retval);
+        for p in ptrs {
+            let _ = self.engine.mem_write(p, &final_retval.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn handle_thread_yield(&mut self, active_tid: u64, req: ThreadYieldRequest) -> EmuResult<()> {
+        if let ThreadYieldRequest::ExitWorker { retval } = req {
+            return self.handle_worker_exit(active_tid, retval);
+        }
+        let mut ctx = capture_generic_context(&self.engine)?;
+        // HLE 跳板槽位内让出时恢复点为调用方 LR (`X30`)；Syscall (`svc #0`) 让出时保持 PC 在 `svc + 4`
+        if !req.is_from_syscall() {
+            ctx.pc = ctx.x[30];
+        }
+        let threads = &mut self.engine.get_data_mut().trampolines.threads;
+        if let Some(t) = threads.thread_mut(active_tid) {
+            t.saved_ctx = Some(ctx);
+        }
+        match req {
+            ThreadYieldRequest::BlockMutex { mutex, resume_ret } => {
+                threads.enqueue_mutex_waiter(mutex, active_tid, resume_ret);
+            }
+            ThreadYieldRequest::BlockCond {
+                cond,
+                mutex,
+                clk_id,
+                deadline_ns,
+            } => {
+                threads.enqueue_cond_waiter(cond, mutex, clk_id, active_tid, deadline_ns);
+            }
+            ThreadYieldRequest::BlockJoin {
+                target_tid,
+                retval_ptr,
+            } => {
+                if let Some(t) = threads.thread_mut(active_tid) {
+                    t.state = ThreadBlockState::BlockedJoin {
+                        target_tid,
+                        retval_ptr,
+                    };
+                }
+            }
+            ThreadYieldRequest::BlockFutex {
+                uaddr,
+                bitset,
+                clk_id,
+                deadline_ns,
+            } => {
+                threads.enqueue_futex_waiter(uaddr, bitset, clk_id, active_tid, deadline_ns);
+            }
+            ThreadYieldRequest::BlockRwLock { rwlock, is_write } => {
+                threads.enqueue_rwlock_waiter(rwlock, active_tid, is_write);
+            }
+            ThreadYieldRequest::BlockSem {
+                sem,
+                clk_id,
+                deadline_ns,
+            } => {
+                threads.enqueue_sem_waiter(sem, clk_id, active_tid, deadline_ns);
+            }
+            ThreadYieldRequest::BlockBarrier {
+                barrier,
+                generation,
+            } => {
+                threads.enqueue_barrier_waiter(barrier, generation, active_tid);
+            }
+            ThreadYieldRequest::YieldNow {
+                resume_ret,
+                wake_ns,
+                ..
+            } => {
+                if let Some(wn) = wake_ns {
+                    if let Some(t) = threads.thread_mut(active_tid) {
+                        t.state = ThreadBlockState::Sleeping { wake_ns: wn };
+                        t.pending_resume_ret = Some(resume_ret);
+                    }
+                } else {
+                    if let Some(t) = threads.thread_mut(active_tid) {
+                        t.pending_resume_ret = Some(resume_ret);
+                    }
+                    threads.push_ready(active_tid);
+                }
+            }
+            ThreadYieldRequest::ExitWorker { .. } => unreachable!(),
         }
         Ok(())
     }
@@ -1233,8 +1325,6 @@ impl AndroidEmulator {
                     let d = uc.get_data_mut();
                     d.tracer.clear_pending_fast_block();
                     d.tracer.mark_regs_dirty();
-                    // 每次进入 emu_start 前失效指令缓存，确保两次 call_* 之间宿主直接 `uc.mem_write` 打补丁不会读到陈旧 opcode
-                    d.invalidate_all_tracer_insn_caches();
                 }
                 let res = uc.emu_start(cur_pc, RET_MAGIC_ADDR, remaining_us, max_insns);
                 {
@@ -1307,8 +1397,19 @@ impl AndroidEmulator {
                             self.engine.reg_read(RegisterARM64::X5)?,
                         ];
                         let ret = dispatch_syscall(&mut self.engine, nr, args, &mut |s| {
-                            (&mut s.mem, &mut s.vfs)
+                            (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads)
                         });
+                        let pending_yield = self
+                            .engine
+                            .get_data_mut()
+                            .trampolines
+                            .threads
+                            .pending_yield
+                            .take();
+                        if let Some(req) = pending_yield {
+                            self.engine.reg_write(RegisterARM64::PC, next_pc)?;
+                            return Ok(SchedStepResult::Yield(req));
+                        }
                         self.engine.reg_write(RegisterARM64::X0, ret as u64)?;
                         if self.engine.get_data().manual_stop
                             || self.engine.get_data().vfs.stop_requested
@@ -1545,10 +1646,14 @@ impl AndroidEmulator {
                 mt.state = ThreadBlockState::Running;
                 mt.saved_ctx = None;
                 mt.pending_resume_ret = None;
+                mt.pending_resume_errno = None;
             }
             d.manual_stop = false;
             d.vfs.stop_requested = false;
             d.tt_stopped_at_pc = false;
+            // 外层调用入口失效一次指令缓存，确保两次 call_* 之间宿主直接 mem_write 打补丁不会读到陈旧 opcode，
+            // 同时避免内层协作式线程时间片切换重复清空热缓存
+            d.invalidate_all_tracer_insn_caches();
         }
         self.swap_active_thread_tracer(MAIN_THREAD_TID)?;
         self.cpu.prepare_call(&mut self.engine, args)?;
@@ -1608,15 +1713,7 @@ impl AndroidEmulator {
                         if active_tid == MAIN_THREAD_TID {
                             return Ok(retval);
                         }
-                        let ptrs = self
-                            .engine
-                            .get_data_mut()
-                            .trampolines
-                            .threads
-                            .finish_thread_collect_join_ptrs(active_tid, retval);
-                        for p in ptrs {
-                            let _ = self.engine.mem_write(p, &retval.to_le_bytes());
-                        }
+                        self.handle_worker_exit(active_tid, retval)?;
                     }
                     SchedStepResult::Yield(req) => {
                         self.handle_thread_yield(active_tid, req)?;
@@ -2092,7 +2189,15 @@ impl AndroidEmulator {
             (&mut d.mem, &mut d.jni, &mut d.trampolines, &mut d.vfs)
         });
         if res.is_ok() {
-            let restored_tid = self.engine.get_data().trampolines.threads.current_tid;
+            let restored_tid = {
+                let d = self.engine.get_data_mut();
+                let tid = d.trampolines.threads.current_tid;
+                d.vfs.tid = tid as u32;
+                if let Some(t) = d.trampolines.threads.thread(tid) {
+                    d.trampolines.errno_addr = t.errno_addr;
+                }
+                tid
+            };
             let _ = self.swap_active_thread_tracer(restored_tid);
         }
         {
@@ -2218,7 +2323,15 @@ impl AndroidEmulator {
 
         // 6. 恢复完整通用 ARM64 寄存器（含 TPIDR_EL0 / NZCV / FPCR / FPSR / X0..X30 / Q0..Q31）
         restore_generic_context(&mut self.engine, &regs)?;
-        let restored_tid = self.engine.get_data().trampolines.threads.current_tid;
+        let restored_tid = {
+            let d = self.engine.get_data_mut();
+            let tid = d.trampolines.threads.current_tid;
+            d.vfs.tid = tid as u32;
+            if let Some(t) = d.trampolines.threads.thread(tid) {
+                d.trampolines.errno_addr = t.errno_addr;
+            }
+            tid
+        };
         self.swap_active_thread_tracer(restored_tid)?;
         {
             let d = self.engine.get_data_mut();

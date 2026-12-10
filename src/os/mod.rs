@@ -6,9 +6,13 @@ pub mod vfs;
 
 pub use device::DeviceProfile;
 pub use net::{NetConfig, NetManager, PacketRecord, VirtualNic};
-pub use syscall::{attach_syscall_hook, attach_syscall_hook_with_interceptor, dispatch_syscall};
+pub use syscall::{
+    attach_syscall_hook, attach_syscall_hook_with_interceptor, attach_syscall_hook_with_post,
+    dispatch_syscall,
+};
 pub use task::{
-    ManagedThread, ThreadBlockState, ThreadManager, ThreadYieldRequest, MAIN_THREAD_TID,
-    PTHREAD_EBUSY, PTHREAD_ETIMEDOUT,
+    ManagedThread, MutexAcquireResult, ThreadBlockState, ThreadManager, ThreadYieldRequest,
+    MAIN_THREAD_TID, PTHREAD_BARRIER_SERIAL_THREAD, PTHREAD_EBUSY, PTHREAD_EDEADLK,
+    PTHREAD_EINVAL, PTHREAD_EPERM, PTHREAD_ETIMEDOUT,
 };
 pub use vfs::VirtualFs;

@@ -147,6 +147,7 @@ pub enum HleBuiltin {
     PthreadSelf,
     PthreadOnce,
     PthreadKeyCreate,
+    PthreadKeyDelete,
     PthreadSetSpecific,
     PthreadGetSpecific,
     PthreadCreate,
@@ -154,6 +155,10 @@ pub enum HleBuiltin {
     PthreadDetach,
     PthreadExit,
     SchedYield,
+    PthreadMutexattrInit,
+    PthreadMutexattrSettype,
+    PthreadMutexattrGettype,
+    PthreadMutexattrDestroy,
     PthreadMutexInit,
     PthreadMutexLock,
     PthreadMutexTrylock,
@@ -170,6 +175,23 @@ pub enum HleBuiltin {
     PthreadCondattrSetclock,
     PthreadCondattrGetclock,
     PthreadCondattrDestroy,
+    PthreadRwlockInit,
+    PthreadRwlockRdlock,
+    PthreadRwlockTryrdlock,
+    PthreadRwlockWrlock,
+    PthreadRwlockTrywrlock,
+    PthreadRwlockUnlock,
+    PthreadRwlockDestroy,
+    SemInit,
+    SemWait,
+    SemTrywait,
+    SemTimedwait,
+    SemPost,
+    SemGetvalue,
+    SemDestroy,
+    PthreadBarrierInit,
+    PthreadBarrierWait,
+    PthreadBarrierDestroy,
     // 非局部跳转与信号处理
     Setjmp,
     Longjmp,
@@ -444,6 +466,7 @@ impl HleBuiltin {
             "pthread_self" => Some(Self::PthreadSelf),
             "pthread_once" => Some(Self::PthreadOnce),
             "pthread_key_create" => Some(Self::PthreadKeyCreate),
+            "pthread_key_delete" => Some(Self::PthreadKeyDelete),
             "pthread_setspecific" => Some(Self::PthreadSetSpecific),
             "pthread_getspecific" => Some(Self::PthreadGetSpecific),
             "pthread_create" => Some(Self::PthreadCreate),
@@ -451,6 +474,10 @@ impl HleBuiltin {
             "pthread_detach" => Some(Self::PthreadDetach),
             "pthread_exit" => Some(Self::PthreadExit),
             "sched_yield" => Some(Self::SchedYield),
+            "pthread_mutexattr_init" => Some(Self::PthreadMutexattrInit),
+            "pthread_mutexattr_settype" => Some(Self::PthreadMutexattrSettype),
+            "pthread_mutexattr_gettype" => Some(Self::PthreadMutexattrGettype),
+            "pthread_mutexattr_destroy" => Some(Self::PthreadMutexattrDestroy),
             "pthread_mutex_init" => Some(Self::PthreadMutexInit),
             "pthread_mutex_lock" => Some(Self::PthreadMutexLock),
             "pthread_mutex_trylock" => Some(Self::PthreadMutexTrylock),
@@ -467,6 +494,23 @@ impl HleBuiltin {
             "pthread_condattr_setclock" => Some(Self::PthreadCondattrSetclock),
             "pthread_condattr_getclock" => Some(Self::PthreadCondattrGetclock),
             "pthread_condattr_destroy" => Some(Self::PthreadCondattrDestroy),
+            "pthread_rwlock_init" => Some(Self::PthreadRwlockInit),
+            "pthread_rwlock_rdlock" => Some(Self::PthreadRwlockRdlock),
+            "pthread_rwlock_tryrdlock" => Some(Self::PthreadRwlockTryrdlock),
+            "pthread_rwlock_wrlock" => Some(Self::PthreadRwlockWrlock),
+            "pthread_rwlock_trywrlock" => Some(Self::PthreadRwlockTrywrlock),
+            "pthread_rwlock_unlock" => Some(Self::PthreadRwlockUnlock),
+            "pthread_rwlock_destroy" => Some(Self::PthreadRwlockDestroy),
+            "sem_init" => Some(Self::SemInit),
+            "sem_wait" => Some(Self::SemWait),
+            "sem_trywait" => Some(Self::SemTrywait),
+            "sem_timedwait" => Some(Self::SemTimedwait),
+            "sem_post" => Some(Self::SemPost),
+            "sem_getvalue" => Some(Self::SemGetvalue),
+            "sem_destroy" => Some(Self::SemDestroy),
+            "pthread_barrier_init" => Some(Self::PthreadBarrierInit),
+            "pthread_barrier_wait" => Some(Self::PthreadBarrierWait),
+            "pthread_barrier_destroy" => Some(Self::PthreadBarrierDestroy),
             "setjmp" | "_setjmp" | "sigsetjmp" => Some(Self::Setjmp),
             "longjmp" | "_longjmp" | "siglongjmp" => Some(Self::Longjmp),
             "sigaction" => Some(Self::Sigaction),
@@ -606,15 +650,10 @@ impl HleBuiltin {
             | "pthread_attr_setstacksize"
             | "pthread_setname_np"
             | "pthread_getname_np"
-            | "pthread_mutexattr_init"
-            | "pthread_mutexattr_settype"
-            | "pthread_mutexattr_destroy"
-            | "pthread_rwlock_init"
-            | "pthread_rwlock_rdlock"
-            | "pthread_rwlock_wrlock"
-            | "pthread_rwlock_unlock"
-            | "pthread_rwlock_destroy"
-            | "pthread_key_delete" => Some(Self::NoopZero),
+            | "pthread_rwlockattr_init"
+            | "pthread_rwlockattr_destroy"
+            | "pthread_barrierattr_init"
+            | "pthread_barrierattr_destroy" => Some(Self::NoopZero),
             "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
                 Some(Self::EglGetDisplay)
             }
@@ -1053,6 +1092,11 @@ impl TrampolineTable {
         self.next_data_addr = snap.next_data_addr;
         self.strtok_state_ptr = snap.strtok_state_ptr;
         self.threads = snap.threads.clone();
+        self.threads.in_scheduler_loop = false;
+        self.threads.pending_yield = None;
+        if let Some(t) = self.threads.thread(self.threads.current_tid) {
+            self.errno_addr = t.errno_addr;
+        }
         self.clear_transient_caches();
     }
 
@@ -1555,14 +1599,6 @@ impl TrampolineTable {
         }
         TrampolineTapeState {
             slot_names,
-            pthread_keys: self
-                .threads
-                .pthread_keys
-                .iter()
-                .filter_map(|(&(tid, k), &v)| {
-                    (tid == crate::os::MAIN_THREAD_TID).then_some((k, v))
-                })
-                .collect(),
             next_pthread_key: self.next_pthread_key,
             sigactions: self.sigactions.iter().map(|(&k, &v)| (k, v)).collect(),
             sigmask: self.sigmask,
@@ -1609,6 +1645,7 @@ impl TrampolineTable {
                 next_data_addr: self.next_data_addr,
                 data_mapped_end: self.data_mapped_end,
             }),
+            threads: self.threads.export_tape_state(),
         }
     }
 
@@ -1684,11 +1721,9 @@ impl TrampolineTable {
         }
         self.initialized = true;
         self.strtok_state_ptr = 0;
-        self.threads.reset_for_tape_restore();
-        for (k, v) in state.pthread_keys {
-            self.threads
-                .pthread_keys
-                .insert((crate::os::MAIN_THREAD_TID, k), v);
+        self.threads.restore_tape_state(state.threads);
+        if let Some(t) = self.threads.thread(self.threads.current_tid) {
+            self.errno_addr = t.errno_addr;
         }
         Ok(())
     }
@@ -1726,7 +1761,6 @@ pub(crate) struct HleDataTapeState {
 #[derive(Debug, Clone)]
 pub(crate) struct TrampolineTapeState {
     pub slot_names: Vec<String>,
-    pub pthread_keys: Vec<(u32, u64)>,
     pub next_pthread_key: u32,
     pub sigactions: Vec<(i32, [u8; 32])>,
     pub sigmask: u64,
@@ -1741,6 +1775,7 @@ pub(crate) struct TrampolineTapeState {
     pub lcg48_state: u64,
     pub errno_addr: u64,
     pub hle_data: Option<HleDataTapeState>,
+    pub threads: crate::os::task::ThreadManagerTapeState,
 }
 
 /// 清零 152 字节 Guest `FILE` 结构体并同步写入 Bionic/简化偏移的 `_file` fd 字段（`+0x00` 与 `+0x12`）
@@ -3803,6 +3838,7 @@ where
                                 Some(crate::os::ThreadYieldRequest::YieldNow {
                                     resume_ret: 0,
                                     wake_ns: Some(wake_ns),
+                                    from_syscall: false,
                                 });
                             let _ = CpuBackend::stop(uc);
                             return;
@@ -4414,19 +4450,26 @@ where
             0
         }
         HleBuiltin::PthreadKeyCreate => {
+            // int pthread_key_create(pthread_key_t *key, void (*destructor)(void*))
             let key = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 let k = table.next_pthread_key;
                 table.next_pthread_key += 1;
-                table
-                    .threads
-                    .pthread_keys
-                    .insert((crate::os::MAIN_THREAD_TID, k), 0);
+                if x1 != 0 {
+                    table.threads.pthread_key_destructors.insert(k, x1);
+                }
                 k
             };
             if x0 != 0 {
                 let _ = uc.mem_write(x0, &key.to_le_bytes());
             }
+            0
+        }
+        HleBuiltin::PthreadKeyDelete => {
+            get_state(uc.get_data_mut())
+                .0
+                .threads
+                .delete_pthread_key(x0 as u32);
             0
         }
         HleBuiltin::PthreadSetSpecific => {
@@ -5922,6 +5965,7 @@ where
                         Some(crate::os::ThreadYieldRequest::YieldNow {
                             resume_ret: 0,
                             wake_ns: None,
+                            from_syscall: false,
                         });
                     true
                 } else {
@@ -5934,8 +5978,29 @@ where
             }
             0
         }
+        HleBuiltin::PthreadMutexattrInit => {
+            get_state(uc.get_data_mut()).0.threads.mutexattr_init(x0);
+            0
+        }
+        HleBuiltin::PthreadMutexattrSettype => {
+            get_state(uc.get_data_mut())
+                .0
+                .threads
+                .mutexattr_settype(x0, x1 as i32)
+        }
+        HleBuiltin::PthreadMutexattrGettype => {
+            let kind = get_state(uc.get_data_mut()).0.threads.mutexattr_gettype(x0);
+            if x1 != 0 {
+                let _ = uc.mem_write(x1, &kind.to_le_bytes());
+            }
+            0
+        }
+        HleBuiltin::PthreadMutexattrDestroy => {
+            get_state(uc.get_data_mut()).0.threads.mutexattr_destroy(x0);
+            0
+        }
         HleBuiltin::PthreadMutexInit => {
-            get_state(uc.get_data_mut()).0.threads.mutex_init(x0);
+            get_state(uc.get_data_mut()).0.threads.mutex_init(x0, x1);
             0
         }
         HleBuiltin::PthreadMutexDestroy => {
@@ -5945,38 +6010,46 @@ where
         HleBuiltin::PthreadMutexTrylock => {
             let (table, _, _) = get_state(uc.get_data_mut());
             let tid = table.threads.current_tid;
-            if table.threads.mutex_try_acquire(x0, tid) {
-                0
-            } else {
-                crate::os::PTHREAD_EBUSY
+            match table.threads.mutex_try_acquire(x0, tid) {
+                crate::os::MutexAcquireResult::Acquired => 0,
+                crate::os::MutexAcquireResult::Busy | crate::os::MutexAcquireResult::Deadlock => {
+                    crate::os::PTHREAD_EBUSY
+                }
             }
         }
         HleBuiltin::PthreadMutexLock => {
-            let should_yield = {
+            let lock_res = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 let tid = table.threads.current_tid;
-                if !table.threads.mutex_try_acquire(x0, tid) && table.threads.in_scheduler_loop {
-                    table.threads.pending_yield =
-                        Some(crate::os::ThreadYieldRequest::BlockMutex {
-                            mutex: x0,
-                            resume_ret: 0,
-                        });
-                    true
-                } else {
-                    false
+                match table.threads.mutex_try_acquire(x0, tid) {
+                    crate::os::MutexAcquireResult::Acquired => Ok(0u64),
+                    crate::os::MutexAcquireResult::Deadlock => Ok(crate::os::PTHREAD_EDEADLK),
+                    crate::os::MutexAcquireResult::Busy => {
+                        if table.threads.in_scheduler_loop {
+                            table.threads.pending_yield =
+                                Some(crate::os::ThreadYieldRequest::BlockMutex {
+                                    mutex: x0,
+                                    resume_ret: 0,
+                                });
+                            Err(())
+                        } else {
+                            Ok(0)
+                        }
+                    }
                 }
             };
-            if should_yield {
-                let _ = CpuBackend::stop(uc);
-                return;
+            match lock_res {
+                Err(()) => {
+                    let _ = CpuBackend::stop(uc);
+                    return;
+                }
+                Ok(rc) => rc,
             }
-            0
         }
         HleBuiltin::PthreadMutexUnlock => {
             let (table, _, _) = get_state(uc.get_data_mut());
             let tid = table.threads.current_tid;
-            table.threads.mutex_unlock(x0, tid);
-            0
+            table.threads.mutex_unlock(x0, tid)
         }
         HleBuiltin::PthreadCondattrInit => {
             get_state(uc.get_data_mut()).0.threads.condattr_init(x0);
@@ -6023,7 +6096,7 @@ where
                 if table.threads.in_scheduler_loop
                     && table.threads.has_other_live_threads(cur_tid)
                 {
-                    table.threads.mutex_unlock(x1, cur_tid);
+                    let _ = table.threads.mutex_unlock(x1, cur_tid);
                     let clk_id = table.threads.cond_clock_id(x0);
                     table.threads.pending_yield =
                         Some(crate::os::ThreadYieldRequest::BlockCond {
@@ -6078,7 +6151,7 @@ where
                         } else if table.threads.in_scheduler_loop
                             && table.threads.has_other_live_threads(cur_tid)
                         {
-                            table.threads.mutex_unlock(x1, cur_tid);
+                            let _ = table.threads.mutex_unlock(x1, cur_tid);
                             table.threads.pending_yield =
                                 Some(crate::os::ThreadYieldRequest::BlockCond {
                                     cond: x0,
@@ -6100,6 +6173,279 @@ where
                         TimedWaitOutcome::TimedOut => crate::os::PTHREAD_ETIMEDOUT,
                     }
                 }
+            }
+        }
+        HleBuiltin::PthreadRwlockInit => {
+            get_state(uc.get_data_mut()).0.threads.rwlock_init(x0);
+            0
+        }
+        HleBuiltin::PthreadRwlockDestroy => {
+            get_state(uc.get_data_mut()).0.threads.rwlock_destroy(x0);
+            0
+        }
+        HleBuiltin::PthreadRwlockTryrdlock => {
+            let (table, _, _) = get_state(uc.get_data_mut());
+            let tid = table.threads.current_tid;
+            if table.threads.rwlock_try_rdlock(x0, tid) {
+                0
+            } else {
+                crate::os::PTHREAD_EBUSY
+            }
+        }
+        HleBuiltin::PthreadRwlockRdlock => {
+            let should_yield = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                let tid = table.threads.current_tid;
+                if !table.threads.rwlock_try_rdlock(x0, tid) && table.threads.in_scheduler_loop {
+                    table.threads.pending_yield =
+                        Some(crate::os::ThreadYieldRequest::BlockRwLock {
+                            rwlock: x0,
+                            is_write: false,
+                        });
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_yield {
+                let _ = CpuBackend::stop(uc);
+                return;
+            }
+            0
+        }
+        HleBuiltin::PthreadRwlockTrywrlock => {
+            let (table, _, _) = get_state(uc.get_data_mut());
+            let tid = table.threads.current_tid;
+            if table.threads.rwlock_try_wrlock(x0, tid) {
+                0
+            } else {
+                crate::os::PTHREAD_EBUSY
+            }
+        }
+        HleBuiltin::PthreadRwlockWrlock => {
+            let should_yield = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                let tid = table.threads.current_tid;
+                if !table.threads.rwlock_try_wrlock(x0, tid) && table.threads.in_scheduler_loop {
+                    table.threads.pending_yield =
+                        Some(crate::os::ThreadYieldRequest::BlockRwLock {
+                            rwlock: x0,
+                            is_write: true,
+                        });
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_yield {
+                let _ = CpuBackend::stop(uc);
+                return;
+            }
+            0
+        }
+        HleBuiltin::PthreadRwlockUnlock => {
+            let (table, _, _) = get_state(uc.get_data_mut());
+            let tid = table.threads.current_tid;
+            table.threads.rwlock_unlock(x0, tid);
+            0
+        }
+        HleBuiltin::SemInit => {
+            // int sem_init(sem_t *sem, int pshared, unsigned int value)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let value = x2 as u32;
+            if x0 == 0 || value > i32::MAX as u32 {
+                c_errno_ret(uc, errno_addr, -22)
+            } else {
+                get_state(uc.get_data_mut()).0.threads.sem_init(x0, value);
+                0
+            }
+        }
+        HleBuiltin::SemDestroy => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if x0 == 0 {
+                c_errno_ret(uc, errno_addr, -22)
+            } else {
+                get_state(uc.get_data_mut()).0.threads.sem_destroy(x0);
+                0
+            }
+        }
+        HleBuiltin::SemGetvalue => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if x0 == 0 || x1 == 0 {
+                c_errno_ret(uc, errno_addr, -22)
+            } else {
+                let val = get_state(uc.get_data_mut()).0.threads.sem_getvalue(x0);
+                if uc.mem_write(x1, &val.to_le_bytes()).is_err() {
+                    c_errno_ret(uc, errno_addr, -22)
+                } else {
+                    0
+                }
+            }
+        }
+        HleBuiltin::SemTrywait => {
+            let (errno_addr, acquired) = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                if x0 == 0 {
+                    (table.errno_addr, Err(-22i64))
+                } else if table.threads.sem_try_wait(x0) {
+                    (table.errno_addr, Ok(()))
+                } else {
+                    (table.errno_addr, Err(-11i64))
+                }
+            };
+            match acquired {
+                Ok(()) => 0,
+                Err(neg_err) => c_errno_ret(uc, errno_addr, neg_err),
+            }
+        }
+        HleBuiltin::SemWait => {
+            enum SemWaitOutcome {
+                Ok,
+                Err(u64, i64),
+                Yield,
+            }
+            let outcome = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                let errno_addr = table.errno_addr;
+                if x0 == 0 {
+                    SemWaitOutcome::Err(errno_addr, -22)
+                } else if table.threads.sem_try_wait(x0) {
+                    SemWaitOutcome::Ok
+                } else {
+                    let cur_tid = table.threads.current_tid;
+                    if table.threads.in_scheduler_loop
+                        && table.threads.has_other_live_threads(cur_tid)
+                    {
+                        table.threads.pending_yield =
+                            Some(crate::os::ThreadYieldRequest::BlockSem {
+                                sem: x0,
+                                clk_id: 0,
+                                deadline_ns: None,
+                            });
+                        SemWaitOutcome::Yield
+                    } else {
+                        SemWaitOutcome::Ok
+                    }
+                }
+            };
+            match outcome {
+                SemWaitOutcome::Ok => 0,
+                SemWaitOutcome::Err(ea, neg_err) => c_errno_ret(uc, ea, neg_err),
+                SemWaitOutcome::Yield => {
+                    let _ = CpuBackend::stop(uc);
+                    return;
+                }
+            }
+        }
+        HleBuiltin::SemTimedwait => {
+            // int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
+            let (errno_addr, fast_ok) = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                if x0 == 0 {
+                    (table.errno_addr, Err(-22i64))
+                } else if table.threads.sem_try_wait(x0) {
+                    (table.errno_addr, Ok(true))
+                } else {
+                    (table.errno_addr, Ok(false))
+                }
+            };
+            match fast_ok {
+                Err(neg_err) => c_errno_ret(uc, errno_addr, neg_err),
+                Ok(true) => 0,
+                Ok(false) => {
+                    let mut ts = [0u8; 16];
+                    if x1 == 0 || uc.mem_read(x1, &mut ts).is_err() {
+                        c_errno_ret(uc, errno_addr, -22)
+                    } else {
+                        let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                        let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                            c_errno_ret(uc, errno_addr, -22)
+                        } else {
+                            let deadline_ns = (sec as u64)
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(nsec as u64);
+                            enum SemTimedOutcome {
+                                Yield,
+                                TimedOut,
+                            }
+                            let outcome = {
+                                let (table, _, vfs) = get_state(uc.get_data_mut());
+                                let now_ns = vfs
+                                    .current_clock_ns_for_id(0)
+                                    .unwrap_or(vfs.mono_clock_ns);
+                                let cur_tid = table.threads.current_tid;
+                                if now_ns >= deadline_ns {
+                                    SemTimedOutcome::TimedOut
+                                } else if table.threads.in_scheduler_loop
+                                    && table.threads.has_other_live_threads(cur_tid)
+                                {
+                                    table.threads.pending_yield =
+                                        Some(crate::os::ThreadYieldRequest::BlockSem {
+                                            sem: x0,
+                                            clk_id: 0,
+                                            deadline_ns: Some(deadline_ns),
+                                        });
+                                    SemTimedOutcome::Yield
+                                } else {
+                                    vfs.advance_clock_nanos(deadline_ns.saturating_sub(now_ns));
+                                    SemTimedOutcome::TimedOut
+                                }
+                            };
+                            match outcome {
+                                SemTimedOutcome::Yield => {
+                                    let _ = CpuBackend::stop(uc);
+                                    return;
+                                }
+                                SemTimedOutcome::TimedOut => c_errno_ret(uc, errno_addr, -110),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        HleBuiltin::SemPost => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if x0 == 0 {
+                c_errno_ret(uc, errno_addr, -22)
+            } else {
+                get_state(uc.get_data_mut()).0.threads.sem_post(x0);
+                0
+            }
+        }
+        HleBuiltin::PthreadBarrierInit => {
+            // int pthread_barrier_init(pthread_barrier_t *barrier, const pthread_barrierattr_t *attr, unsigned count)
+            get_state(uc.get_data_mut())
+                .0
+                .threads
+                .barrier_init(x0, x2 as u32)
+        }
+        HleBuiltin::PthreadBarrierDestroy => {
+            get_state(uc.get_data_mut()).0.threads.barrier_destroy(x0)
+        }
+        HleBuiltin::PthreadBarrierWait => {
+            let outcome = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                let cur_tid = table.threads.current_tid;
+                match table.threads.barrier_arrive(x0, cur_tid) {
+                    Ok(Ok(rc)) => Ok(rc),
+                    Ok(Err(generation)) => {
+                        table.threads.pending_yield =
+                            Some(crate::os::ThreadYieldRequest::BlockBarrier {
+                                barrier: x0,
+                                generation,
+                            });
+                        Err(())
+                    }
+                    Err(errno) => Ok(errno),
+                }
+            };
+            match outcome {
+                Err(()) => {
+                    let _ = CpuBackend::stop(uc);
+                    return;
+                }
+                Ok(rc) => rc,
             }
         }
         HleBuiltin::Setjmp => {
@@ -7119,6 +7465,7 @@ where
             Some(crate::os::ThreadYieldRequest::YieldNow {
                 resume_ret: 0,
                 wake_ns: Some(wake_ns),
+                from_syscall: false,
             });
         let _ = CpuBackend::stop(uc);
         return true;

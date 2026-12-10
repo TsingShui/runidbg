@@ -18,10 +18,29 @@ pub const DEFAULT_WORKER_TID_START: u64 = 0x1001;
 pub const DEFAULT_THREAD_SLICE_INSNS: usize = 500_000;
 /// 单次仿真调度最多上下文切换次数（防止无限自旋死锁）
 pub const DEFAULT_MAX_SCHED_SWITCHES: usize = 20_000;
-/// Linux ARM64 POSIX `ETIMEDOUT` 错误码
-pub const PTHREAD_ETIMEDOUT: u64 = 110;
-/// Linux ARM64 POSIX `EBUSY` 错误码
+/// Linux ARM64 POSIX 错误码与屏障常量
+pub const PTHREAD_EPERM: u64 = 1;
 pub const PTHREAD_EBUSY: u64 = 16;
+pub const PTHREAD_EINVAL: u64 = 22;
+pub const PTHREAD_EDEADLK: u64 = 35;
+pub const PTHREAD_ETIMEDOUT: u64 = 110;
+pub const PTHREAD_BARRIER_SERIAL_THREAD: u64 = (-1i64) as u64;
+
+/// POSIX `pthread_mutexattr_settype` 类型常量
+pub const PTHREAD_MUTEX_NORMAL: i32 = 0;
+pub const PTHREAD_MUTEX_RECURSIVE: i32 = 1;
+pub const PTHREAD_MUTEX_ERRORCHECK: i32 = 2;
+
+/// POSIX `PTHREAD_DESTRUCTOR_ITERATIONS`
+pub const PTHREAD_DESTRUCTOR_ITERATIONS: u8 = 4;
+
+/// 尝试获取互斥锁的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutexAcquireResult {
+    Acquired,
+    Busy,
+    Deadlock,
+}
 
 /// 协作式托管线程运行状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,11 +55,24 @@ pub enum ThreadBlockState {
         deadline_ns: Option<u64>,
     },
     BlockedJoin { target_tid: u64, retval_ptr: u64 },
+    BlockedFutex {
+        uaddr: u64,
+        bitset: u32,
+        clk_id: i32,
+        deadline_ns: Option<u64>,
+    },
+    BlockedRwLock { rwlock: u64, is_write: bool },
+    BlockedSem {
+        sem: u64,
+        clk_id: i32,
+        deadline_ns: Option<u64>,
+    },
+    BlockedBarrier { barrier: u64, generation: u64 },
     Sleeping { wake_ns: u64 },
     Finished(u64),
 }
 
-/// HLE 桩向外层 `AndroidEmulator` 调度循环提交的让出/阻塞请求
+/// HLE 桩或 Syscall 向外层 `AndroidEmulator` 调度循环提交的让出/阻塞请求
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadYieldRequest {
     BlockMutex { mutex: u64, resume_ret: u64 },
@@ -51,8 +83,37 @@ pub enum ThreadYieldRequest {
         deadline_ns: Option<u64>,
     },
     BlockJoin { target_tid: u64, retval_ptr: u64 },
-    YieldNow { resume_ret: u64, wake_ns: Option<u64> },
+    BlockFutex {
+        uaddr: u64,
+        bitset: u32,
+        clk_id: i32,
+        deadline_ns: Option<u64>,
+    },
+    BlockRwLock { rwlock: u64, is_write: bool },
+    BlockSem {
+        sem: u64,
+        clk_id: i32,
+        deadline_ns: Option<u64>,
+    },
+    BlockBarrier { barrier: u64, generation: u64 },
+    YieldNow {
+        resume_ret: u64,
+        wake_ns: Option<u64>,
+        from_syscall: bool,
+    },
     ExitWorker { retval: u64 },
+}
+
+impl ThreadYieldRequest {
+    /// 是否由原生 `SVC #0` 系统调用触发（True 时恢复点应保持在 `svc + 4`，而非调用方 `LR`）
+    #[inline]
+    pub fn is_from_syscall(&self) -> bool {
+        match *self {
+            ThreadYieldRequest::BlockFutex { .. } => true,
+            ThreadYieldRequest::YieldNow { from_syscall, .. } => from_syscall,
+            _ => false,
+        }
+    }
 }
 
 /// 协作式多线程控制块
@@ -71,6 +132,10 @@ pub struct ManagedThread {
     pub state: ThreadBlockState,
     pub saved_ctx: Option<GenericCpuContext>,
     pub pending_resume_ret: Option<u64>,
+    pub pending_resume_errno: Option<i32>,
+    pub exit_retval: Option<u64>,
+    pub destructor_round: u8,
+    pub destructor_cursor: u32,
     pub executed_slices: u64,
 }
 
@@ -78,10 +143,88 @@ pub struct ManagedThread {
 struct MutexState {
     owner: Option<u64>,
     lock_count: u32,
+    mutex_type: i32,
     waiters: VecDeque<u64>,
 }
 
-/// 面向真实 `pthread_create` / `pthread_mutex_*` / `pthread_cond_*` / `pthread_join` 的全后端协作式线程调度器
+#[derive(Debug, Clone, Default)]
+struct RwLockState {
+    readers: Vec<(u64, u32)>,
+    writer: Option<u64>,
+    waiters: VecDeque<(u64, bool)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SemState {
+    count: u32,
+    waiters: VecDeque<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct BarrierState {
+    count: u32,
+    arrived: u32,
+    generation: u64,
+    waiters: VecDeque<u64>,
+}
+
+/// 互斥锁可序列化磁带状态
+#[derive(Debug, Clone)]
+pub(crate) struct MutexTapeState {
+    pub owner: Option<u64>,
+    pub lock_count: u32,
+    pub mutex_type: i32,
+    pub waiters: Vec<u64>,
+}
+
+/// 读写锁可序列化磁带状态
+#[derive(Debug, Clone)]
+pub(crate) struct RwLockTapeState {
+    pub readers: Vec<(u64, u32)>,
+    pub writer: Option<u64>,
+    pub waiters: Vec<(u64, bool)>,
+}
+
+/// 计数信号量可序列化磁带状态
+#[derive(Debug, Clone)]
+pub(crate) struct SemTapeState {
+    pub count: u32,
+    pub waiters: Vec<u64>,
+}
+
+/// 屏障可序列化磁带状态
+#[derive(Debug, Clone)]
+pub(crate) struct BarrierTapeState {
+    pub count: u32,
+    pub arrived: u32,
+    pub generation: u64,
+    pub waiters: Vec<u64>,
+}
+
+/// `ThreadManager` 完整 `.rtape` v3 持久化状态
+#[derive(Debug, Clone)]
+pub(crate) struct ThreadManagerTapeState {
+    pub current_tid: u64,
+    pub next_tid: u64,
+    pub next_slot: u64,
+    pub slice_insns: usize,
+    pub max_switches: usize,
+    pub threads: Vec<ManagedThread>,
+    pub run_queue: Vec<u64>,
+    pub mutexes: Vec<(u64, MutexTapeState)>,
+    pub mutexattr_type: Vec<(u64, i32)>,
+    pub cond_waiters: Vec<(u64, Vec<u64>)>,
+    pub cond_clock: Vec<(u64, i32)>,
+    pub condattr_clock: Vec<(u64, i32)>,
+    pub futex_waiters: Vec<(u64, Vec<u64>)>,
+    pub rwlocks: Vec<(u64, RwLockTapeState)>,
+    pub semaphores: Vec<(u64, SemTapeState)>,
+    pub barriers: Vec<(u64, BarrierTapeState)>,
+    pub pthread_keys: Vec<(u64, u32, u64)>,
+    pub pthread_key_destructors: Vec<(u32, u64)>,
+}
+
+/// 面向真实 `pthread_*` / `sem_*` / `SYS_futex` 的全后端协作式线程调度器
 #[derive(Debug, Clone)]
 pub struct ThreadManager {
     pub in_scheduler_loop: bool,
@@ -93,10 +236,16 @@ pub struct ThreadManager {
     threads: BTreeMap<u64, ManagedThread>,
     run_queue: VecDeque<u64>,
     mutexes: HashMap<u64, MutexState>,
+    mutexattr_type: HashMap<u64, i32>,
     cond_waiters: HashMap<u64, VecDeque<u64>>,
     cond_clock: HashMap<u64, i32>,
     condattr_clock: HashMap<u64, i32>,
+    futex_waiters: HashMap<u64, VecDeque<u64>>,
+    rwlocks: HashMap<u64, RwLockState>,
+    semaphores: HashMap<u64, SemState>,
+    barriers: HashMap<u64, BarrierState>,
     pub pthread_keys: HashMap<(u64, u32), u64>,
+    pub pthread_key_destructors: HashMap<u32, u64>,
     pub pending_yield: Option<ThreadYieldRequest>,
 }
 
@@ -118,10 +267,16 @@ impl ThreadManager {
             threads: BTreeMap::new(),
             run_queue: VecDeque::new(),
             mutexes: HashMap::new(),
+            mutexattr_type: HashMap::new(),
             cond_waiters: HashMap::new(),
             cond_clock: HashMap::new(),
             condattr_clock: HashMap::new(),
+            futex_waiters: HashMap::new(),
+            rwlocks: HashMap::new(),
+            semaphores: HashMap::new(),
+            barriers: HashMap::new(),
             pthread_keys: HashMap::new(),
+            pthread_key_destructors: HashMap::new(),
             pending_yield: None,
         }
     }
@@ -157,6 +312,10 @@ impl ThreadManager {
                 state: ThreadBlockState::Running,
                 saved_ctx: None,
                 pending_resume_ret: None,
+                pending_resume_errno: None,
+                exit_retval: None,
+                destructor_round: 0,
+                destructor_cursor: 0,
                 executed_slices: 0,
             });
     }
@@ -192,6 +351,10 @@ impl ThreadManager {
                 state: ThreadBlockState::Ready,
                 saved_ctx: None,
                 pending_resume_ret: None,
+                pending_resume_errno: None,
+                exit_retval: None,
+                destructor_round: 0,
+                destructor_cursor: 0,
                 executed_slices: 0,
             },
         );
@@ -290,9 +453,56 @@ impl ThreadManager {
         found
     }
 
-    pub fn mutex_init(&mut self, addr: u64) {
+    // ========================================================================
+    // pthread_mutex & pthread_mutexattr
+    // ========================================================================
+
+    pub fn mutexattr_init(&mut self, attr: u64) {
+        if attr != 0 {
+            self.mutexattr_type.insert(attr, PTHREAD_MUTEX_NORMAL);
+        }
+    }
+
+    pub fn mutexattr_settype(&mut self, attr: u64, kind: i32) -> u64 {
+        if !matches!(
+            kind,
+            PTHREAD_MUTEX_NORMAL | PTHREAD_MUTEX_RECURSIVE | PTHREAD_MUTEX_ERRORCHECK
+        ) {
+            return PTHREAD_EINVAL;
+        }
+        if attr != 0 {
+            self.mutexattr_type.insert(attr, kind);
+        }
+        0
+    }
+
+    pub fn mutexattr_gettype(&self, attr: u64) -> i32 {
+        self.mutexattr_type
+            .get(&attr)
+            .copied()
+            .unwrap_or(PTHREAD_MUTEX_NORMAL)
+    }
+
+    pub fn mutexattr_destroy(&mut self, attr: u64) {
+        self.mutexattr_type.remove(&attr);
+    }
+
+    pub fn mutex_init(&mut self, addr: u64, attr: u64) {
         if addr != 0 {
-            self.mutexes.insert(addr, MutexState::default());
+            let mutex_type = if attr != 0 {
+                self.mutexattr_gettype(attr)
+            } else {
+                PTHREAD_MUTEX_NORMAL
+            };
+            self.mutexes.insert(
+                addr,
+                MutexState {
+                    owner: None,
+                    lock_count: 0,
+                    mutex_type,
+                    waiters: VecDeque::new(),
+                },
+            );
         }
     }
 
@@ -300,35 +510,42 @@ impl ThreadManager {
         self.mutexes.remove(&addr);
     }
 
-    pub fn mutex_try_acquire(&mut self, addr: u64, tid: u64) -> bool {
+    pub fn mutex_try_acquire(&mut self, addr: u64, tid: u64) -> MutexAcquireResult {
         if addr == 0 {
-            return true;
+            return MutexAcquireResult::Acquired;
         }
         let m = self.mutexes.entry(addr).or_default();
         match m.owner {
             None => {
                 m.owner = Some(tid);
                 m.lock_count = 1;
-                true
+                MutexAcquireResult::Acquired
             }
             Some(owner) if owner == tid => {
-                m.lock_count = m.lock_count.saturating_add(1);
-                true
+                if m.mutex_type == PTHREAD_MUTEX_ERRORCHECK {
+                    MutexAcquireResult::Deadlock
+                } else {
+                    m.lock_count = m.lock_count.saturating_add(1);
+                    MutexAcquireResult::Acquired
+                }
             }
-            Some(_) => false,
+            Some(_) => MutexAcquireResult::Busy,
         }
     }
 
-    pub fn mutex_unlock(&mut self, addr: u64, tid: u64) {
+    pub fn mutex_unlock(&mut self, addr: u64, tid: u64) -> u64 {
         if addr == 0 {
-            return;
+            return 0;
         }
         let mut handoff_waiter: Option<(u64, u64)> = None;
         if let Some(m) = self.mutexes.get_mut(&addr) {
+            if m.mutex_type == PTHREAD_MUTEX_ERRORCHECK && m.owner != Some(tid) {
+                return PTHREAD_EPERM;
+            }
             if m.owner == Some(tid) || m.owner.is_none() {
                 if m.lock_count > 1 && m.owner == Some(tid) {
                     m.lock_count -= 1;
-                    return;
+                    return 0;
                 }
                 m.owner = None;
                 m.lock_count = 0;
@@ -355,6 +572,7 @@ impl ThreadManager {
                 self.run_queue.push_back(waiter_tid);
             }
         }
+        0
     }
 
     pub fn enqueue_mutex_waiter(&mut self, addr: u64, tid: u64, resume_ret: u64) {
@@ -380,9 +598,13 @@ impl ThreadManager {
             if let Some(m) = self.mutexes.get_mut(&addr) {
                 m.lock_count = 1;
             }
-            self.mutex_unlock(addr, tid);
+            let _ = self.mutex_unlock(addr, tid);
         }
     }
+
+    // ========================================================================
+    // pthread_cond & pthread_condattr
+    // ========================================================================
 
     pub fn condattr_init(&mut self, attr: u64) {
         if attr != 0 {
@@ -448,7 +670,7 @@ impl ThreadManager {
     }
 
     fn wake_from_cond(&mut self, tid: u64, mutex: u64, ret_code: u64) {
-        if mutex == 0 || self.mutex_try_acquire(mutex, tid) {
+        if mutex == 0 || matches!(self.mutex_try_acquire(mutex, tid), MutexAcquireResult::Acquired) {
             if let Some(t) = self.threads.get_mut(&tid) {
                 t.state = ThreadBlockState::Ready;
                 t.pending_resume_ret = Some(ret_code);
@@ -498,13 +720,510 @@ impl ThreadManager {
         }
     }
 
-    /// 结束工作线程，释放其持有的互斥锁并唤醒阻塞在 `pthread_join` 上的等待者，返回待写回的 `retval_ptr` 列表
+    // ========================================================================
+    // SYS_futex
+    // ========================================================================
+
+    pub fn enqueue_futex_waiter(
+        &mut self,
+        uaddr: u64,
+        bitset: u32,
+        clk_id: i32,
+        tid: u64,
+        deadline_ns: Option<u64>,
+    ) {
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.state = ThreadBlockState::BlockedFutex {
+                uaddr,
+                bitset,
+                clk_id,
+                deadline_ns,
+            };
+        }
+        let q = self.futex_waiters.entry(uaddr).or_default();
+        if !q.contains(&tid) {
+            q.push_back(tid);
+        }
+    }
+
+    pub fn futex_wake(&mut self, uaddr: u64, max_wake: usize, bitset: u32) -> usize {
+        if max_wake == 0 || bitset == 0 {
+            return 0;
+        }
+        let Some(mut q) = self.futex_waiters.remove(&uaddr) else {
+            return 0;
+        };
+        let mut remaining = VecDeque::new();
+        let mut woken = Vec::new();
+        while let Some(tid) = q.pop_front() {
+            match self.threads.get(&tid).map(|t| t.state) {
+                Some(ThreadBlockState::BlockedFutex {
+                    uaddr: u,
+                    bitset: w_bits,
+                    ..
+                }) if u == uaddr => {
+                    if woken.len() < max_wake && (w_bits & bitset) != 0 {
+                        woken.push(tid);
+                    } else {
+                        remaining.push_back(tid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !remaining.is_empty() {
+            self.futex_waiters.insert(uaddr, remaining);
+        }
+        for &tid in &woken {
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.state = ThreadBlockState::Ready;
+                t.pending_resume_ret = Some(0);
+            }
+            if !self.run_queue.contains(&tid) {
+                self.run_queue.push_back(tid);
+            }
+        }
+        woken.len()
+    }
+
+    pub fn futex_requeue(
+        &mut self,
+        uaddr: u64,
+        uaddr2: u64,
+        max_wake: usize,
+        max_requeue: usize,
+    ) -> usize {
+        let Some(mut q) = self.futex_waiters.remove(&uaddr) else {
+            return 0;
+        };
+        let mut woken = Vec::new();
+        let mut requeued = Vec::new();
+        let mut remaining = VecDeque::new();
+        while let Some(tid) = q.pop_front() {
+            match self.threads.get(&tid).map(|t| t.state) {
+                Some(ThreadBlockState::BlockedFutex { uaddr: u, .. }) if u == uaddr => {
+                    if woken.len() < max_wake {
+                        woken.push(tid);
+                    } else if requeued.len() < max_requeue {
+                        requeued.push(tid);
+                    } else {
+                        remaining.push_back(tid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !remaining.is_empty() {
+            self.futex_waiters.insert(uaddr, remaining);
+        }
+        for &tid in &woken {
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.state = ThreadBlockState::Ready;
+                t.pending_resume_ret = Some(0);
+            }
+            if !self.run_queue.contains(&tid) {
+                self.run_queue.push_back(tid);
+            }
+        }
+        if !requeued.is_empty() {
+            let dest = self.futex_waiters.entry(uaddr2).or_default();
+            for &tid in &requeued {
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    if let ThreadBlockState::BlockedFutex {
+                        uaddr: ref mut cur_uaddr,
+                        ..
+                    } = t.state
+                    {
+                        *cur_uaddr = uaddr2;
+                    }
+                }
+                if !dest.contains(&tid) {
+                    dest.push_back(tid);
+                }
+            }
+        }
+        woken.len() + requeued.len()
+    }
+
+    // ========================================================================
+    // pthread_rwlock_*
+    // ========================================================================
+
+    pub fn rwlock_init(&mut self, addr: u64) {
+        if addr != 0 {
+            self.rwlocks.insert(addr, RwLockState::default());
+        }
+    }
+
+    pub fn rwlock_destroy(&mut self, addr: u64) {
+        self.rwlocks.remove(&addr);
+    }
+
+    pub fn rwlock_try_rdlock(&mut self, addr: u64, tid: u64) -> bool {
+        if addr == 0 {
+            return true;
+        }
+        let rw = self.rwlocks.entry(addr).or_default();
+        if rw.writer.is_some() {
+            return false;
+        }
+        if let Some((_, cnt)) = rw.readers.iter_mut().find(|(t, _)| *t == tid) {
+            *cnt = cnt.saturating_add(1);
+            return true;
+        }
+        // 若已有写等待者排队则让新读者排队，防止写饥饿
+        if rw.waiters.iter().any(|&(_, is_w)| is_w) {
+            return false;
+        }
+        rw.readers.push((tid, 1));
+        true
+    }
+
+    pub fn rwlock_try_wrlock(&mut self, addr: u64, tid: u64) -> bool {
+        if addr == 0 {
+            return true;
+        }
+        let rw = self.rwlocks.entry(addr).or_default();
+        if rw.writer.is_none() && rw.readers.is_empty() {
+            rw.writer = Some(tid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn enqueue_rwlock_waiter(&mut self, addr: u64, tid: u64, is_write: bool) {
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.state = ThreadBlockState::BlockedRwLock {
+                rwlock: addr,
+                is_write,
+            };
+        }
+        let rw = self.rwlocks.entry(addr).or_default();
+        if !rw.waiters.iter().any(|&(t, _)| t == tid) {
+            rw.waiters.push_back((tid, is_write));
+        }
+    }
+
+    pub fn rwlock_unlock(&mut self, addr: u64, tid: u64) {
+        if addr == 0 {
+            return;
+        }
+        let mut to_wake = Vec::new();
+        if let Some(rw) = self.rwlocks.get_mut(&addr) {
+            if rw.writer == Some(tid) {
+                rw.writer = None;
+            } else if let Some(pos) = rw.readers.iter().position(|&(t, _)| t == tid) {
+                if rw.readers[pos].1 > 1 {
+                    rw.readers[pos].1 -= 1;
+                    return;
+                }
+                rw.readers.remove(pos);
+            } else {
+                return;
+            }
+
+            if rw.writer.is_none() && rw.readers.is_empty() {
+                while let Some(&(wtid, is_write)) = rw.waiters.front() {
+                    let valid = matches!(
+                        self.threads.get(&wtid).map(|t| t.state),
+                        Some(ThreadBlockState::BlockedRwLock { rwlock, is_write: w })
+                            if rwlock == addr && w == is_write
+                    );
+                    if !valid {
+                        rw.waiters.pop_front();
+                        continue;
+                    }
+                    if is_write {
+                        if !to_wake.is_empty() {
+                            // 已唤醒前面一批读者，遇写者停止
+                            break;
+                        }
+                        rw.waiters.pop_front();
+                        rw.writer = Some(wtid);
+                        to_wake.push(wtid);
+                        break;
+                    } else {
+                        rw.waiters.pop_front();
+                        rw.readers.push((wtid, 1));
+                        to_wake.push(wtid);
+                    }
+                }
+            }
+        }
+        for wtid in to_wake {
+            if let Some(wt) = self.threads.get_mut(&wtid) {
+                wt.state = ThreadBlockState::Ready;
+                wt.pending_resume_ret = Some(0);
+            }
+            if !self.run_queue.contains(&wtid) {
+                self.run_queue.push_back(wtid);
+            }
+        }
+    }
+
+    pub fn release_all_rwlocks_owned_by(&mut self, tid: u64) {
+        let owned: Vec<u64> = self
+            .rwlocks
+            .iter()
+            .filter_map(|(&addr, rw)| {
+                (rw.writer == Some(tid) || rw.readers.iter().any(|&(t, _)| t == tid))
+                    .then_some(addr)
+            })
+            .collect();
+        for addr in owned {
+            if let Some(rw) = self.rwlocks.get_mut(&addr) {
+                if let Some((_, cnt)) = rw.readers.iter_mut().find(|(t, _)| *t == tid) {
+                    *cnt = 1;
+                }
+            }
+            self.rwlock_unlock(addr, tid);
+        }
+    }
+
+    // ========================================================================
+    // POSIX Semaphores (`sem_*`)
+    // ========================================================================
+
+    pub fn sem_init(&mut self, addr: u64, value: u32) {
+        if addr != 0 {
+            self.semaphores.insert(
+                addr,
+                SemState {
+                    count: value,
+                    waiters: VecDeque::new(),
+                },
+            );
+        }
+    }
+
+    pub fn sem_destroy(&mut self, addr: u64) {
+        self.semaphores.remove(&addr);
+    }
+
+    pub fn sem_getvalue(&self, addr: u64) -> i32 {
+        self.semaphores
+            .get(&addr)
+            .map(|s| s.count as i32)
+            .unwrap_or(0)
+    }
+
+    pub fn sem_try_wait(&mut self, addr: u64) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let s = self.semaphores.entry(addr).or_default();
+        if s.count > 0 {
+            s.count -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn enqueue_sem_waiter(
+        &mut self,
+        sem: u64,
+        clk_id: i32,
+        tid: u64,
+        deadline_ns: Option<u64>,
+    ) {
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.state = ThreadBlockState::BlockedSem {
+                sem,
+                clk_id,
+                deadline_ns,
+            };
+        }
+        let s = self.semaphores.entry(sem).or_default();
+        if !s.waiters.contains(&tid) {
+            s.waiters.push_back(tid);
+        }
+    }
+
+    pub fn sem_post(&mut self, addr: u64) {
+        if addr == 0 {
+            return;
+        }
+        let mut woken = None;
+        let s = self.semaphores.entry(addr).or_default();
+        while let Some(wtid) = s.waiters.pop_front() {
+            if matches!(
+                self.threads.get(&wtid).map(|t| t.state),
+                Some(ThreadBlockState::BlockedSem { sem, .. }) if sem == addr
+            ) {
+                woken = Some(wtid);
+                break;
+            }
+        }
+        if let Some(wtid) = woken {
+            if let Some(wt) = self.threads.get_mut(&wtid) {
+                wt.state = ThreadBlockState::Ready;
+                wt.pending_resume_ret = Some(0);
+                wt.pending_resume_errno = None;
+            }
+            if !self.run_queue.contains(&wtid) {
+                self.run_queue.push_back(wtid);
+            }
+        } else {
+            s.count = s.count.saturating_add(1);
+        }
+    }
+
+    // ========================================================================
+    // POSIX Barriers (`pthread_barrier_*`)
+    // ========================================================================
+
+    pub fn barrier_init(&mut self, addr: u64, count: u32) -> u64 {
+        if addr == 0 || count == 0 {
+            return PTHREAD_EINVAL;
+        }
+        self.barriers.insert(
+            addr,
+            BarrierState {
+                count,
+                arrived: 0,
+                generation: 0,
+                waiters: VecDeque::new(),
+            },
+        );
+        0
+    }
+
+    pub fn barrier_destroy(&mut self, addr: u64) -> u64 {
+        if addr == 0 {
+            return PTHREAD_EINVAL;
+        }
+        self.barriers.remove(&addr);
+        0
+    }
+
+    /// 到达屏障：
+    /// - 返回 `Ok(Some(rc))`：无需阻塞（最后一个到达者返回 `PTHREAD_BARRIER_SERIAL_THREAD`）
+    /// - 返回 `Ok(None)`：需要阻塞等待（同时返回当前 `generation`）
+    /// - 返回 `Err(errno)`：无效屏障
+    pub fn barrier_arrive(&mut self, addr: u64, cur_tid: u64) -> Result<Result<u64, u64>, u64> {
+        let Some(b) = self.barriers.get_mut(&addr) else {
+            return Err(PTHREAD_EINVAL);
+        };
+        if b.count <= 1 {
+            b.generation = b.generation.wrapping_add(1);
+            return Ok(Ok(PTHREAD_BARRIER_SERIAL_THREAD));
+        }
+        b.arrived += 1;
+        if b.arrived >= b.count {
+            b.arrived = 0;
+            let released_gen = b.generation;
+            b.generation = b.generation.wrapping_add(1);
+            let waiters: Vec<u64> = b.waiters.drain(..).collect();
+            for wtid in waiters {
+                if matches!(
+                    self.threads.get(&wtid).map(|t| t.state),
+                    Some(ThreadBlockState::BlockedBarrier {
+                        barrier,
+                        generation,
+                    }) if barrier == addr && generation == released_gen
+                ) {
+                    if let Some(wt) = self.threads.get_mut(&wtid) {
+                        wt.state = ThreadBlockState::Ready;
+                        wt.pending_resume_ret = Some(0);
+                    }
+                    if !self.run_queue.contains(&wtid) {
+                        self.run_queue.push_back(wtid);
+                    }
+                }
+            }
+            return Ok(Ok(PTHREAD_BARRIER_SERIAL_THREAD));
+        }
+        let gen = b.generation;
+        if self.in_scheduler_loop && self.has_other_live_threads(cur_tid) {
+            Ok(Err(gen))
+        } else {
+            // 单线程防死锁兜底
+            if let Some(b) = self.barriers.get_mut(&addr) {
+                b.arrived = 0;
+                b.generation = b.generation.wrapping_add(1);
+            }
+            Ok(Ok(PTHREAD_BARRIER_SERIAL_THREAD))
+        }
+    }
+
+    pub fn enqueue_barrier_waiter(&mut self, barrier: u64, generation: u64, tid: u64) {
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.state = ThreadBlockState::BlockedBarrier {
+                barrier,
+                generation,
+            };
+        }
+        if let Some(b) = self.barriers.get_mut(&barrier) {
+            if !b.waiters.contains(&tid) {
+                b.waiters.push_back(tid);
+            }
+        }
+    }
+
+    // ========================================================================
+    // pthread_key destructors
+    // ========================================================================
+
+    pub fn delete_pthread_key(&mut self, key: u32) {
+        self.pthread_key_destructors.remove(&key);
+        self.pthread_keys.retain(|&(_, k), _| k != key);
+    }
+
+    /// 按 POSIX `PTHREAD_DESTRUCTOR_ITERATIONS` (4 轮) 顺序弹出工作线程下一个待执行的非空键析构器 `(destructor_pc, value)`，
+    /// 弹出前先将该键对应的线程私有值清零。
+    pub fn pop_next_key_destructor(&mut self, tid: u64) -> Option<(u64, u64)> {
+        loop {
+            let (round, cursor) = {
+                let t = self.threads.get(&tid)?;
+                if t.destructor_round >= PTHREAD_DESTRUCTOR_ITERATIONS {
+                    return None;
+                }
+                (t.destructor_round, t.destructor_cursor)
+            };
+            let next = self
+                .pthread_keys
+                .iter()
+                .filter_map(|(&(t_id, key), &val)| {
+                    if t_id == tid && key > cursor && val != 0 {
+                        let dtor = self.pthread_key_destructors.get(&key).copied().unwrap_or(0);
+                        (dtor != 0).then_some((key, dtor, val))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|&(key, _, _)| key);
+            if let Some((key, dtor, val)) = next {
+                self.pthread_keys.remove(&(tid, key));
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.destructor_cursor = key;
+                }
+                return Some((dtor, val));
+            }
+            if cursor == 0 {
+                return None;
+            }
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.destructor_round = round.saturating_add(1);
+                t.destructor_cursor = 0;
+            }
+        }
+    }
+
+    // ========================================================================
+    // Thread finish, timers & deadlock fallback
+    // ========================================================================
+
+    /// 结束工作线程，释放其持有的互斥锁与读写锁并唤醒阻塞在 `pthread_join` 上的等待者，返回待写回的 `retval_ptr` 列表
     pub fn finish_thread_collect_join_ptrs(&mut self, tid: u64, retval: u64) -> Vec<u64> {
         if let Some(t) = self.threads.get_mut(&tid) {
             t.state = ThreadBlockState::Finished(retval);
             t.saved_ctx = None;
         }
+        self.pthread_keys.retain(|&(t_id, _), _| t_id != tid);
         self.release_all_mutexes_owned_by(tid);
+        self.release_all_rwlocks_owned_by(tid);
 
         let joiners: Vec<(u64, u64)> = self
             .threads
@@ -536,7 +1255,7 @@ impl ThreadManager {
         ptrs
     }
 
-    /// 查询是否存在带超时的睡眠或条件等待线程
+    /// 查询是否存在带超时的睡眠、条件等待、futex 等待或信号量等待线程
     pub fn has_pending_timers(&self, worker_only: bool) -> bool {
         self.threads.iter().any(|(&tid, t)| {
             (!worker_only || tid != MAIN_THREAD_TID)
@@ -547,11 +1266,19 @@ impl ThreadManager {
                             deadline_ns: Some(_),
                             ..
                         }
+                        | ThreadBlockState::BlockedFutex {
+                            deadline_ns: Some(_),
+                            ..
+                        }
+                        | ThreadBlockState::BlockedSem {
+                            deadline_ns: Some(_),
+                            ..
+                        }
                 )
         })
     }
 
-    /// 跨时钟域计算所有带超时的睡眠 / `pthread_cond_timedwait` 线程中距离各自当前时间最近的剩余纳秒差
+    /// 跨时钟域计算所有带超时的睡眠 / 条件等待 / futex / 信号量等待线程中距离各自当前时间最近的剩余纳秒差
     pub fn next_timer_delta_ns<F>(&self, worker_only: bool, now_for_clk: F) -> Option<u64>
     where
         F: Fn(i32) -> u64,
@@ -569,6 +1296,16 @@ impl ThreadManager {
                     clk_id,
                     deadline_ns: Some(dl),
                     ..
+                }
+                | ThreadBlockState::BlockedFutex {
+                    clk_id,
+                    deadline_ns: Some(dl),
+                    ..
+                }
+                | ThreadBlockState::BlockedSem {
+                    clk_id,
+                    deadline_ns: Some(dl),
+                    ..
                 } => Some(dl.saturating_sub(now_for_clk(clk_id))),
                 _ => None,
             };
@@ -581,13 +1318,15 @@ impl ThreadManager {
         best
     }
 
-    /// 唤醒所有已到期的睡眠与定时条件等待线程（返回唤醒数量）
+    /// 唤醒所有已到期的睡眠、定时条件等待、定时 futex 等待与定时信号量等待线程（返回唤醒数量）
     pub fn wake_expired_timers<F>(&mut self, now_for_clk: F) -> usize
     where
         F: Fn(i32) -> u64,
     {
         let mut expired_sleep = Vec::new();
         let mut expired_cond = Vec::new();
+        let mut expired_futex = Vec::new();
+        let mut expired_sem = Vec::new();
         for (&tid, t) in &self.threads {
             match t.state {
                 ThreadBlockState::Sleeping { wake_ns } if now_for_clk(1) >= wake_ns => {
@@ -600,6 +1339,21 @@ impl ThreadManager {
                     deadline_ns: Some(dl),
                 } if now_for_clk(clk_id) >= dl => {
                     expired_cond.push((tid, cond, mutex));
+                }
+                ThreadBlockState::BlockedFutex {
+                    uaddr,
+                    clk_id,
+                    deadline_ns: Some(dl),
+                    ..
+                } if now_for_clk(clk_id) >= dl => {
+                    expired_futex.push((tid, uaddr));
+                }
+                ThreadBlockState::BlockedSem {
+                    sem,
+                    clk_id,
+                    deadline_ns: Some(dl),
+                } if now_for_clk(clk_id) >= dl => {
+                    expired_sem.push((tid, sem));
                 }
                 _ => {}
             }
@@ -622,10 +1376,37 @@ impl ThreadManager {
             self.wake_from_cond(tid, mutex, PTHREAD_ETIMEDOUT);
             woken += 1;
         }
+        for (tid, uaddr) in expired_futex {
+            if let Some(q) = self.futex_waiters.get_mut(&uaddr) {
+                q.retain(|&w| w != tid);
+            }
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.state = ThreadBlockState::Ready;
+                t.pending_resume_ret = Some((-110i64) as u64);
+            }
+            if !self.run_queue.contains(&tid) {
+                self.run_queue.push_back(tid);
+            }
+            woken += 1;
+        }
+        for (tid, sem) in expired_sem {
+            if let Some(s) = self.semaphores.get_mut(&sem) {
+                s.waiters.retain(|&w| w != tid);
+            }
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.state = ThreadBlockState::Ready;
+                t.pending_resume_ret = Some((-1i64) as u64);
+                t.pending_resume_errno = Some(PTHREAD_ETIMEDOUT as i32);
+            }
+            if !self.run_queue.contains(&tid) {
+                self.run_queue.push_back(tid);
+            }
+            woken += 1;
+        }
         woken
     }
 
-    /// 死锁兜底：当主线程正在条件等待或阻塞、但所有其余线程也均处于无定时阻塞时，返回需要强制唤醒的 `(tid, ret)`
+    /// 死锁兜底：检查主线程是否正处于阻塞状态
     pub fn has_blocked_main(&self) -> bool {
         self.threads.get(&MAIN_THREAD_TID).is_some_and(|t| {
             matches!(
@@ -633,6 +1414,10 @@ impl ThreadManager {
                 ThreadBlockState::BlockedCond { .. }
                     | ThreadBlockState::BlockedMutex { .. }
                     | ThreadBlockState::BlockedJoin { .. }
+                    | ThreadBlockState::BlockedFutex { .. }
+                    | ThreadBlockState::BlockedRwLock { .. }
+                    | ThreadBlockState::BlockedSem { .. }
+                    | ThreadBlockState::BlockedBarrier { .. }
                     | ThreadBlockState::Sleeping { .. }
             )
         })
@@ -686,6 +1471,68 @@ impl ThreadManager {
                 }
                 true
             }
+            ThreadBlockState::BlockedFutex { uaddr, .. } => {
+                if let Some(q) = self.futex_waiters.get_mut(&uaddr) {
+                    q.retain(|&w| w != MAIN_THREAD_TID);
+                }
+                if let Some(t) = self.threads.get_mut(&MAIN_THREAD_TID) {
+                    t.state = ThreadBlockState::Ready;
+                    t.pending_resume_ret = Some((-110i64) as u64);
+                }
+                if !self.run_queue.contains(&MAIN_THREAD_TID) {
+                    self.run_queue.push_back(MAIN_THREAD_TID);
+                }
+                true
+            }
+            ThreadBlockState::BlockedRwLock { rwlock, is_write } => {
+                let rw = self.rwlocks.entry(rwlock).or_default();
+                rw.waiters.retain(|&(w, _)| w != MAIN_THREAD_TID);
+                if is_write {
+                    rw.readers.clear();
+                    rw.writer = Some(MAIN_THREAD_TID);
+                } else {
+                    rw.writer = None;
+                    if !rw.readers.iter().any(|&(t, _)| t == MAIN_THREAD_TID) {
+                        rw.readers.push((MAIN_THREAD_TID, 1));
+                    }
+                }
+                if let Some(t) = self.threads.get_mut(&MAIN_THREAD_TID) {
+                    t.state = ThreadBlockState::Ready;
+                    t.pending_resume_ret = Some(0);
+                }
+                if !self.run_queue.contains(&MAIN_THREAD_TID) {
+                    self.run_queue.push_back(MAIN_THREAD_TID);
+                }
+                true
+            }
+            ThreadBlockState::BlockedSem { sem, .. } => {
+                if let Some(s) = self.semaphores.get_mut(&sem) {
+                    s.waiters.retain(|&w| w != MAIN_THREAD_TID);
+                }
+                if let Some(t) = self.threads.get_mut(&MAIN_THREAD_TID) {
+                    t.state = ThreadBlockState::Ready;
+                    t.pending_resume_ret = Some((-1i64) as u64);
+                    t.pending_resume_errno = Some(PTHREAD_ETIMEDOUT as i32);
+                }
+                if !self.run_queue.contains(&MAIN_THREAD_TID) {
+                    self.run_queue.push_back(MAIN_THREAD_TID);
+                }
+                true
+            }
+            ThreadBlockState::BlockedBarrier { barrier, .. } => {
+                if let Some(b) = self.barriers.get_mut(&barrier) {
+                    b.waiters.retain(|&w| w != MAIN_THREAD_TID);
+                    b.arrived = b.arrived.saturating_sub(1);
+                }
+                if let Some(t) = self.threads.get_mut(&MAIN_THREAD_TID) {
+                    t.state = ThreadBlockState::Ready;
+                    t.pending_resume_ret = Some(0);
+                }
+                if !self.run_queue.contains(&MAIN_THREAD_TID) {
+                    self.run_queue.push_back(MAIN_THREAD_TID);
+                }
+                true
+            }
             ThreadBlockState::Sleeping { .. } => {
                 if let Some(t) = self.threads.get_mut(&MAIN_THREAD_TID) {
                     t.state = ThreadBlockState::Ready;
@@ -700,6 +1547,226 @@ impl ThreadManager {
         }
     }
 
+    // ========================================================================
+    // .rtape v3 Export / Restore
+    // ========================================================================
+
+    pub(crate) fn export_tape_state(&self) -> ThreadManagerTapeState {
+        let mut mutexes: Vec<(u64, MutexTapeState)> = self
+            .mutexes
+            .iter()
+            .map(|(&addr, m)| {
+                (
+                    addr,
+                    MutexTapeState {
+                        owner: m.owner,
+                        lock_count: m.lock_count,
+                        mutex_type: m.mutex_type,
+                        waiters: m.waiters.iter().copied().collect(),
+                    },
+                )
+            })
+            .collect();
+        mutexes.sort_by_key(|(addr, _)| *addr);
+
+        let mut mutexattr_type: Vec<(u64, i32)> =
+            self.mutexattr_type.iter().map(|(&k, &v)| (k, v)).collect();
+        mutexattr_type.sort_by_key(|&(k, _)| k);
+
+        let mut cond_waiters: Vec<(u64, Vec<u64>)> = self
+            .cond_waiters
+            .iter()
+            .map(|(&k, q)| (k, q.iter().copied().collect()))
+            .collect();
+        cond_waiters.sort_by_key(|(k, _)| *k);
+
+        let mut cond_clock: Vec<(u64, i32)> =
+            self.cond_clock.iter().map(|(&k, &v)| (k, v)).collect();
+        cond_clock.sort_by_key(|&(k, _)| k);
+
+        let mut condattr_clock: Vec<(u64, i32)> =
+            self.condattr_clock.iter().map(|(&k, &v)| (k, v)).collect();
+        condattr_clock.sort_by_key(|&(k, _)| k);
+
+        let mut futex_waiters: Vec<(u64, Vec<u64>)> = self
+            .futex_waiters
+            .iter()
+            .map(|(&k, q)| (k, q.iter().copied().collect()))
+            .collect();
+        futex_waiters.sort_by_key(|(k, _)| *k);
+
+        let mut rwlocks: Vec<(u64, RwLockTapeState)> = self
+            .rwlocks
+            .iter()
+            .map(|(&addr, rw)| {
+                (
+                    addr,
+                    RwLockTapeState {
+                        readers: rw.readers.clone(),
+                        writer: rw.writer,
+                        waiters: rw.waiters.iter().copied().collect(),
+                    },
+                )
+            })
+            .collect();
+        rwlocks.sort_by_key(|(addr, _)| *addr);
+
+        let mut semaphores: Vec<(u64, SemTapeState)> = self
+            .semaphores
+            .iter()
+            .map(|(&addr, s)| {
+                (
+                    addr,
+                    SemTapeState {
+                        count: s.count,
+                        waiters: s.waiters.iter().copied().collect(),
+                    },
+                )
+            })
+            .collect();
+        semaphores.sort_by_key(|(addr, _)| *addr);
+
+        let mut barriers: Vec<(u64, BarrierTapeState)> = self
+            .barriers
+            .iter()
+            .map(|(&addr, b)| {
+                (
+                    addr,
+                    BarrierTapeState {
+                        count: b.count,
+                        arrived: b.arrived,
+                        generation: b.generation,
+                        waiters: b.waiters.iter().copied().collect(),
+                    },
+                )
+            })
+            .collect();
+        barriers.sort_by_key(|(addr, _)| *addr);
+
+        let mut pthread_keys: Vec<(u64, u32, u64)> = self
+            .pthread_keys
+            .iter()
+            .map(|(&(tid, k), &v)| (tid, k, v))
+            .collect();
+        pthread_keys.sort_by_key(|&(tid, k, _)| (tid, k));
+
+        let mut pthread_key_destructors: Vec<(u32, u64)> = self
+            .pthread_key_destructors
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        pthread_key_destructors.sort_by_key(|&(k, _)| k);
+
+        ThreadManagerTapeState {
+            current_tid: self.current_tid,
+            next_tid: self.next_tid,
+            next_slot: self.next_slot,
+            slice_insns: self.slice_insns,
+            max_switches: self.max_switches,
+            threads: self.threads.values().cloned().collect(),
+            run_queue: self.run_queue.iter().copied().collect(),
+            mutexes,
+            mutexattr_type,
+            cond_waiters,
+            cond_clock,
+            condattr_clock,
+            futex_waiters,
+            rwlocks,
+            semaphores,
+            barriers,
+            pthread_keys,
+            pthread_key_destructors,
+        }
+    }
+
+    pub(crate) fn restore_tape_state(&mut self, state: ThreadManagerTapeState) {
+        self.in_scheduler_loop = false;
+        self.pending_yield = None;
+        self.current_tid = state.current_tid;
+        self.next_tid = state.next_tid;
+        self.next_slot = state.next_slot;
+        self.slice_insns = state.slice_insns.max(1);
+        self.max_switches = state.max_switches.max(1);
+        self.threads = state.threads.into_iter().map(|t| (t.tid, t)).collect();
+        self.run_queue = state.run_queue.into_iter().collect();
+        self.mutexes = state
+            .mutexes
+            .into_iter()
+            .map(|(addr, m)| {
+                (
+                    addr,
+                    MutexState {
+                        owner: m.owner,
+                        lock_count: m.lock_count,
+                        mutex_type: m.mutex_type,
+                        waiters: m.waiters.into_iter().collect(),
+                    },
+                )
+            })
+            .collect();
+        self.mutexattr_type = state.mutexattr_type.into_iter().collect();
+        self.cond_waiters = state
+            .cond_waiters
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+        self.cond_clock = state.cond_clock.into_iter().collect();
+        self.condattr_clock = state.condattr_clock.into_iter().collect();
+        self.futex_waiters = state
+            .futex_waiters
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+        self.rwlocks = state
+            .rwlocks
+            .into_iter()
+            .map(|(addr, rw)| {
+                (
+                    addr,
+                    RwLockState {
+                        readers: rw.readers,
+                        writer: rw.writer,
+                        waiters: rw.waiters.into_iter().collect(),
+                    },
+                )
+            })
+            .collect();
+        self.semaphores = state
+            .semaphores
+            .into_iter()
+            .map(|(addr, s)| {
+                (
+                    addr,
+                    SemState {
+                        count: s.count,
+                        waiters: s.waiters.into_iter().collect(),
+                    },
+                )
+            })
+            .collect();
+        self.barriers = state
+            .barriers
+            .into_iter()
+            .map(|(addr, b)| {
+                (
+                    addr,
+                    BarrierState {
+                        count: b.count,
+                        arrived: b.arrived,
+                        generation: b.generation,
+                        waiters: b.waiters.into_iter().collect(),
+                    },
+                )
+            })
+            .collect();
+        self.pthread_keys = state
+            .pthread_keys
+            .into_iter()
+            .map(|(tid, k, v)| ((tid, k), v))
+            .collect();
+        self.pthread_key_destructors = state.pthread_key_destructors.into_iter().collect();
+    }
+
     pub fn reset_for_tape_restore(&mut self) {
         self.in_scheduler_loop = false;
         self.current_tid = MAIN_THREAD_TID;
@@ -708,10 +1775,16 @@ impl ThreadManager {
         self.threads.clear();
         self.run_queue.clear();
         self.mutexes.clear();
+        self.mutexattr_type.clear();
         self.cond_waiters.clear();
         self.cond_clock.clear();
         self.condattr_clock.clear();
+        self.futex_waiters.clear();
+        self.rwlocks.clear();
+        self.semaphores.clear();
+        self.barriers.clear();
         self.pthread_keys.clear();
+        self.pthread_key_destructors.clear();
         self.pending_yield = None;
     }
 }

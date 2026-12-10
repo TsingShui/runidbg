@@ -40,6 +40,10 @@ use crate::loader::trampoline::{
 use crate::memory::{BumpAllocator, VmaRegion, PAGE_SIZE};
 use crate::os::device::DeviceProfile;
 use crate::os::net::{NetConfig, NetTapeState, NetVirtualFdTape, PipeChannelTape, VirtualNic};
+use crate::os::task::{
+    BarrierTapeState, ManagedThread, MutexTapeState, RwLockTapeState, SemTapeState,
+    ThreadBlockState, ThreadManagerTapeState,
+};
 use crate::os::vfs::{OpenFile, OpenFileKind, VfsTapeState};
 
 /// 磁带文件魔数与版本号
@@ -1231,11 +1235,6 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     for s in &c.trampolines.slot_names {
         w.str(s)?;
     }
-    w.len_u32(c.trampolines.pthread_keys.len())?;
-    for &(k, v) in &c.trampolines.pthread_keys {
-        w.u32(k);
-        w.u64(v);
-    }
     w.u32(c.trampolines.next_pthread_key);
     w.len_u32(c.trampolines.sigactions.len())?;
     for &(sig, ref act) in &c.trampolines.sigactions {
@@ -1332,6 +1331,7 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
             w.u64(*sz);
         }
     }
+    encode_thread_manager_state(&mut w, &c.trampolines.threads)?;
 
     // 7. JNI
     w.str(&c.jni.package_name)?;
@@ -1711,11 +1711,6 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     for _ in 0..slot_len {
         slot_names.push(r.str()?);
     }
-    let (pk_len, pk_cap) = r.read_count(12)?;
-    let mut pthread_keys = Vec::with_capacity(pk_cap);
-    for _ in 0..pk_len {
-        pthread_keys.push((r.u32()?, r.u64()?));
-    }
     let next_pthread_key = r.u32()?;
     let (sig_len, sig_cap) = r.read_count(36)?;
     let mut sigactions = Vec::with_capacity(sig_cap);
@@ -1893,9 +1888,9 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     } else {
         None
     };
+    let threads = decode_thread_manager_state(r)?;
     let trampolines = TrampolineTapeState {
         slot_names,
-        pthread_keys,
         next_pthread_key,
         sigactions,
         sigmask,
@@ -1910,6 +1905,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         lcg48_state,
         errno_addr,
         hle_data,
+        threads,
     };
 
     // 7. JNI
@@ -2102,6 +2098,568 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         vfs,
         compressed_bytes: 0,
         uncompressed_bytes: 0,
+    })
+}
+
+fn encode_generic_cpu_context(w: &mut BinWriter<'_>, ctx: &GenericCpuContext) {
+    for &x in &ctx.x {
+        w.u64(x);
+    }
+    w.u64(ctx.sp);
+    w.u64(ctx.pc);
+    w.u64(ctx.pstate);
+    w.u64(ctx.tpidr_el0);
+    for &q in &ctx.q {
+        w.u128(q);
+    }
+    w.u32(ctx.fpcr);
+    w.u32(ctx.fpsr);
+}
+
+fn decode_generic_cpu_context(r: &mut BinReader<'_>) -> EmuResult<GenericCpuContext> {
+    let mut x = [0u64; 31];
+    for slot in &mut x {
+        *slot = r.u64()?;
+    }
+    let sp = r.u64()?;
+    let pc = r.u64()?;
+    let pstate = r.u64()? & 0xF000_0000;
+    let tpidr_el0 = r.u64()?;
+    let mut q = [0u128; 32];
+    for slot in &mut q {
+        *slot = r.u128()?;
+    }
+    let fpcr = r.u32()?;
+    let fpsr = r.u32()?;
+    Ok(GenericCpuContext {
+        x,
+        sp,
+        pc,
+        pstate,
+        tpidr_el0,
+        q,
+        fpcr,
+        fpsr,
+    })
+}
+
+fn encode_thread_block_state(w: &mut BinWriter<'_>, state: ThreadBlockState) {
+    match state {
+        ThreadBlockState::Ready => w.u8(0),
+        ThreadBlockState::Running => w.u8(1),
+        ThreadBlockState::BlockedMutex { mutex, resume_ret } => {
+            w.u8(2);
+            w.u64(mutex);
+            w.u64(resume_ret);
+        }
+        ThreadBlockState::BlockedCond {
+            cond,
+            mutex,
+            clk_id,
+            deadline_ns,
+        } => {
+            w.u8(3);
+            w.u64(cond);
+            w.u64(mutex);
+            w.i32(clk_id);
+            w.bool(deadline_ns.is_some());
+            if let Some(dl) = deadline_ns {
+                w.u64(dl);
+            }
+        }
+        ThreadBlockState::BlockedJoin {
+            target_tid,
+            retval_ptr,
+        } => {
+            w.u8(4);
+            w.u64(target_tid);
+            w.u64(retval_ptr);
+        }
+        ThreadBlockState::BlockedFutex {
+            uaddr,
+            bitset,
+            clk_id,
+            deadline_ns,
+        } => {
+            w.u8(5);
+            w.u64(uaddr);
+            w.u32(bitset);
+            w.i32(clk_id);
+            w.bool(deadline_ns.is_some());
+            if let Some(dl) = deadline_ns {
+                w.u64(dl);
+            }
+        }
+        ThreadBlockState::BlockedRwLock { rwlock, is_write } => {
+            w.u8(6);
+            w.u64(rwlock);
+            w.bool(is_write);
+        }
+        ThreadBlockState::BlockedSem {
+            sem,
+            clk_id,
+            deadline_ns,
+        } => {
+            w.u8(7);
+            w.u64(sem);
+            w.i32(clk_id);
+            w.bool(deadline_ns.is_some());
+            if let Some(dl) = deadline_ns {
+                w.u64(dl);
+            }
+        }
+        ThreadBlockState::BlockedBarrier {
+            barrier,
+            generation,
+        } => {
+            w.u8(8);
+            w.u64(barrier);
+            w.u64(generation);
+        }
+        ThreadBlockState::Sleeping { wake_ns } => {
+            w.u8(9);
+            w.u64(wake_ns);
+        }
+        ThreadBlockState::Finished(retval) => {
+            w.u8(10);
+            w.u64(retval);
+        }
+    }
+}
+
+fn decode_thread_block_state(r: &mut BinReader<'_>) -> EmuResult<ThreadBlockState> {
+    match r.u8()? {
+        0 => Ok(ThreadBlockState::Ready),
+        1 => Ok(ThreadBlockState::Running),
+        2 => Ok(ThreadBlockState::BlockedMutex {
+            mutex: r.u64()?,
+            resume_ret: r.u64()?,
+        }),
+        3 => {
+            let cond = r.u64()?;
+            let mutex = r.u64()?;
+            let clk_id = r.i32()?;
+            let deadline_ns = if r.bool()? { Some(r.u64()?) } else { None };
+            Ok(ThreadBlockState::BlockedCond {
+                cond,
+                mutex,
+                clk_id,
+                deadline_ns,
+            })
+        }
+        4 => Ok(ThreadBlockState::BlockedJoin {
+            target_tid: r.u64()?,
+            retval_ptr: r.u64()?,
+        }),
+        5 => {
+            let uaddr = r.u64()?;
+            let bitset = r.u32()?;
+            let clk_id = r.i32()?;
+            let deadline_ns = if r.bool()? { Some(r.u64()?) } else { None };
+            Ok(ThreadBlockState::BlockedFutex {
+                uaddr,
+                bitset,
+                clk_id,
+                deadline_ns,
+            })
+        }
+        6 => Ok(ThreadBlockState::BlockedRwLock {
+            rwlock: r.u64()?,
+            is_write: r.bool()?,
+        }),
+        7 => {
+            let sem = r.u64()?;
+            let clk_id = r.i32()?;
+            let deadline_ns = if r.bool()? { Some(r.u64()?) } else { None };
+            Ok(ThreadBlockState::BlockedSem {
+                sem,
+                clk_id,
+                deadline_ns,
+            })
+        }
+        8 => Ok(ThreadBlockState::BlockedBarrier {
+            barrier: r.u64()?,
+            generation: r.u64()?,
+        }),
+        9 => Ok(ThreadBlockState::Sleeping { wake_ns: r.u64()? }),
+        10 => Ok(ThreadBlockState::Finished(r.u64()?)),
+        other => Err(EmuError::Backend(format!(
+            "未知的 ThreadBlockState tag: {other}"
+        ))),
+    }
+}
+
+fn encode_thread_manager_state(w: &mut BinWriter<'_>, tm: &ThreadManagerTapeState) -> EmuResult<()> {
+    w.u64(tm.current_tid);
+    w.u64(tm.next_tid);
+    w.u64(tm.next_slot);
+    w.u64(tm.slice_insns as u64);
+    w.u64(tm.max_switches as u64);
+
+    w.len_u32(tm.threads.len())?;
+    for t in &tm.threads {
+        w.u64(t.tid);
+        w.u64(t.entry_pc);
+        w.u64(t.arg_x0);
+        w.u64(t.stack_base);
+        w.u64(t.stack_top);
+        w.u64(t.tls_base);
+        w.u64(t.errno_addr);
+        w.bool(t.mapped);
+        w.bool(t.detached);
+        w.bool(t.joined);
+        encode_thread_block_state(w, t.state);
+        w.bool(t.saved_ctx.is_some());
+        if let Some(ref ctx) = t.saved_ctx {
+            encode_generic_cpu_context(w, ctx);
+        }
+        w.bool(t.pending_resume_ret.is_some());
+        if let Some(ret) = t.pending_resume_ret {
+            w.u64(ret);
+        }
+        w.bool(t.pending_resume_errno.is_some());
+        if let Some(err) = t.pending_resume_errno {
+            w.i32(err);
+        }
+        w.bool(t.exit_retval.is_some());
+        if let Some(rv) = t.exit_retval {
+            w.u64(rv);
+        }
+        w.u8(t.destructor_round);
+        w.u32(t.destructor_cursor);
+        w.u64(t.executed_slices);
+    }
+
+    w.len_u32(tm.run_queue.len())?;
+    for &tid in &tm.run_queue {
+        w.u64(tid);
+    }
+
+    w.len_u32(tm.mutexes.len())?;
+    for (addr, m) in &tm.mutexes {
+        w.u64(*addr);
+        w.bool(m.owner.is_some());
+        if let Some(owner) = m.owner {
+            w.u64(owner);
+        }
+        w.u32(m.lock_count);
+        w.i32(m.mutex_type);
+        w.len_u32(m.waiters.len())?;
+        for &wt in &m.waiters {
+            w.u64(wt);
+        }
+    }
+
+    w.len_u32(tm.mutexattr_type.len())?;
+    for &(addr, kind) in &tm.mutexattr_type {
+        w.u64(addr);
+        w.i32(kind);
+    }
+
+    w.len_u32(tm.cond_waiters.len())?;
+    for (cond, waiters) in &tm.cond_waiters {
+        w.u64(*cond);
+        w.len_u32(waiters.len())?;
+        for &wt in waiters {
+            w.u64(wt);
+        }
+    }
+
+    w.len_u32(tm.cond_clock.len())?;
+    for &(cond, clk) in &tm.cond_clock {
+        w.u64(cond);
+        w.i32(clk);
+    }
+
+    w.len_u32(tm.condattr_clock.len())?;
+    for &(attr, clk) in &tm.condattr_clock {
+        w.u64(attr);
+        w.i32(clk);
+    }
+
+    w.len_u32(tm.futex_waiters.len())?;
+    for (uaddr, waiters) in &tm.futex_waiters {
+        w.u64(*uaddr);
+        w.len_u32(waiters.len())?;
+        for &wt in waiters {
+            w.u64(wt);
+        }
+    }
+
+    w.len_u32(tm.rwlocks.len())?;
+    for (addr, rw) in &tm.rwlocks {
+        w.u64(*addr);
+        w.len_u32(rw.readers.len())?;
+        for &(tid, cnt) in &rw.readers {
+            w.u64(tid);
+            w.u32(cnt);
+        }
+        w.bool(rw.writer.is_some());
+        if let Some(wr) = rw.writer {
+            w.u64(wr);
+        }
+        w.len_u32(rw.waiters.len())?;
+        for &(wt, is_write) in &rw.waiters {
+            w.u64(wt);
+            w.bool(is_write);
+        }
+    }
+
+    w.len_u32(tm.semaphores.len())?;
+    for (addr, s) in &tm.semaphores {
+        w.u64(*addr);
+        w.u32(s.count);
+        w.len_u32(s.waiters.len())?;
+        for &wt in &s.waiters {
+            w.u64(wt);
+        }
+    }
+
+    w.len_u32(tm.barriers.len())?;
+    for (addr, b) in &tm.barriers {
+        w.u64(*addr);
+        w.u32(b.count);
+        w.u32(b.arrived);
+        w.u64(b.generation);
+        w.len_u32(b.waiters.len())?;
+        for &wt in &b.waiters {
+            w.u64(wt);
+        }
+    }
+
+    w.len_u32(tm.pthread_keys.len())?;
+    for &(tid, key, val) in &tm.pthread_keys {
+        w.u64(tid);
+        w.u32(key);
+        w.u64(val);
+    }
+
+    w.len_u32(tm.pthread_key_destructors.len())?;
+    for &(key, dtor) in &tm.pthread_key_destructors {
+        w.u32(key);
+        w.u64(dtor);
+    }
+
+    Ok(())
+}
+
+fn decode_thread_manager_state(r: &mut BinReader<'_>) -> EmuResult<ThreadManagerTapeState> {
+    let current_tid = r.u64()?;
+    let next_tid = r.u64()?;
+    let next_slot = r.u64()?;
+    let slice_insns = r.usize_from_u64()?;
+    let max_switches = r.usize_from_u64()?;
+
+    let (t_len, t_cap) = r.read_count(77)?;
+    let mut threads = Vec::with_capacity(t_cap);
+    for _ in 0..t_len {
+        let tid = r.u64()?;
+        let entry_pc = r.u64()?;
+        let arg_x0 = r.u64()?;
+        let stack_base = r.u64()?;
+        let stack_top = r.u64()?;
+        let tls_base = r.u64()?;
+        let errno_addr = r.u64()?;
+        let mapped = r.bool()?;
+        let detached = r.bool()?;
+        let joined = r.bool()?;
+        let state = decode_thread_block_state(r)?;
+        let saved_ctx = if r.bool()? {
+            Some(decode_generic_cpu_context(r)?)
+        } else {
+            None
+        };
+        let pending_resume_ret = if r.bool()? { Some(r.u64()?) } else { None };
+        let pending_resume_errno = if r.bool()? { Some(r.i32()?) } else { None };
+        let exit_retval = if r.bool()? { Some(r.u64()?) } else { None };
+        let destructor_round = r.u8()?;
+        let destructor_cursor = r.u32()?;
+        let executed_slices = r.u64()?;
+        threads.push(ManagedThread {
+            tid,
+            entry_pc,
+            arg_x0,
+            stack_base,
+            stack_top,
+            tls_base,
+            errno_addr,
+            mapped,
+            detached,
+            joined,
+            state,
+            saved_ctx,
+            pending_resume_ret,
+            pending_resume_errno,
+            exit_retval,
+            destructor_round,
+            destructor_cursor,
+            executed_slices,
+        });
+    }
+
+    let (rq_len, rq_cap) = r.read_count(8)?;
+    let mut run_queue = Vec::with_capacity(rq_cap);
+    for _ in 0..rq_len {
+        run_queue.push(r.u64()?);
+    }
+
+    let (m_len, m_cap) = r.read_count(21)?;
+    let mut mutexes = Vec::with_capacity(m_cap);
+    for _ in 0..m_len {
+        let addr = r.u64()?;
+        let owner = if r.bool()? { Some(r.u64()?) } else { None };
+        let lock_count = r.u32()?;
+        let mutex_type = r.i32()?;
+        let (w_len, w_cap) = r.read_count(8)?;
+        let mut waiters = Vec::with_capacity(w_cap);
+        for _ in 0..w_len {
+            waiters.push(r.u64()?);
+        }
+        mutexes.push((
+            addr,
+            MutexTapeState {
+                owner,
+                lock_count,
+                mutex_type,
+                waiters,
+            },
+        ));
+    }
+
+    let (ma_len, ma_cap) = r.read_count(12)?;
+    let mut mutexattr_type = Vec::with_capacity(ma_cap);
+    for _ in 0..ma_len {
+        mutexattr_type.push((r.u64()?, r.i32()?));
+    }
+
+    let (cw_len, cw_cap) = r.read_count(12)?;
+    let mut cond_waiters = Vec::with_capacity(cw_cap);
+    for _ in 0..cw_len {
+        let cond = r.u64()?;
+        let (w_len, w_cap) = r.read_count(8)?;
+        let mut waiters = Vec::with_capacity(w_cap);
+        for _ in 0..w_len {
+            waiters.push(r.u64()?);
+        }
+        cond_waiters.push((cond, waiters));
+    }
+
+    let (cc_len, cc_cap) = r.read_count(12)?;
+    let mut cond_clock = Vec::with_capacity(cc_cap);
+    for _ in 0..cc_len {
+        cond_clock.push((r.u64()?, r.i32()?));
+    }
+
+    let (ca_len, ca_cap) = r.read_count(12)?;
+    let mut condattr_clock = Vec::with_capacity(ca_cap);
+    for _ in 0..ca_len {
+        condattr_clock.push((r.u64()?, r.i32()?));
+    }
+
+    let (fw_len, fw_cap) = r.read_count(12)?;
+    let mut futex_waiters = Vec::with_capacity(fw_cap);
+    for _ in 0..fw_len {
+        let uaddr = r.u64()?;
+        let (w_len, w_cap) = r.read_count(8)?;
+        let mut waiters = Vec::with_capacity(w_cap);
+        for _ in 0..w_len {
+            waiters.push(r.u64()?);
+        }
+        futex_waiters.push((uaddr, waiters));
+    }
+
+    let (rw_len, rw_cap) = r.read_count(17)?;
+    let mut rwlocks = Vec::with_capacity(rw_cap);
+    for _ in 0..rw_len {
+        let addr = r.u64()?;
+        let (rd_len, rd_cap) = r.read_count(12)?;
+        let mut readers = Vec::with_capacity(rd_cap);
+        for _ in 0..rd_len {
+            readers.push((r.u64()?, r.u32()?));
+        }
+        let writer = if r.bool()? { Some(r.u64()?) } else { None };
+        let (w_len, w_cap) = r.read_count(9)?;
+        let mut waiters = Vec::with_capacity(w_cap);
+        for _ in 0..w_len {
+            waiters.push((r.u64()?, r.bool()?));
+        }
+        rwlocks.push((
+            addr,
+            RwLockTapeState {
+                readers,
+                writer,
+                waiters,
+            },
+        ));
+    }
+
+    let (s_len, s_cap) = r.read_count(16)?;
+    let mut semaphores = Vec::with_capacity(s_cap);
+    for _ in 0..s_len {
+        let addr = r.u64()?;
+        let count = r.u32()?;
+        let (w_len, w_cap) = r.read_count(8)?;
+        let mut waiters = Vec::with_capacity(w_cap);
+        for _ in 0..w_len {
+            waiters.push(r.u64()?);
+        }
+        semaphores.push((addr, SemTapeState { count, waiters }));
+    }
+
+    let (b_len, b_cap) = r.read_count(28)?;
+    let mut barriers = Vec::with_capacity(b_cap);
+    for _ in 0..b_len {
+        let addr = r.u64()?;
+        let count = r.u32()?;
+        let arrived = r.u32()?;
+        let generation = r.u64()?;
+        let (w_len, w_cap) = r.read_count(8)?;
+        let mut waiters = Vec::with_capacity(w_cap);
+        for _ in 0..w_len {
+            waiters.push(r.u64()?);
+        }
+        barriers.push((
+            addr,
+            BarrierTapeState {
+                count,
+                arrived,
+                generation,
+                waiters,
+            },
+        ));
+    }
+
+    let (pk_len, pk_cap) = r.read_count(20)?;
+    let mut pthread_keys = Vec::with_capacity(pk_cap);
+    for _ in 0..pk_len {
+        pthread_keys.push((r.u64()?, r.u32()?, r.u64()?));
+    }
+
+    let (pd_len, pd_cap) = r.read_count(12)?;
+    let mut pthread_key_destructors = Vec::with_capacity(pd_cap);
+    for _ in 0..pd_len {
+        pthread_key_destructors.push((r.u32()?, r.u64()?));
+    }
+
+    Ok(ThreadManagerTapeState {
+        current_tid,
+        next_tid,
+        next_slot,
+        slice_insns,
+        max_switches,
+        threads,
+        run_queue,
+        mutexes,
+        mutexattr_type,
+        cond_waiters,
+        cond_clock,
+        condattr_clock,
+        futex_waiters,
+        rwlocks,
+        semaphores,
+        barriers,
+        pthread_keys,
+        pthread_key_destructors,
     })
 }
 

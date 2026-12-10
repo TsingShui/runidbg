@@ -9,6 +9,7 @@ use crate::os::net::{
     parse_sockaddr, serialize_sockaddr, AF_INET, FIONBIO, O_NONBLOCK, SIOCGIFADDR, SIOCGIFCONF,
     SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFNETMASK,
 };
+use crate::os::task::{ThreadManager, ThreadYieldRequest};
 use crate::os::vfs::{VirtualFs, EBADF, EINVAL, ENOSYS};
 
 /// ARM64 Unicorn SVC #0 中断号 (`EXCP_SWI`)
@@ -137,14 +138,14 @@ fn linux_prot_to_uc(prot: u64) -> Prot {
 
 /// 挂载 ARM64 `SVC #0` 系统调用拦截 Hook
 ///
-/// 通过泛型闭包 `get_state` 从 Unicorn UserData (`D`) 中取出 `(&mut MemoryManager, &mut VirtualFs)`，
-/// 实现与宿主状态的完全解耦。
+/// 通过泛型闭包 `get_state` 从 Unicorn UserData (`D`) 中取出
+/// `(&mut MemoryManager, &mut VirtualFs, &mut ThreadManager)`，实现与宿主状态的完全解耦。
 pub fn attach_syscall_hook<'a, D, F>(
     uc: &mut Unicorn<'a, D>,
     get_state: F,
 ) -> EmuResult<UcHookId>
 where
-    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs) + 'a,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager) + 'a,
 {
     attach_syscall_hook_with_interceptor(uc, get_state, |_, _, _| None)
 }
@@ -156,12 +157,27 @@ where
 /// - 返回 `None`：放行给内置 SVC 分发器处理。
 pub fn attach_syscall_hook_with_interceptor<'a, D, F, I>(
     uc: &mut Unicorn<'a, D>,
-    mut get_state: F,
-    mut interceptor: I,
+    get_state: F,
+    interceptor: I,
 ) -> EmuResult<UcHookId>
 where
-    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs) + 'a,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager) + 'a,
     I: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) -> Option<u64> + 'a,
+{
+    attach_syscall_hook_with_post(uc, get_state, interceptor, |_, _, _| {})
+}
+
+/// 挂载带前置拦截器与后置回调（在返回值写入 `X0` 后调用）的 ARM64 `SVC #0` 系统调用 Hook
+pub fn attach_syscall_hook_with_post<'a, D, F, I, P>(
+    uc: &mut Unicorn<'a, D>,
+    mut get_state: F,
+    mut interceptor: I,
+    mut post_hook: P,
+) -> EmuResult<UcHookId>
+where
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager) + 'a,
+    I: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) -> Option<u64> + 'a,
+    P: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) + 'a,
 {
     let hook_id = uc.add_intr_hook(move |uc, intno| {
         if intno != ARM64_EXCP_SWI {
@@ -180,11 +196,18 @@ where
 
         if let Some(custom_ret) = interceptor(uc, nr, &args) {
             let _ = uc.reg_write(RegisterARM64::X0, custom_ret);
+            post_hook(uc, nr, &args);
             return;
         }
 
         let ret = dispatch_syscall(uc, nr, args, &mut get_state);
-        let _ = uc.reg_write(RegisterARM64::X0, ret as u64);
+        let has_yield = get_state(uc.get_data_mut()).2.pending_yield.is_some();
+        if has_yield {
+            let _ = uc.emu_stop();
+        } else {
+            let _ = uc.reg_write(RegisterARM64::X0, ret as u64);
+            post_hook(uc, nr, &args);
+        }
     })?;
 
     Ok(hook_id)
@@ -199,14 +222,14 @@ pub fn dispatch_syscall<B, D, F>(
 ) -> i64
 where
     B: BackendWithData<D> + ?Sized,
-    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager),
 {
     match nr {
         SYS_OPENAT => {
             // openat(dirfd, pathname, flags, mode)
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (mem, vfs) = get_state(uc.get_data_mut());
+            let (mem, vfs, _) = get_state(uc.get_data_mut());
             let path = match vfs.resolve_at_path(dirfd, &raw_path) {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -214,11 +237,11 @@ where
             vfs.open_with_flags(&path, args[2] as u32, mem)
         }
         SYS_CLOSE => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.close(args[0] as i32)
         }
         SYS_LSEEK => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.lseek(args[0] as i32, args[1] as i64, args[2] as i32)
         }
         SYS_READ => {
@@ -226,7 +249,7 @@ where
             let buf_addr = args[1];
             let count = (args[2] as usize).min(16 * 1024 * 1024);
             let data = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 match vfs.read(fd, count) {
                     Ok(d) => d,
                     Err(errno) => return errno,
@@ -245,14 +268,14 @@ where
             if count > 0 && uc.mem_read(buf_addr, &mut buf).is_err() {
                 return EINVAL;
             }
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.write(fd, &buf)
         }
         SYS_READLINKAT => {
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
             let target = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 let path = match vfs.resolve_at_path(dirfd, &raw_path) {
                     Ok(p) => p,
                     Err(e) => return e,
@@ -276,7 +299,7 @@ where
             let fd = args[0] as i32;
             let stat_buf = args[1];
             let (mode, size) = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 match vfs.fstat_fd(fd) {
                     Ok(s) => s,
                     Err(e) => return e,
@@ -296,7 +319,7 @@ where
             let dirp = args[1];
             let count = (args[2] as usize).min(1024 * 1024);
             let bytes = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 match vfs.read_getdents64(fd, count) {
                     Ok(b) => b,
                     Err(e) => return e,
@@ -313,7 +336,7 @@ where
             let count = (args[2] as usize).min(16 * 1024 * 1024);
             let offset = args[3] as usize;
             let data = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 match vfs.pread(fd, offset, count) {
                     Ok(d) => d,
                     Err(e) => return e,
@@ -333,19 +356,19 @@ where
             if count > 0 && uc.mem_read(buf, &mut data).is_err() {
                 return EBADF;
             }
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.write_at(fd, offset, &data)
         }
         SYS_FTRUNCATE => {
             let fd = args[0] as i32;
             let len = args[1];
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.ftruncate(fd, len)
         }
         SYS_MKDIRAT => {
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             let path = match vfs.resolve_at_path(dirfd, &raw_path) {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -355,7 +378,7 @@ where
         SYS_UNLINKAT => {
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             let path = match vfs.resolve_at_path(dirfd, &raw_path) {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -387,7 +410,7 @@ where
             const AT_EMPTY_PATH: u64 = 0x1000;
             let follow_symlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
             let (mode, size) = {
-                let (mem, vfs) = get_state(uc.get_data_mut());
+                let (mem, vfs, _) = get_state(uc.get_data_mut());
                 if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
                     let res = if dirfd == AT_FDCWD {
                         vfs.stat_path_with_follow("/", mem, follow_symlinks)
@@ -418,7 +441,7 @@ where
             0
         }
         SYS_BRK => {
-            let (mem, _) = get_state(uc.get_data_mut());
+            let (mem, _, _) = get_state(uc.get_data_mut());
             mem.brk(args[0]) as i64
         }
         SYS_MMAP => {
@@ -430,7 +453,7 @@ where
             let offset = args[5];
 
             let file_bytes = if fd >= 0 {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 vfs.lseek(fd, offset as i64, 0);
                 vfs.read(fd, len as usize).ok()
             } else {
@@ -442,7 +465,7 @@ where
                 crate::memory::PAGE_SIZE,
             );
             let addr = if hint == 0 {
-                let (mem, _) = get_state(uc.get_data_mut());
+                let (mem, _, _) = get_state(uc.get_data_mut());
                 let mut candidate = crate::memory::MMAP_BASE;
                 for r in mem.regions() {
                     if candidate + aligned_len <= r.start {
@@ -482,11 +505,22 @@ where
             }
             0
         }
+        SYS_SCHED_YIELD => {
+            let (_, _, threads) = get_state(uc.get_data_mut());
+            let cur_tid = threads.current_tid;
+            if threads.in_scheduler_loop && threads.has_other_live_threads(cur_tid) {
+                threads.pending_yield = Some(ThreadYieldRequest::YieldNow {
+                    resume_ret: 0,
+                    wake_ns: None,
+                    from_syscall: true,
+                });
+            }
+            0
+        }
         SYS_MADVISE
         | SYS_RT_SIGACTION
         | SYS_RT_SIGPROCMASK
         | SYS_PRCTL
-        | SYS_SCHED_YIELD
         | SYS_PRLIMIT64 => 0,
         SYS_IOCTL => {
             let fd = args[0] as i32;
@@ -497,7 +531,7 @@ where
                     let mut val_buf = [0u8; 4];
                     if argp != 0 && uc.mem_read(argp, &mut val_buf).is_ok() {
                         let nb = u32::from_le_bytes(val_buf) != 0;
-                        let (_, vfs) = get_state(uc.get_data_mut());
+                        let (_, vfs, _) = get_state(uc.get_data_mut());
                         let _ = vfs.net.set_nonblocking(fd, nb);
                     }
                     0
@@ -572,7 +606,7 @@ where
             let fd = args[0] as i32;
             let cmd = args[1] as i32;
             let arg = args[2] as u32;
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             match cmd {
                 3 => {
                     // F_GETFL
@@ -595,12 +629,12 @@ where
         SYS_EVENTFD2 => {
             let initval = args[0];
             let flags = args[1] as u32;
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             let fd = vfs.alloc_raw_fd();
             vfs.net.create_eventfd(fd, initval, flags)
         }
         SYS_EPOLL_CREATE1 => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             let fd = vfs.alloc_raw_fd();
             vfs.net.create_epoll(fd)
         }
@@ -653,7 +687,7 @@ where
             let fds_ptr = args[0];
             let flags = args[1] as u32;
             let (rfd, wfd, ret) = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 let rfd = vfs.alloc_raw_fd();
                 let wfd = vfs.alloc_raw_fd();
                 let ret = vfs.net.create_pipe(rfd, wfd, flags);
@@ -712,14 +746,14 @@ where
             let domain = args[0] as i32;
             let sock_type = args[1] as i32;
             let protocol = args[2] as i32;
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             let fd = vfs.alloc_raw_fd();
             vfs.net.create_socket(fd, domain, sock_type, protocol)
         }
         SYS_SOCKETPAIR => {
             let sv_ptr = args[3];
             let (fd0, fd1, ret) = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 let fd0 = vfs.alloc_raw_fd();
                 let fd1 = vfs.alloc_raw_fd();
                 let ret = vfs.net.create_pipe(fd0, fd1, 0);
@@ -756,7 +790,7 @@ where
             let addrlen_ptr = args[2];
             let flags = if nr == SYS_ACCEPT4 { args[3] as i32 } else { 0 };
             let (new_fd, res) = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 let new_fd = vfs.alloc_raw_fd();
                 let res = vfs.net.accept(fd, new_fd, flags);
                 (new_fd, res)
@@ -793,7 +827,7 @@ where
             let addr_ptr = args[1];
             let addrlen_ptr = args[2];
             let addr_opt = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 if nr == SYS_GETSOCKNAME {
                     vfs.net.local_addr(fd)
                 } else {
@@ -882,7 +916,7 @@ where
         SYS_PTRACE => 0,
         // 反调试对抗：屏蔽进程自杀信号（`tkill`/`tgkill`），防止反调试检测到异常后自毁
         SYS_TKILL | SYS_TGKILL => 0,
-        // 虚拟时钟加速：`nanosleep(req, rem)` 不做真实宿主睡眠，直接将虚拟单调时钟快进对应纳秒
+        // 虚拟时钟加速：`nanosleep(req, rem)` 多线程协作让出或单线程虚拟单调时钟快进
         SYS_NANOSLEEP => {
             let req_addr = args[0];
             let rem_addr = args[1];
@@ -898,56 +932,154 @@ where
             let delta_ns = (sec as u64)
                 .saturating_mul(1_000_000_000)
                 .saturating_add(nsec as u64);
-            {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                vfs.advance_clock_nanos(delta_ns);
-            }
             if rem_addr != 0 && rem_addr != req_addr {
                 let _ = uc.mem_write(rem_addr, &[0u8; 16]);
             }
+            let (_, vfs, threads) = get_state(uc.get_data_mut());
+            let cur_tid = threads.current_tid;
+            if threads.in_scheduler_loop && threads.has_other_live_threads(cur_tid) {
+                let wake_ns = (delta_ns > 0).then(|| vfs.clock_nanos().saturating_add(delta_ns));
+                threads.pending_yield = Some(ThreadYieldRequest::YieldNow {
+                    resume_ret: 0,
+                    wake_ns,
+                    from_syscall: true,
+                });
+            } else {
+                vfs.advance_clock_nanos(delta_ns);
+            }
             0
         }
-        // 单线程/协作式 futex：防止 Bionic pthread_mutex / pthread_once 在模拟环境中死锁
+        // 完整协作式 futex：支持 FUTEX_WAIT / FUTEX_WAIT_BITSET / FUTEX_WAKE / FUTEX_WAKE_BITSET / FUTEX_REQUEUE / FUTEX_CMP_REQUEUE
         SYS_FUTEX => {
-            // futex(uaddr, op, val, ...)
+            // futex(uaddr, op, val, timeout_or_val2, uaddr2, val3)
             let uaddr = args[0];
-            let op = (args[1] as u32) & 0x7F; // 去除 FUTEX_PRIVATE_FLAG (128)
+            let op_raw = args[1] as u32;
+            let op = op_raw & 0x7F; // 去除 FUTEX_PRIVATE_FLAG (128) 与 FUTEX_CLOCK_REALTIME (256)
+            let is_realtime = (op_raw & 256) != 0;
             let val = args[2] as u32;
             match op {
                 // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
                 0 | 9 => {
                     let mut cur = [0u8; 4];
-                    if uaddr != 0
-                        && uc.mem_read(uaddr, &mut cur).is_ok()
-                        && u32::from_le_bytes(cur) != val
-                    {
+                    if uaddr == 0 || uc.mem_read(uaddr, &mut cur).is_err() {
+                        return -14; // -EFAULT
+                    }
+                    if u32::from_le_bytes(cur) != val {
                         return -11; // -EAGAIN
                     }
-                    0
+                    let bitset = if op == 9 { args[5] as u32 } else { u32::MAX };
+                    if op == 9 && bitset == 0 {
+                        return EINVAL;
+                    }
+                    let timeout_ptr = args[3];
+                    let (clk_id, parsed_ts_ns) = if timeout_ptr != 0 {
+                        let mut ts = [0u8; 16];
+                        if uc.mem_read(timeout_ptr, &mut ts).is_err() {
+                            return -14; // -EFAULT
+                        }
+                        let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                        let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                            return EINVAL;
+                        }
+                        let ns = (sec as u64)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(nsec as u64);
+                        let clk = if op == 9 && is_realtime { 0 } else { 1 };
+                        (clk, Some(ns))
+                    } else {
+                        (if op == 9 && is_realtime { 0 } else { 1 }, None)
+                    };
+                    let (_, vfs, threads) = get_state(uc.get_data_mut());
+                    let deadline_ns = match parsed_ts_ns {
+                        Some(ts_ns) => {
+                            let now_ns = vfs
+                                .current_clock_ns_for_id(clk_id)
+                                .unwrap_or(vfs.mono_clock_ns);
+                            if op == 0 {
+                                // FUTEX_WAIT: 相对超时
+                                if ts_ns == 0 {
+                                    return -110; // -ETIMEDOUT
+                                }
+                                Some(now_ns.saturating_add(ts_ns))
+                            } else {
+                                // FUTEX_WAIT_BITSET: 绝对超时
+                                if now_ns >= ts_ns {
+                                    return -110; // -ETIMEDOUT
+                                }
+                                Some(ts_ns)
+                            }
+                        }
+                        None => None,
+                    };
+                    let cur_tid = threads.current_tid;
+                    if threads.in_scheduler_loop
+                        && (threads.has_other_live_threads(cur_tid) || deadline_ns.is_some())
+                    {
+                        threads.pending_yield = Some(ThreadYieldRequest::BlockFutex {
+                            uaddr,
+                            bitset,
+                            clk_id,
+                            deadline_ns,
+                        });
+                        0
+                    } else if let Some(dl) = deadline_ns {
+                        let now_ns = vfs
+                            .current_clock_ns_for_id(clk_id)
+                            .unwrap_or(vfs.mono_clock_ns);
+                        vfs.advance_clock_nanos(dl.saturating_sub(now_ns));
+                        -110 // -ETIMEDOUT
+                    } else {
+                        0
+                    }
                 }
                 // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
-                1 | 10 => 1,
+                1 | 10 => {
+                    let bitset = if op == 10 { args[5] as u32 } else { u32::MAX };
+                    if op == 10 && bitset == 0 {
+                        return EINVAL;
+                    }
+                    let (_, _, threads) = get_state(uc.get_data_mut());
+                    threads.futex_wake(uaddr, val as usize, bitset) as i64
+                }
+                // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4)
+                3 | 4 => {
+                    if op == 4 {
+                        let mut cur = [0u8; 4];
+                        if uaddr == 0 || uc.mem_read(uaddr, &mut cur).is_err() {
+                            return -14; // -EFAULT
+                        }
+                        if u32::from_le_bytes(cur) != args[5] as u32 {
+                            return -11; // -EAGAIN
+                        }
+                    }
+                    let max_wake = val as usize;
+                    let max_requeue = args[3] as usize;
+                    let uaddr2 = args[4];
+                    let (_, _, threads) = get_state(uc.get_data_mut());
+                    threads.futex_requeue(uaddr, uaddr2, max_wake, max_requeue) as i64
+                }
                 _ => 0,
             }
         }
         SYS_SET_TID_ADDRESS => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.tid as i64
         }
         SYS_GETPID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.pid as i64
         }
         SYS_GETPPID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.ppid as i64
         }
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.uid as i64
         }
         SYS_GETTID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.tid as i64
         }
         SYS_FACCESSAT | SYS_FACCESSAT2 => {
@@ -965,7 +1097,7 @@ where
                 return -14; // -EFAULT
             }
             let raw_path = read_guest_c_string(uc, path_ptr, 1024);
-            let (mem, vfs) = get_state(uc.get_data_mut());
+            let (mem, vfs, _) = get_state(uc.get_data_mut());
             vfs.faccessat(dirfd, &raw_path, mode, flags, mem)
         }
         SYS_SYSINFO => {
@@ -975,7 +1107,7 @@ where
                 return -14; // -EFAULT
             }
             let info_buf = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 build_linux_sysinfo(vfs)
             };
             if uc.mem_write(info_ptr, &info_buf).is_err() {
@@ -988,7 +1120,7 @@ where
             let clk_id = args[0] as i32;
             let tp_addr = args[1];
             {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 if let Err(e) = vfs.clock_resolution_ns(clk_id) {
                     return e;
                 }
@@ -997,7 +1129,7 @@ where
                 return -14; // -EFAULT
             }
             let ns = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 match vfs.current_clock_ns_for_id(clk_id) {
                     Ok(v) => v,
                     Err(e) => return e,
@@ -1018,7 +1150,7 @@ where
             let clk_id = args[0] as i32;
             let res_addr = args[1];
             let res_ns = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 match vfs.clock_resolution_ns(clk_id) {
                     Ok(v) => v,
                     Err(e) => return e,
@@ -1041,7 +1173,7 @@ where
             let req_addr = args[2];
             let rem_addr = args[3];
             {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 if let Err(e) = vfs.validate_clock_nanosleep_id(clk_id) {
                     return e;
                 }
@@ -1060,7 +1192,7 @@ where
                 .saturating_add(nsec as u64);
             let abs_time = (flags & 1) != 0;
             {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 if let Err(e) = vfs.clock_nanosleep(clk_id, abs_time, req_ns) {
                     return e;
                 }
@@ -1074,7 +1206,7 @@ where
             let tv_addr = args[0];
             let tz_addr = args[1];
             let ns = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns)
             };
             let sec = (ns / 1_000_000_000) as i64;
@@ -1095,7 +1227,7 @@ where
             let count = (args[1] as usize).min(4096);
             let mut out = vec![0u8; count];
             {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 vfs.fill_random(&mut out);
             }
             if uc.mem_write(buf_addr, &out).is_err() {
@@ -1107,7 +1239,7 @@ where
             // struct utsname: 6 个 65 字节字段 (sysname, nodename, release, version, machine, domainname)
             let buf_addr = args[0];
             let (release, version) = {
-                let (_, vfs) = get_state(uc.get_data_mut());
+                let (_, vfs, _) = get_state(uc.get_data_mut());
                 let dp = vfs.device_profile();
                 (dp.kernel_release.clone(), dp.kernel_version.clone())
             };
@@ -1136,7 +1268,7 @@ where
             0
         }
         _ => {
-            let (_, vfs) = get_state(uc.get_data_mut());
+            let (_, vfs, _) = get_state(uc.get_data_mut());
             vfs.diag().record_missing_syscall(nr);
             vfs.breadcrumbs()
                 .push(format!("[SVC ENOSYS] nr={nr} (x0=0x{:x})", args[0]));
