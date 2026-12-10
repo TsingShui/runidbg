@@ -21,6 +21,9 @@ mod imp {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{c_int, c_void};
     use std::ptr;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use unicorn_engine::unicorn_const::Prot;
     use unicorn_engine::RegisterARM64;
@@ -88,25 +91,31 @@ mod imp {
         exception: HvVcpuExitException,
     }
 
+    #[allow(non_camel_case_types)]
+    type hv_vcpu_t = u64;
+    #[allow(non_camel_case_types)]
+    type hv_return_t = i32;
+
     #[link(name = "Hypervisor", kind = "framework")]
     unsafe extern "C" {
-        fn hv_vm_create(config: *mut c_void) -> i32;
-        fn hv_vm_destroy() -> i32;
-        fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> i32;
-        fn hv_vm_unmap(ipa: u64, size: usize) -> i32;
+        fn hv_vm_create(config: *mut c_void) -> hv_return_t;
+        fn hv_vm_destroy() -> hv_return_t;
+        fn hv_vm_map(addr: *mut c_void, ipa: u64, size: usize, flags: u64) -> hv_return_t;
+        fn hv_vm_unmap(ipa: u64, size: usize) -> hv_return_t;
         fn hv_vcpu_create(
-            vcpu: *mut u64,
+            vcpu: *mut hv_vcpu_t,
             exit: *mut *mut HvVcpuExit,
             config: *mut c_void,
-        ) -> i32;
-        fn hv_vcpu_destroy(vcpu: u64) -> i32;
-        fn hv_vcpu_run(vcpu: u64) -> i32;
-        fn hv_vcpu_get_reg(vcpu: u64, reg: u32, value: *mut u64) -> i32;
-        fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
-        fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut u128) -> i32;
-        fn hv_vcpu_set_simd_fp_reg(vcpu: u64, reg: u32, value: u128) -> i32;
-        fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> i32;
-        fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> i32;
+        ) -> hv_return_t;
+        fn hv_vcpu_destroy(vcpu: hv_vcpu_t) -> hv_return_t;
+        fn hv_vcpu_run(vcpu: hv_vcpu_t) -> hv_return_t;
+        fn hv_vcpus_exit(vcpus: *const hv_vcpu_t, vcpu_count: u32) -> hv_return_t;
+        fn hv_vcpu_get_reg(vcpu: hv_vcpu_t, reg: u32, value: *mut u64) -> hv_return_t;
+        fn hv_vcpu_set_reg(vcpu: hv_vcpu_t, reg: u32, value: u64) -> hv_return_t;
+        fn hv_vcpu_get_simd_fp_reg(vcpu: hv_vcpu_t, reg: u32, value: *mut u128) -> hv_return_t;
+        fn hv_vcpu_set_simd_fp_reg(vcpu: hv_vcpu_t, reg: u32, value: u128) -> hv_return_t;
+        fn hv_vcpu_get_sys_reg(vcpu: hv_vcpu_t, reg: u16, value: *mut u64) -> hv_return_t;
+        fn hv_vcpu_set_sys_reg(vcpu: hv_vcpu_t, reg: u16, value: u64) -> hv_return_t;
     }
 
     unsafe extern "C" {
@@ -138,8 +147,154 @@ mod imp {
         )))
     }
 
+    #[derive(Clone, Copy)]
+    struct HvArmedTimer {
+        deadline: Instant,
+        vcpu: hv_vcpu_t,
+    }
+
+    struct HvWatchdogState {
+        shutdown: bool,
+        armed: Option<HvArmedTimer>,
+        timed_out: bool,
+    }
+
+    struct HvWatchdog {
+        shared: Arc<(Mutex<HvWatchdogState>, Condvar)>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    struct HvWatchdogGuard {
+        shared: Arc<(Mutex<HvWatchdogState>, Condvar)>,
+        deadline: Instant,
+        active: bool,
+    }
+
+    impl HvWatchdog {
+        fn new() -> EmuResult<Self> {
+            let shared = Arc::new((
+                Mutex::new(HvWatchdogState {
+                    shutdown: false,
+                    armed: None,
+                    timed_out: false,
+                }),
+                Condvar::new(),
+            ));
+            let worker_shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("hvf-watchdog".to_string())
+                .spawn(move || Self::watchdog_loop(worker_shared))
+                .map_err(|e| {
+                    EmuError::Backend(format!("创建 Hypervisor watchdog 线程失败: {e}"))
+                })?;
+            Ok(Self {
+                shared,
+                thread: Some(handle),
+            })
+        }
+
+        fn watchdog_loop(shared: Arc<(Mutex<HvWatchdogState>, Condvar)>) {
+            let (lock, cvar) = &*shared;
+            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                let Some(armed) = st.armed else {
+                    st = cvar
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                };
+                let now = Instant::now();
+                if now >= armed.deadline {
+                    st.timed_out = true;
+                    let vcpu = armed.vcpu;
+                    // 持锁调用 hv_vcpus_exit，确保 disarm() / Drop 必须等待本次调用返回，
+                    // 杜绝访问已销毁的 vcpu 句柄；随后短等 1ms 防止在进入 hv_vcpu_run 前错过首次 kick
+                    unsafe {
+                        let _ = hv_vcpus_exit(&vcpu, 1);
+                    }
+                    let (next_st, _) = cvar
+                        .wait_timeout(st, Duration::from_millis(1))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = next_st;
+                } else {
+                    let remaining = armed.deadline.saturating_duration_since(now);
+                    let (next_st, _) = cvar
+                        .wait_timeout(st, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = next_st;
+                }
+            }
+        }
+
+        fn arm(&self, deadline: Instant, vcpu: hv_vcpu_t) -> HvWatchdogGuard {
+            let (lock, cvar) = &*self.shared;
+            {
+                let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.timed_out = false;
+                st.armed = Some(HvArmedTimer { deadline, vcpu });
+                cvar.notify_one();
+            }
+            HvWatchdogGuard {
+                shared: Arc::clone(&self.shared),
+                deadline,
+                active: true,
+            }
+        }
+
+        fn shutdown(&mut self) {
+            if let Some(handle) = self.thread.take() {
+                let (lock, cvar) = &*self.shared;
+                {
+                    let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.armed = None;
+                    st.shutdown = true;
+                    cvar.notify_one();
+                }
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for HvWatchdog {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    impl HvWatchdogGuard {
+        fn disarm_and_take_timed_out(&mut self) -> bool {
+            if !self.active {
+                return false;
+            }
+            self.active = false;
+            let (lock, _) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.armed = None;
+            st.timed_out || Instant::now() >= self.deadline
+        }
+
+        fn disarm(&mut self) {
+            if !self.active {
+                return;
+            }
+            self.active = false;
+            let (lock, _) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.armed = None;
+        }
+    }
+
+    impl Drop for HvWatchdogGuard {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+
     pub struct HypervisorCpu {
-        vcpu: u64,
+        vcpu: hv_vcpu_t,
         exit: *mut HvVcpuExit,
         /// 16KB 对齐宿主 IPA 页 -> mmap 宿主虚拟地址
         host_pages_16k: BTreeMap<u64, *mut u8>,
@@ -148,6 +303,7 @@ mod imp {
         /// 初始化完成后置为 true，保护内部 EL1 页表/向量表保留区间 [0x4000, 0xC000) 不被 Guest 覆盖
         vm_initialized: bool,
         stop_requested: bool,
+        watchdog: HvWatchdog,
     }
 
     impl HypervisorCpu {
@@ -164,6 +320,17 @@ mod imp {
                 hv_check(rc, "hv_vcpu_create")?;
             }
 
+            let watchdog = match HvWatchdog::new() {
+                Ok(w) => w,
+                Err(e) => {
+                    unsafe {
+                        let _ = hv_vcpu_destroy(vcpu);
+                        let _ = hv_vm_destroy();
+                    }
+                    return Err(e);
+                }
+            };
+
             let mut cpu = Self {
                 vcpu,
                 exit,
@@ -171,6 +338,7 @@ mod imp {
                 logical_pages_4k: BTreeSet::new(),
                 vm_initialized: false,
                 stop_requested: false,
+                watchdog,
             };
 
             // 1. 映射 16KB 对齐的 Stage-1 L1+L2 恒等页表（512GB Normal Cacheable WBWA，仅前 2MB 只读保 VBAR_EL1）
@@ -263,7 +431,7 @@ mod imp {
         pub fn run_until_trap(
             &mut self,
             start_pc: u64,
-            _timeout_us: u64,
+            timeout_us: u64,
             _max_instructions: usize,
         ) -> RunStopReason {
             self.stop_requested = false;
@@ -282,7 +450,19 @@ mod imp {
                 };
             }
 
-            if let Err(e) = hv_check(unsafe { hv_vcpu_run(self.vcpu) }, "hv_vcpu_run") {
+            let mut watchdog_guard = if timeout_us > 0 {
+                let deadline = Instant::now() + Duration::from_micros(timeout_us);
+                Some(self.watchdog.arm(deadline, self.vcpu))
+            } else {
+                None
+            };
+
+            let run_res = hv_check(unsafe { hv_vcpu_run(self.vcpu) }, "hv_vcpu_run");
+            let timed_out = watchdog_guard
+                .as_mut()
+                .is_some_and(HvWatchdogGuard::disarm_and_take_timed_out);
+
+            if let Err(e) = run_res {
                 return RunStopReason::IllegalInstruction {
                     pc: start_pc,
                     detail: e.to_string(),
@@ -370,7 +550,15 @@ mod imp {
                         }
                     }
                 }
-                HV_EXIT_REASON_CANCELED | HV_EXIT_REASON_VTIMER_ACTIVATED => RunStopReason::Stopped,
+                HV_EXIT_REASON_CANCELED => {
+                    if timed_out && !self.stop_requested {
+                        let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
+                        RunStopReason::Timeout { pc }
+                    } else {
+                        RunStopReason::Stopped
+                    }
+                }
+                HV_EXIT_REASON_VTIMER_ACTIVATED => RunStopReason::Stopped,
                 other => RunStopReason::IllegalInstruction {
                     pc: self.get_reg(HV_REG_PC).unwrap_or(start_pc),
                     detail: format!("Hypervisor 未预期退出码: reason={other}"),
@@ -381,6 +569,8 @@ mod imp {
 
     impl Drop for HypervisorCpu {
         fn drop(&mut self) {
+            // 必须先停止并 join watchdog 线程，再销毁 vCPU，避免 hv_vcpus_exit 访问已销毁句柄
+            self.watchdog.shutdown();
             unsafe {
                 let _ = hv_vcpu_destroy(self.vcpu);
             }

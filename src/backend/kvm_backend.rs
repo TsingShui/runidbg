@@ -17,6 +17,10 @@ mod imp {
     use std::fs::OpenOptions;
     use std::os::fd::IntoRawFd;
     use std::ptr;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, Once};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use unicorn_engine::unicorn_const::Prot;
     use unicorn_engine::RegisterARM64;
@@ -56,7 +60,19 @@ mod imp {
     const KVM_EXIT_HLT: u32 = 5;
     const KVM_EXIT_MMIO: u32 = 6;
     const KVM_EXIT_FAIL_ENTRY: u32 = 9;
+    const KVM_EXIT_INTR: u32 = 10;
     const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+
+    // Linux UAPI `struct kvm_run` 字段偏移：
+    //   +0: __u8 request_interrupt_window
+    //   +1: __u8 immediate_exit
+    //   +2..+8: __u8 padding1[6]
+    //   +8: __u32 exit_reason
+    const KVM_RUN_IMMEDIATE_EXIT_OFFSET: usize = 1;
+    const KVM_RUN_EXIT_REASON_OFFSET: usize = 8;
+
+    const EINTR: c_int = 4;
+    const SIGUSR1: c_int = 10;
 
     const KVM_GUESTDBG_ENABLE: u32 = 0x0000_0001;
     const KVM_GUESTDBG_USE_SW_BP: u32 = 0x0001_0000;
@@ -137,6 +153,21 @@ mod imp {
         arch_pad: [u64; 64],
     }
 
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct SigSet {
+        val: [c_ulong; 16],
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct SigAction {
+        sa_handler: extern "C" fn(c_int),
+        sa_mask: SigSet,
+        sa_flags: c_int,
+        sa_restorer: Option<extern "C" fn()>,
+    }
+
     unsafe extern "C" {
         fn close(fd: c_int) -> c_int;
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -149,6 +180,197 @@ mod imp {
             offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn sigemptyset(set: *mut SigSet) -> c_int;
+        fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
+        fn pthread_self() -> c_ulong;
+        fn pthread_kill(thread: c_ulong, sig: c_int) -> c_int;
+    }
+
+    static SIGUSR1_ONCE: Once = Once::new();
+
+    extern "C" fn sigusr1_noop_handler(_sig: c_int) {}
+
+    fn ensure_sigusr1_handler() {
+        SIGUSR1_ONCE.call_once(|| unsafe {
+            let mut sa = SigAction {
+                sa_handler: sigusr1_noop_handler,
+                sa_mask: SigSet { val: [0; 16] },
+                // 明确不设置 SA_RESTART，确保踢出时 ioctl(vcpu_fd, KVM_RUN, 0) 立即返回 EINTR
+                sa_flags: 0,
+                sa_restorer: None,
+            };
+            let _ = sigemptyset(&mut sa.sa_mask);
+            let _ = sigaction(SIGUSR1, &sa, ptr::null_mut());
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    struct ImmediateExitPtr(*mut u8);
+
+    // SAFETY: 指向 `KvmCpu` mmap 的 `kvm_run->immediate_exit` 单字节（偏移 +1，1 字节对齐），
+    // 仅通过 `AtomicU8` 访问；`KvmWatchdogGuard` 与 `KvmWatchdog::shutdown()` 共同保证在
+    // `disarm()` 及 `KvmCpu::drop` 解除映射前绝无并发悬垂访问。
+    unsafe impl Send for ImmediateExitPtr {}
+
+    impl ImmediateExitPtr {
+        #[inline]
+        fn store(self, val: u8) {
+            unsafe { AtomicU8::from_ptr(self.0) }.store(val, Ordering::Release);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct KvmArmedTimer {
+        deadline: Instant,
+        vcpu_tid: c_ulong,
+        immediate_exit: ImmediateExitPtr,
+    }
+
+    struct KvmWatchdogState {
+        shutdown: bool,
+        armed: Option<KvmArmedTimer>,
+        timed_out: bool,
+    }
+
+    struct KvmWatchdog {
+        shared: Arc<(Mutex<KvmWatchdogState>, Condvar)>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    struct KvmWatchdogGuard {
+        shared: Arc<(Mutex<KvmWatchdogState>, Condvar)>,
+        immediate_exit: ImmediateExitPtr,
+        deadline: Instant,
+        active: bool,
+    }
+
+    impl KvmWatchdog {
+        fn new() -> EmuResult<Self> {
+            let shared = Arc::new((
+                Mutex::new(KvmWatchdogState {
+                    shutdown: false,
+                    armed: None,
+                    timed_out: false,
+                }),
+                Condvar::new(),
+            ));
+            let worker_shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("kvm-watchdog".to_string())
+                .spawn(move || Self::watchdog_loop(worker_shared))
+                .map_err(|e| EmuError::Backend(format!("创建 KVM watchdog 线程失败: {e}")))?;
+            Ok(Self {
+                shared,
+                thread: Some(handle),
+            })
+        }
+
+        fn watchdog_loop(shared: Arc<(Mutex<KvmWatchdogState>, Condvar)>) {
+            let (lock, cvar) = &*shared;
+            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                let Some(armed) = st.armed else {
+                    st = cvar
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                };
+                let now = Instant::now();
+                if now >= armed.deadline {
+                    st.timed_out = true;
+                    st.armed = None;
+                    // 在持有互斥锁状态下写 immediate_exit=1 并发送 SIGUSR1，
+                    // 确保 disarm() / KvmCpu::drop 无法与本次踢出发生并发竞态
+                    armed.immediate_exit.store(1);
+                    unsafe {
+                        let _ = pthread_kill(armed.vcpu_tid, SIGUSR1);
+                    }
+                } else {
+                    let remaining = armed.deadline.saturating_duration_since(now);
+                    let (next_st, _) = cvar
+                        .wait_timeout(st, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = next_st;
+                }
+            }
+        }
+
+        fn arm(
+            &self,
+            deadline: Instant,
+            vcpu_tid: c_ulong,
+            immediate_exit: ImmediateExitPtr,
+        ) -> KvmWatchdogGuard {
+            let (lock, cvar) = &*self.shared;
+            {
+                let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.timed_out = false;
+                st.armed = Some(KvmArmedTimer {
+                    deadline,
+                    vcpu_tid,
+                    immediate_exit,
+                });
+                cvar.notify_one();
+            }
+            KvmWatchdogGuard {
+                shared: Arc::clone(&self.shared),
+                immediate_exit,
+                deadline,
+                active: true,
+            }
+        }
+
+        fn shutdown(&mut self) {
+            if let Some(handle) = self.thread.take() {
+                let (lock, cvar) = &*self.shared;
+                {
+                    let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.armed = None;
+                    st.shutdown = true;
+                    cvar.notify_one();
+                }
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for KvmWatchdog {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    impl KvmWatchdogGuard {
+        fn is_timed_out(&self) -> bool {
+            if Instant::now() >= self.deadline {
+                return true;
+            }
+            let (lock, _) = &*self.shared;
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .timed_out
+        }
+
+        fn disarm(&mut self) {
+            if !self.active {
+                return;
+            }
+            self.active = false;
+            let (lock, _) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.armed = None;
+            // 在持锁且已解除 armed 后清零 immediate_exit，防止残留值影响后续 KVM_RUN
+            self.immediate_exit.store(0);
+        }
+    }
+
+    impl Drop for KvmWatchdogGuard {
+        fn drop(&mut self) {
+            self.disarm();
+        }
     }
 
     struct KvmSlot {
@@ -171,6 +393,7 @@ mod imp {
         /// 初始化完成后置为 true，保护 EL1 页表/向量表保留区间 [0x4000, 0x9000)
         vm_initialized: bool,
         stop_requested: bool,
+        watchdog: KvmWatchdog,
     }
 
     impl KvmCpu {
@@ -271,6 +494,20 @@ mod imp {
                 )));
             }
 
+            ensure_sigusr1_handler();
+            let watchdog = match KvmWatchdog::new() {
+                Ok(w) => w,
+                Err(e) => {
+                    unsafe {
+                        munmap(run_ptr, run_size);
+                        close(vcpu_fd);
+                        close(vm_fd);
+                        close(kvm_fd);
+                    }
+                    return Err(e);
+                }
+            };
+
             let mut cpu = Self {
                 kvm_fd,
                 vm_fd,
@@ -282,6 +519,7 @@ mod imp {
                 free_slot_ids: Vec::new(),
                 vm_initialized: false,
                 stop_requested: false,
+                watchdog,
             };
 
             // 1. 映射 Stage-1 L1+L2 恒等页表（512GB Normal Cacheable WBWA，仅前 2MB 只读保 VBAR_EL1）
@@ -401,7 +639,7 @@ mod imp {
         pub fn run_until_trap(
             &mut self,
             start_pc: u64,
-            _timeout_us: u64,
+            timeout_us: u64,
             _max_instructions: usize,
         ) -> RunStopReason {
             self.stop_requested = false;
@@ -420,22 +658,66 @@ mod imp {
                 };
             }
 
-            loop {
+            let immediate_exit =
+                ImmediateExitPtr(unsafe { self.run_ptr.add(KVM_RUN_IMMEDIATE_EXIT_OFFSET) });
+            immediate_exit.store(0);
+
+            let mut watchdog_guard = if timeout_us > 0 {
+                let deadline = Instant::now() + Duration::from_micros(timeout_us);
+                let vcpu_tid = unsafe { pthread_self() };
+                Some(self.watchdog.arm(deadline, vcpu_tid, immediate_exit))
+            } else {
+                None
+            };
+
+            let exit_reason = loop {
                 if unsafe { ioctl(self.vcpu_fd, KVM_RUN, 0 as c_ulong) } < 0 {
                     let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(4) {
-                        continue; // EINTR
+                    if err.raw_os_error() == Some(EINTR) {
+                        if watchdog_guard
+                            .as_ref()
+                            .is_some_and(KvmWatchdogGuard::is_timed_out)
+                        {
+                            if let Some(mut guard) = watchdog_guard.take() {
+                                guard.disarm();
+                            }
+                            let pc = self.get_one_reg_u64(REG_PC).unwrap_or(start_pc);
+                            return RunStopReason::Timeout { pc };
+                        }
+                        continue; // 非超时 EINTR，重新进入 KVM_RUN
                     }
                     return RunStopReason::IllegalInstruction {
                         pc: start_pc,
                         detail: format!("KVM_RUN ioctl 返回错误: {err}"),
                     };
                 }
-                break;
+
+                // struct kvm_run.exit_reason 位于偏移 +8 (u32)
+                let reason = unsafe {
+                    ptr::read_volatile(
+                        self.run_ptr.add(KVM_RUN_EXIT_REASON_OFFSET).cast::<u32>(),
+                    )
+                };
+                if reason == KVM_EXIT_INTR {
+                    if watchdog_guard
+                        .as_ref()
+                        .is_some_and(KvmWatchdogGuard::is_timed_out)
+                    {
+                        if let Some(mut guard) = watchdog_guard.take() {
+                            guard.disarm();
+                        }
+                        let pc = self.get_one_reg_u64(REG_PC).unwrap_or(start_pc);
+                        return RunStopReason::Timeout { pc };
+                    }
+                    continue;
+                }
+                break reason;
+            };
+
+            if let Some(mut guard) = watchdog_guard.take() {
+                guard.disarm();
             }
 
-            // struct kvm_run.exit_reason 位于偏移 +8 (u32)
-            let exit_reason = unsafe { ptr::read_volatile(self.run_ptr.add(8).cast::<u32>()) };
             match exit_reason {
                 KVM_EXIT_DEBUG => {
                     // 仅当 PC 落在 EL1 异常向量表 [VBAR_EL1_ADDR, VBAR_EL1_ADDR + 2KB) 内时，
@@ -513,6 +795,8 @@ mod imp {
 
     impl Drop for KvmCpu {
         fn drop(&mut self) {
+            // 必须先停止并 join watchdog 线程，再 munmap kvm_run 共享页与关闭 fd
+            self.watchdog.shutdown();
             for slot in self.slots.values() {
                 unsafe {
                     munmap(slot.host_ptr.cast(), slot.size as usize);
