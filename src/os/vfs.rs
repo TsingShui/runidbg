@@ -151,6 +151,8 @@ pub struct VirtualFs {
     tt_bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>,
     /// 二期时间旅行离线回放专用只读宿主机文件映射（与 `overlay_files` 隔离，保持只读语义）
     replay_host_files: HashMap<String, Vec<u8>>,
+    /// Guest 主动触发的进程退出/中止标记（供 `abort()` / `exit()` / `SYS_exit*` / JNI `FatalError` 通知调度循环安全停止，区别于时间片耗尽或超时）
+    pub stop_requested: bool,
 }
 
 impl Default for VirtualFs {
@@ -241,6 +243,7 @@ impl VirtualFs {
             auxv_overrides: HashMap::new(),
             tt_bus: None,
             replay_host_files: HashMap::new(),
+            stop_requested: false,
         }
     }
 
@@ -437,6 +440,7 @@ impl VirtualFs {
         self.net.restore_tape_state(state.net);
         self.popen_outputs = state.popen_outputs.into_iter().collect();
         self.auxv_overrides = state.auxv_overrides.into_iter().collect();
+        self.stop_requested = false;
     }
 
     pub fn breadcrumbs(&self) -> &BreadcrumbRing {
@@ -585,6 +589,16 @@ impl VirtualFs {
         let realtime_ns = self.apply_realtime_offset(mono_ns);
         let uptime_ns = mono_ns.saturating_sub(self.boot_clock_ns).max(1);
         (mono_ns, realtime_ns, uptime_ns)
+    }
+
+    /// 非破坏性查看指定 Linux `clockid_t` 当前纳秒时间（不步进 `clock_step_ns`，不写 `tt_bus`）
+    pub fn peek_clock_ns_for_id(&self, clk_id: i32) -> u64 {
+        let mono = self.clock_nanos();
+        match clk_id {
+            0 | 5 | 8 | 11 => self.apply_realtime_offset(mono),
+            2 | 3 | 7 | 9 => mono.saturating_sub(self.boot_clock_ns),
+            _ => mono,
+        }
     }
 
     /// 供内置 JNI 时钟方法使用的录制/步进感知快照 `(mono_ns, realtime_ns, uptime_ns)`（走 `current_clock_ns()` 与 `tt_bus` 严格锁步）

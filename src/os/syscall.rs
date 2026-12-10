@@ -1131,6 +1131,7 @@ where
             0
         }
         SYS_EXIT | SYS_EXIT_GROUP => {
+            get_state(uc.get_data_mut()).1.stop_requested = true;
             let _ = CpuBackend::stop(uc);
             0
         }

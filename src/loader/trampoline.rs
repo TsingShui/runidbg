@@ -63,6 +63,8 @@ pub enum HleBuiltin {
     Strspn,
     Strcspn,
     Strdup,
+    Strtok,
+    StrtokR,
     Strerror,
     // 格式化与转换
     Snprintf,
@@ -72,6 +74,8 @@ pub enum HleBuiltin {
     Asprintf,
     Vasprintf,
     Sscanf,
+    Vsprintf,
+    VsprintfChk,
     Vsnprintf,
     VsnprintfChk,
     Atoi,
@@ -99,6 +103,8 @@ pub enum HleBuiltin {
     // Android / 系统 / zlib 杂项
     SystemPropertyGet,
     AndroidLogPrint,
+    AndroidLogVprint,
+    Ptrace,
     Errno,
     Getauxval,
     Getpagesize,
@@ -147,6 +153,23 @@ pub enum HleBuiltin {
     PthreadJoin,
     PthreadDetach,
     PthreadExit,
+    SchedYield,
+    PthreadMutexInit,
+    PthreadMutexLock,
+    PthreadMutexTrylock,
+    PthreadMutexUnlock,
+    PthreadMutexDestroy,
+    PthreadCondInit,
+    PthreadCondWait,
+    PthreadCondTimedwait,
+    PthreadCondTimedwaitMonotonic,
+    PthreadCondSignal,
+    PthreadCondBroadcast,
+    PthreadCondDestroy,
+    PthreadCondattrInit,
+    PthreadCondattrSetclock,
+    PthreadCondattrGetclock,
+    PthreadCondattrDestroy,
     // 非局部跳转与信号处理
     Setjmp,
     Longjmp,
@@ -312,6 +335,8 @@ impl HleBuiltin {
             "strspn" => Some(Self::Strspn),
             "strcspn" => Some(Self::Strcspn),
             "strdup" => Some(Self::Strdup),
+            "strtok" => Some(Self::Strtok),
+            "strtok_r" => Some(Self::StrtokR),
             "strerror" => Some(Self::Strerror),
             "snprintf" => Some(Self::Snprintf),
             "__snprintf_chk" => Some(Self::SnprintfChk),
@@ -320,6 +345,8 @@ impl HleBuiltin {
             "asprintf" => Some(Self::Asprintf),
             "vasprintf" => Some(Self::Vasprintf),
             "sscanf" | "__isoc99_sscanf" => Some(Self::Sscanf),
+            "vsprintf" => Some(Self::Vsprintf),
+            "__vsprintf_chk" => Some(Self::VsprintfChk),
             "vsnprintf" => Some(Self::Vsnprintf),
             "__vsnprintf_chk" => Some(Self::VsnprintfChk),
             "atoi" => Some(Self::Atoi),
@@ -348,6 +375,8 @@ impl HleBuiltin {
             "msync" => Some(Self::Msync),
             "__system_property_get" => Some(Self::SystemPropertyGet),
             "__android_log_print" | "__android_log_write" => Some(Self::AndroidLogPrint),
+            "__android_log_vprint" => Some(Self::AndroidLogVprint),
+            "ptrace" => Some(Self::Ptrace),
             "__errno" => Some(Self::Errno),
             "getauxval" => Some(Self::Getauxval),
             "getpagesize" => Some(Self::Getpagesize),
@@ -421,6 +450,23 @@ impl HleBuiltin {
             "pthread_join" => Some(Self::PthreadJoin),
             "pthread_detach" => Some(Self::PthreadDetach),
             "pthread_exit" => Some(Self::PthreadExit),
+            "sched_yield" => Some(Self::SchedYield),
+            "pthread_mutex_init" => Some(Self::PthreadMutexInit),
+            "pthread_mutex_lock" => Some(Self::PthreadMutexLock),
+            "pthread_mutex_trylock" => Some(Self::PthreadMutexTrylock),
+            "pthread_mutex_unlock" => Some(Self::PthreadMutexUnlock),
+            "pthread_mutex_destroy" => Some(Self::PthreadMutexDestroy),
+            "pthread_cond_init" => Some(Self::PthreadCondInit),
+            "pthread_cond_wait" => Some(Self::PthreadCondWait),
+            "pthread_cond_timedwait" => Some(Self::PthreadCondTimedwait),
+            "pthread_cond_timedwait_monotonic_np" => Some(Self::PthreadCondTimedwaitMonotonic),
+            "pthread_cond_signal" => Some(Self::PthreadCondSignal),
+            "pthread_cond_broadcast" => Some(Self::PthreadCondBroadcast),
+            "pthread_cond_destroy" => Some(Self::PthreadCondDestroy),
+            "pthread_condattr_init" => Some(Self::PthreadCondattrInit),
+            "pthread_condattr_setclock" => Some(Self::PthreadCondattrSetclock),
+            "pthread_condattr_getclock" => Some(Self::PthreadCondattrGetclock),
+            "pthread_condattr_destroy" => Some(Self::PthreadCondattrDestroy),
             "setjmp" | "_setjmp" | "sigsetjmp" => Some(Self::Setjmp),
             "longjmp" | "_longjmp" | "siglongjmp" => Some(Self::Longjmp),
             "sigaction" => Some(Self::Sigaction),
@@ -558,11 +604,8 @@ impl HleBuiltin {
             | "pthread_attr_destroy"
             | "pthread_attr_setdetachstate"
             | "pthread_attr_setstacksize"
-            | "pthread_mutex_init"
-            | "pthread_mutex_lock"
-            | "pthread_mutex_trylock"
-            | "pthread_mutex_unlock"
-            | "pthread_mutex_destroy"
+            | "pthread_setname_np"
+            | "pthread_getname_np"
             | "pthread_mutexattr_init"
             | "pthread_mutexattr_settype"
             | "pthread_mutexattr_destroy"
@@ -571,16 +614,6 @@ impl HleBuiltin {
             | "pthread_rwlock_wrlock"
             | "pthread_rwlock_unlock"
             | "pthread_rwlock_destroy"
-            | "pthread_cond_init"
-            | "pthread_cond_wait"
-            | "pthread_cond_timedwait"
-            | "pthread_cond_signal"
-            | "pthread_cond_broadcast"
-            | "pthread_cond_destroy"
-            | "pthread_condattr_init"
-            | "pthread_condattr_setclock"
-            | "pthread_condattr_getclock"
-            | "pthread_condattr_destroy"
             | "pthread_key_delete" => Some(Self::NoopZero),
             "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
                 Some(Self::EglGetDisplay)
@@ -918,6 +951,10 @@ pub struct TrampolineTable {
     dl_phdr_cache: Option<(u64, usize)>,
     /// 最近一次 EGL 错误码（默认 `0x3000 = EGL_SUCCESS`，`eglGetError()` 读取后复位）
     last_egl_error: u32,
+    /// `strtok()` 内部保存的下一扫查位置指针
+    strtok_state_ptr: u64,
+    /// 协作式多线程调度器（支持 `pthread_create`/`pthread_mutex_*`/`pthread_cond_*`/`pthread_join`）
+    pub(crate) threads: crate::os::ThreadManager,
 }
 
 impl Default for TrampolineTable {
@@ -977,6 +1014,8 @@ impl TrampolineTable {
             egl_str_cache: HashMap::new(),
             dl_phdr_cache: None,
             last_egl_error: 0x3000,
+            strtok_state_ptr: 0,
+            threads: crate::os::ThreadManager::new(),
         }
     }
 
@@ -1007,6 +1046,8 @@ impl TrampolineTable {
             lcg48_state: self.lcg48_state,
             data_symbols: self.data_symbols.clone(),
             next_data_addr: self.next_data_addr,
+            strtok_state_ptr: self.strtok_state_ptr,
+            threads: self.threads.clone(),
         }
     }
 
@@ -1030,6 +1071,8 @@ impl TrampolineTable {
         self.lcg48_state = snap.lcg48_state;
         self.data_symbols = snap.data_symbols.clone();
         self.next_data_addr = snap.next_data_addr;
+        self.strtok_state_ptr = snap.strtok_state_ptr;
+        self.threads = snap.threads.clone();
         self.clear_transient_caches();
     }
 
@@ -1173,6 +1216,8 @@ impl TrampolineTable {
         }
         self.init_builtin_data_symbols(uc, mem)?;
         self.initialized = true;
+        self.strtok_state_ptr = 0;
+        self.threads.reset_for_tape_restore();
         Ok(())
     }
 
@@ -1681,6 +1726,8 @@ impl TrampolineTable {
             self.data_mapped_end = HLE_DATA_BASE;
         }
         self.initialized = true;
+        self.strtok_state_ptr = 0;
+        self.threads.reset_for_tape_restore();
         Ok(())
     }
 }
@@ -1705,6 +1752,8 @@ pub(crate) struct TrampolineSnapshot {
     lcg48_state: u64,
     data_symbols: HashMap<String, (u64, u64)>,
     next_data_addr: u64,
+    strtok_state_ptr: u64,
+    threads: crate::os::ThreadManager,
 }
 
 /// HLE 数据符号区可序列化状态（供 `.rtape` 尾部扩展块 `"HLED"` 持久化，向后兼容旧磁带）
@@ -2863,6 +2912,26 @@ where
                 0
             }
         }
+        HleBuiltin::Strtok => {
+            let cur = if x0 != 0 {
+                x0
+            } else {
+                get_state(uc.get_data_mut()).0.strtok_state_ptr
+            };
+            let (tok, next) = hle_strtok_step(uc, cur, x1);
+            get_state(uc.get_data_mut()).0.strtok_state_ptr = next;
+            tok
+        }
+        HleBuiltin::StrtokR => {
+            if x2 == 0 {
+                0
+            } else {
+                let cur = if x0 != 0 { x0 } else { read_guest_u64(uc, x2) };
+                let (tok, next) = hle_strtok_step(uc, cur, x1);
+                let _ = uc.mem_write(x2, &next.to_le_bytes());
+                tok
+            }
+        }
         HleBuiltin::Snprintf => {
             // int snprintf(char *str, size_t size, const char *format, ...)
             let max_sz = x1 as usize;
@@ -2986,6 +3055,35 @@ where
             } else {
                 (-1i64) as u64
             }
+        }
+        HleBuiltin::Vsprintf => {
+            // int vsprintf(char *str, const char *fmt, va_list ap)
+            let fmt = read_guest_cstr(uc, x1, 4096);
+            let formatted = format_guest_vprintf(uc, &fmt, x2);
+            if x0 != 0 {
+                let mut out = formatted.as_bytes().to_vec();
+                out.push(0);
+                let _ = uc.mem_write(x0, &out);
+            }
+            formatted.len() as u64
+        }
+        HleBuiltin::VsprintfChk => {
+            // int __vsprintf_chk(char *dst, int flags, size_t destlen, const char *fmt, va_list ap)
+            let fmt = read_guest_cstr(uc, x3, 4096);
+            let formatted = format_guest_vprintf(uc, &fmt, x4);
+            if x0 != 0 && x2 != 0 {
+                let bytes = formatted.as_bytes();
+                let copy_len = if x2 == u64::MAX {
+                    bytes.len()
+                } else {
+                    bytes.len().min((x2 as usize).saturating_sub(1))
+                };
+                let mut out = Vec::with_capacity(copy_len + 1);
+                out.extend_from_slice(&bytes[..copy_len]);
+                out.push(0);
+                let _ = uc.mem_write(x0, &out);
+            }
+            formatted.len() as u64
         }
         HleBuiltin::Vsnprintf => {
             // int vsnprintf(char *str, size_t size, const char *fmt, va_list ap)
@@ -3437,6 +3535,23 @@ where
             tracing::info!(target: "runidbg::hle", tag = %tag, "{fmt}");
             fmt.len() as u64
         }
+        HleBuiltin::AndroidLogVprint => {
+            // int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap)
+            let tag = read_guest_cstr(uc, x1, 128);
+            let fmt = read_guest_cstr(uc, x2, 4096);
+            let formatted = format_guest_vprintf(uc, &fmt, x3);
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            vfs.breadcrumbs()
+                .push(format!("[android_log/{tag}] {formatted}"));
+            tracing::info!(target: "runidbg::hle", tag = %tag, "{formatted}");
+            formatted.len() as u64
+        }
+        HleBuiltin::Ptrace => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            vfs.breadcrumbs()
+                .push(format!("[HLE ptrace(req=0x{x0:x})] -> 0"));
+            0
+        }
         HleBuiltin::Errno => {
             let (table, _, _) = get_state(uc.get_data_mut());
             table.errno_addr
@@ -3706,6 +3821,38 @@ where
                             .saturating_mul(1_000_000_000)
                             .saturating_add(nsec as u64);
                         let abs_time = (flags & 1) != 0;
+                        let yield_wake = {
+                            let (table, _, vfs) = get_state(uc.get_data_mut());
+                            if table.threads.enabled
+                                && table.threads.in_scheduler_loop
+                                && table.threads.current_tid != crate::os::MAIN_THREAD_TID
+                                && table.threads.has_other_live_threads(table.threads.current_tid)
+                            {
+                                let delta_ns = if abs_time {
+                                    let cur_ns = vfs
+                                        .current_clock_ns_for_id(clk_id)
+                                        .unwrap_or(vfs.mono_clock_ns);
+                                    req_ns.saturating_sub(cur_ns)
+                                } else {
+                                    req_ns
+                                };
+                                Some(vfs.clock_nanos().saturating_add(delta_ns))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(wake_ns) = yield_wake {
+                            if !abs_time && rem_addr != 0 && rem_addr != req_addr {
+                                let _ = uc.mem_write(rem_addr, &[0u8; 16]);
+                            }
+                            get_state(uc.get_data_mut()).0.threads.pending_yield =
+                                Some(crate::os::ThreadYieldRequest::YieldNow {
+                                    resume_ret: 0,
+                                    wake_ns: Some(wake_ns),
+                                });
+                            let _ = CpuBackend::stop(uc);
+                            return;
+                        }
                         let res = get_state(uc.get_data_mut())
                             .2
                             .clock_nanosleep(clk_id, abs_time, req_ns);
@@ -3875,15 +4022,17 @@ where
             }
         }
         HleBuiltin::Sleep => {
-            let secs = u64::from(x0 as u32);
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.advance_clock_nanos(secs.saturating_mul(1_000_000_000));
+            let delta_ns = u64::from(x0 as u32).saturating_mul(1_000_000_000);
+            if yield_sleep_if_worker(uc, get_state, delta_ns) {
+                return;
+            }
             0
         }
         HleBuiltin::Usleep => {
-            let usecs = u64::from(x0 as u32);
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.advance_clock_nanos(usecs.saturating_mul(1_000));
+            let delta_ns = u64::from(x0 as u32).saturating_mul(1_000);
+            if yield_sleep_if_worker(uc, get_state, delta_ns) {
+                return;
+            }
             0
         }
         HleBuiltin::Nanosleep => {
@@ -3901,12 +4050,11 @@ where
                     let delta_ns = (sec as u64)
                         .saturating_mul(1_000_000_000)
                         .saturating_add(nsec as u64);
-                    {
-                        let (_, _, vfs) = get_state(uc.get_data_mut());
-                        vfs.advance_clock_nanos(delta_ns);
-                    }
                     if x1 != 0 && x1 != x0 {
                         let _ = uc.mem_write(x1, &[0u8; 16]);
+                    }
+                    if yield_sleep_if_worker(uc, get_state, delta_ns) {
+                        return;
                     }
                     0
                 }
@@ -4178,11 +4326,13 @@ where
         HleBuiltin::Abort => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
             vfs.breadcrumbs().push("[HLE FATAL] abort()");
+            vfs.stop_requested = true;
             tracing::error!(target: "runidbg::hle", "Guest 调用 abort()，终止仿真");
             let _ = CpuBackend::stop(uc);
             0
         }
         HleBuiltin::Exit => {
+            get_state(uc.get_data_mut()).2.stop_requested = true;
             let _ = CpuBackend::stop(uc);
             x0
         }
@@ -4324,12 +4474,27 @@ where
         }
         HleBuiltin::PthreadSetSpecific => {
             let (table, _, _) = get_state(uc.get_data_mut());
-            table.pthread_keys.insert(x0 as u32, x1);
+            let cur_tid = table.threads.current_tid;
+            if cur_tid == crate::os::MAIN_THREAD_TID {
+                table.pthread_keys.insert(x0 as u32, x1);
+            } else {
+                table.threads.worker_pthread_keys.insert((cur_tid, x0 as u32), x1);
+            }
             0
         }
         HleBuiltin::PthreadGetSpecific => {
             let (table, _, _) = get_state(uc.get_data_mut());
-            table.pthread_keys.get(&(x0 as u32)).copied().unwrap_or(0)
+            let cur_tid = table.threads.current_tid;
+            if cur_tid == crate::os::MAIN_THREAD_TID {
+                table.pthread_keys.get(&(x0 as u32)).copied().unwrap_or(0)
+            } else {
+                table
+                    .threads
+                    .worker_pthread_keys
+                    .get(&(cur_tid, x0 as u32))
+                    .copied()
+                    .unwrap_or(0)
+            }
         }
         HleBuiltin::Socket => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
@@ -5728,20 +5893,21 @@ where
         }
         HleBuiltin::PthreadCreate => {
             // int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg)
-            // 延迟到 pthread_join 时协作执行：
-            // 1) 后台守护线程（while(1) sleep 心跳/反调试线程，永不 join）不会阻塞主线程导致死循环；
-            // 2) 需要取回结果的工作线程在 pthread_join(tid, &retval) 时执行 start_routine(arg) 并写回 retval。
             let tid_ptr = x0;
             let start_routine = x2;
             let arg = x3;
             let tid = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                let tid = table.next_pthread_tid;
-                table.next_pthread_tid += 1;
-                if start_routine != 0 {
-                    table.pending_threads.insert(tid, (start_routine, arg));
+                if table.threads.enabled {
+                    table.threads.register_worker(start_routine, arg)
+                } else {
+                    let tid = table.next_pthread_tid;
+                    table.next_pthread_tid += 1;
+                    if start_routine != 0 {
+                        table.pending_threads.insert(tid, (start_routine, arg));
+                    }
+                    tid
                 }
-                tid
             };
             if tid_ptr != 0 {
                 let _ = uc.mem_write(tid_ptr, &tid.to_le_bytes());
@@ -5751,7 +5917,16 @@ where
         HleBuiltin::PthreadJoin => {
             // int pthread_join(pthread_t thread, void **retval)
             let cur_sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
-            let pending = {
+            enum JoinAction {
+                Yield,
+                InlineStub {
+                    start_routine: u64,
+                    arg: u64,
+                    retval_slot: u64,
+                },
+                ImmediateRet(Option<u64>),
+            }
+            let action = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 while let Some(&(frame_sp, _)) = table.pthread_exit_stack.last() {
                     if frame_sp < cur_sp {
@@ -5762,35 +5937,115 @@ where
                 }
                 let dummy_slot = table.errno_addr + 8;
                 let retval_slot = if x1 != 0 { x1 } else { dummy_slot };
-                if let Some((start_routine, arg)) = table.pending_threads.remove(&x0) {
+                if table.threads.enabled && table.threads.in_scheduler_loop {
+                    match table.threads.thread(x0).map(|t| (t.state, t.entry_pc, t.arg_x0)) {
+                        Some((crate::os::ThreadBlockState::Finished(val), _, _)) => {
+                            if let Some(t) = table.threads.thread_mut(x0) {
+                                t.joined = true;
+                            }
+                            JoinAction::ImmediateRet(Some(val))
+                        }
+                        Some(_) => {
+                            table.threads.pending_yield =
+                                Some(crate::os::ThreadYieldRequest::BlockJoin {
+                                    target_tid: x0,
+                                    retval_ptr: x1,
+                                });
+                            JoinAction::Yield
+                        }
+                        None => JoinAction::ImmediateRet(None),
+                    }
+                } else if table.threads.enabled {
+                    // 非调度循环内（如 .init_array 期间）回退到内联跳板同步执行
+                    match table.threads.thread(x0).map(|t| (t.state, t.entry_pc, t.arg_x0)) {
+                        Some((crate::os::ThreadBlockState::Finished(val), _, _)) => {
+                            if let Some(t) = table.threads.thread_mut(x0) {
+                                t.joined = true;
+                            }
+                            JoinAction::ImmediateRet(Some(val))
+                        }
+                        Some((_, start_routine, arg)) if start_routine != 0 => {
+                            table
+                                .pthread_exit_stack
+                                .push((cur_sp.wrapping_sub(32), retval_slot));
+                            if let Some(t) = table.threads.thread_mut(x0) {
+                                t.state = crate::os::ThreadBlockState::Finished(0);
+                                t.joined = true;
+                            }
+                            JoinAction::InlineStub {
+                                start_routine,
+                                arg,
+                                retval_slot,
+                            }
+                        }
+                        _ => JoinAction::ImmediateRet(None),
+                    }
+                } else if let Some((start_routine, arg)) = table.pending_threads.remove(&x0) {
                     table
                         .pthread_exit_stack
                         .push((cur_sp.wrapping_sub(32), retval_slot));
-                    Some((start_routine, arg, retval_slot))
+                    JoinAction::InlineStub {
+                        start_routine,
+                        arg,
+                        retval_slot,
+                    }
                 } else {
-                    None
+                    JoinAction::ImmediateRet(None)
                 }
             };
-            if let Some((start_routine, arg, retval_slot)) = pending {
-                let _ = uc.reg_write(RegisterARM64::X0, arg);
-                let _ = uc.reg_write(RegisterARM64::X1, start_routine);
-                let _ = uc.reg_write(RegisterARM64::X2, retval_slot);
-                let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR);
-                return;
+            match action {
+                JoinAction::Yield => {
+                    let _ = CpuBackend::stop(uc);
+                    return;
+                }
+                JoinAction::InlineStub {
+                    start_routine,
+                    arg,
+                    retval_slot,
+                } => {
+                    let _ = uc.reg_write(RegisterARM64::X0, arg);
+                    let _ = uc.reg_write(RegisterARM64::X1, start_routine);
+                    let _ = uc.reg_write(RegisterARM64::X2, retval_slot);
+                    let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR);
+                    return;
+                }
+                JoinAction::ImmediateRet(val_opt) => {
+                    if x1 != 0 {
+                        let _ = uc.mem_write(x1, &val_opt.unwrap_or(0).to_le_bytes());
+                    }
+                    0
+                }
             }
-            if x1 != 0 {
-                let _ = uc.mem_write(x1, &0u64.to_le_bytes());
-            }
-            0
         }
         HleBuiltin::PthreadDetach => {
             let (table, _, _) = get_state(uc.get_data_mut());
-            table.pending_threads.remove(&x0);
+            if table.threads.enabled {
+                table.threads.detach(x0);
+            } else {
+                table.pending_threads.remove(&x0);
+            }
             0
         }
         HleBuiltin::PthreadExit => {
             // void pthread_exit(void *retval)
             let cur_sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
+            let exit_worker = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                if table.threads.enabled
+                    && table.threads.in_scheduler_loop
+                    && table.threads.current_tid != crate::os::MAIN_THREAD_TID
+                {
+                    table.threads.pending_yield =
+                        Some(crate::os::ThreadYieldRequest::ExitWorker { retval: x0 });
+                    true
+                } else {
+                    false
+                }
+            };
+            if exit_worker {
+                let _ = CpuBackend::stop(uc);
+                return;
+            }
             let frame = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 if let Some(&(frame_sp, _)) = table.pthread_exit_stack.last() {
@@ -5810,8 +6065,215 @@ where
                 let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR + 16);
                 return;
             }
+            get_state(uc.get_data_mut()).2.stop_requested = true;
+            let _ = uc.reg_write(RegisterARM64::X0, x0);
             let _ = CpuBackend::stop(uc);
             return;
+        }
+        HleBuiltin::SchedYield => {
+            let should_yield = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                if table.threads.enabled
+                    && table.threads.in_scheduler_loop
+                    && table.threads.has_ready_threads()
+                {
+                    table.threads.pending_yield =
+                        Some(crate::os::ThreadYieldRequest::YieldNow {
+                            resume_ret: 0,
+                            wake_ns: None,
+                        });
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_yield {
+                let _ = CpuBackend::stop(uc);
+                return;
+            }
+            0
+        }
+        HleBuiltin::PthreadMutexInit => {
+            get_state(uc.get_data_mut()).0.threads.mutex_init(x0);
+            0
+        }
+        HleBuiltin::PthreadMutexDestroy => {
+            get_state(uc.get_data_mut()).0.threads.mutex_destroy(x0);
+            0
+        }
+        HleBuiltin::PthreadMutexTrylock => {
+            let (table, _, _) = get_state(uc.get_data_mut());
+            if !table.threads.enabled {
+                0
+            } else {
+                let tid = table.threads.current_tid;
+                if table.threads.mutex_try_acquire(x0, tid) {
+                    0
+                } else {
+                    crate::os::PTHREAD_EBUSY
+                }
+            }
+        }
+        HleBuiltin::PthreadMutexLock => {
+            let should_yield = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                if !table.threads.enabled {
+                    false
+                } else {
+                    let tid = table.threads.current_tid;
+                    if table.threads.mutex_try_acquire(x0, tid) {
+                        false
+                    } else if table.threads.in_scheduler_loop {
+                        table.threads.pending_yield =
+                            Some(crate::os::ThreadYieldRequest::BlockMutex {
+                                mutex: x0,
+                                resume_ret: 0,
+                            });
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_yield {
+                let _ = CpuBackend::stop(uc);
+                return;
+            }
+            0
+        }
+        HleBuiltin::PthreadMutexUnlock => {
+            let (table, _, _) = get_state(uc.get_data_mut());
+            if table.threads.enabled {
+                let tid = table.threads.current_tid;
+                table.threads.mutex_unlock(x0, tid);
+            }
+            0
+        }
+        HleBuiltin::PthreadCondattrInit => {
+            get_state(uc.get_data_mut()).0.threads.condattr_init(x0);
+            0
+        }
+        HleBuiltin::PthreadCondattrSetclock => {
+            get_state(uc.get_data_mut())
+                .0
+                .threads
+                .condattr_setclock(x0, x1 as i32);
+            0
+        }
+        HleBuiltin::PthreadCondattrGetclock => {
+            let clk = get_state(uc.get_data_mut()).0.threads.condattr_getclock(x0);
+            if x1 != 0 {
+                let _ = uc.mem_write(x1, &clk.to_le_bytes());
+            }
+            0
+        }
+        HleBuiltin::PthreadCondattrDestroy => {
+            get_state(uc.get_data_mut()).0.threads.condattr_destroy(x0);
+            0
+        }
+        HleBuiltin::PthreadCondInit => {
+            get_state(uc.get_data_mut()).0.threads.cond_init(x0, x1);
+            0
+        }
+        HleBuiltin::PthreadCondDestroy => {
+            get_state(uc.get_data_mut()).0.threads.cond_destroy(x0);
+            0
+        }
+        HleBuiltin::PthreadCondSignal => {
+            get_state(uc.get_data_mut()).0.threads.cond_signal(x0);
+            0
+        }
+        HleBuiltin::PthreadCondBroadcast => {
+            get_state(uc.get_data_mut()).0.threads.cond_broadcast(x0);
+            0
+        }
+        HleBuiltin::PthreadCondWait => {
+            let should_yield = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                let cur_tid = table.threads.current_tid;
+                if table.threads.enabled
+                    && table.threads.in_scheduler_loop
+                    && table.threads.has_other_live_threads(cur_tid)
+                {
+                    table.threads.mutex_unlock(x1, cur_tid);
+                    let clk_id = table.threads.cond_clock_id(x0);
+                    table.threads.pending_yield =
+                        Some(crate::os::ThreadYieldRequest::BlockCond {
+                            cond: x0,
+                            mutex: x1,
+                            clk_id,
+                            deadline_ns: None,
+                        });
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_yield {
+                let _ = CpuBackend::stop(uc);
+                return;
+            }
+            0
+        }
+        HleBuiltin::PthreadCondTimedwait | HleBuiltin::PthreadCondTimedwaitMonotonic => {
+            let mut ts = [0u8; 16];
+            if x2 == 0 || uc.mem_read(x2, &mut ts).is_err() {
+                22 // EINVAL
+            } else {
+                let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                    22 // EINVAL
+                } else {
+                    let deadline_ns = (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(nsec as u64);
+                    let monotonic_override =
+                        matches!(builtin, HleBuiltin::PthreadCondTimedwaitMonotonic);
+                    enum TimedWaitOutcome {
+                        Yield,
+                        TimedOut,
+                    }
+                    let outcome = {
+                        let (table, _, vfs) = get_state(uc.get_data_mut());
+                        let clk_id = if monotonic_override {
+                            1
+                        } else {
+                            table.threads.cond_clock_id(x0)
+                        };
+                        let now_ns = vfs
+                            .current_clock_ns_for_id(clk_id)
+                            .unwrap_or(vfs.mono_clock_ns);
+                        let cur_tid = table.threads.current_tid;
+                        if now_ns >= deadline_ns {
+                            TimedWaitOutcome::TimedOut
+                        } else if table.threads.enabled
+                            && table.threads.in_scheduler_loop
+                            && table.threads.has_other_live_threads(cur_tid)
+                        {
+                            table.threads.mutex_unlock(x1, cur_tid);
+                            table.threads.pending_yield =
+                                Some(crate::os::ThreadYieldRequest::BlockCond {
+                                    cond: x0,
+                                    mutex: x1,
+                                    clk_id,
+                                    deadline_ns: Some(deadline_ns),
+                                });
+                            TimedWaitOutcome::Yield
+                        } else {
+                            vfs.advance_clock_nanos(deadline_ns.saturating_sub(now_ns));
+                            TimedWaitOutcome::TimedOut
+                        }
+                    };
+                    match outcome {
+                        TimedWaitOutcome::Yield => {
+                            let _ = CpuBackend::stop(uc);
+                            return;
+                        }
+                        TimedWaitOutcome::TimedOut => crate::os::PTHREAD_ETIMEDOUT,
+                    }
+                }
+            }
         }
         HleBuiltin::Setjmp => {
             // int setjmp(jmp_buf env) / int sigsetjmp(sigjmp_buf env, int savesigs)
@@ -6805,6 +7267,67 @@ where
     };
 
     let _ = uc.reg_write(RegisterARM64::X0, ret);
+}
+
+fn yield_sleep_if_worker<B, D, F>(uc: &mut B, get_state: &mut F, delta_ns: u64) -> bool
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
+{
+    let wake_ns_opt = {
+        let (table, _, vfs) = get_state(uc.get_data_mut());
+        let cur_tid = table.threads.current_tid;
+        if table.threads.enabled
+            && table.threads.in_scheduler_loop
+            && cur_tid != crate::os::MAIN_THREAD_TID
+            && table.threads.has_other_live_threads(cur_tid)
+        {
+            Some(vfs.clock_nanos().saturating_add(delta_ns))
+        } else {
+            vfs.advance_clock_nanos(delta_ns);
+            None
+        }
+    };
+    if let Some(wake_ns) = wake_ns_opt {
+        get_state(uc.get_data_mut()).0.threads.pending_yield =
+            Some(crate::os::ThreadYieldRequest::YieldNow {
+                resume_ret: 0,
+                wake_ns: Some(wake_ns),
+            });
+        let _ = CpuBackend::stop(uc);
+        return true;
+    }
+    false
+}
+
+fn hle_strtok_step<B: CpuBackend + ?Sized>(uc: &mut B, cur: u64, delim_ptr: u64) -> (u64, u64) {
+    if cur == 0 {
+        return (0, 0);
+    }
+    let delim = if delim_ptr != 0 {
+        read_guest_cstr_bytes(uc, delim_ptr, 1024)
+    } else {
+        Vec::new()
+    };
+    let s = read_guest_cstr_bytes(uc, cur, 1024 * 1024);
+    let mut start = 0usize;
+    while start < s.len() && delim.contains(&s[start]) {
+        start += 1;
+    }
+    if start >= s.len() {
+        return (0, 0);
+    }
+    let mut end = start;
+    while end < s.len() && !delim.contains(&s[end]) {
+        end += 1;
+    }
+    let next = if end < s.len() {
+        let _ = uc.mem_write(cur + end as u64, &[0u8]);
+        cur + (end as u64) + 1
+    } else {
+        cur + (s.len() as u64)
+    };
+    (cur + start as u64, next)
 }
 
 fn stdio_mode_to_flags(mode: &str) -> (u32, bool) {

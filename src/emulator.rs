@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use unicorn_engine::unicorn_const::{Arch, Mode};
+use unicorn_engine::unicorn_const::{Arch, Mode, Prot};
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
 #[cfg(feature = "dynarmic")]
@@ -22,7 +22,10 @@ use crate::backend::{
     CpuEngine, RunStopReason, SVC_IMM_HLE_TRAMPOLINE, SVC_IMM_JNI_TRAMPOLINE, SVC_IMM_RET_MAGIC,
     SVC_IMM_SYSCALL,
 };
-use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
+use crate::cpu::{
+    CpuContext, DEFAULT_STACK_GUARD, RET_MAGIC_ADDR, TLS_SLOT_ERRNO, TLS_SLOT_SELF,
+    TLS_SLOT_STACK_GUARD, TLS_SLOT_THREAD_ID,
+};
 use crate::crash::{BreadcrumbRing, CrashReport};
 use crate::diag::EnvDiag;
 use crate::error::{EmuError, EmuResult};
@@ -33,8 +36,10 @@ use crate::loader::ApkPackage;
 use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
 use crate::loader::{dispatch_trampoline_slot, DynamicLinker, LoadedModule, TrampolineTable};
 use crate::memory::MemoryManager;
+use crate::os::task::{WORKER_STACK_SIZE, WORKER_TLS_SIZE};
 use crate::os::{
-    attach_syscall_hook_with_interceptor, dispatch_syscall, DeviceProfile, VirtualFs,
+    attach_syscall_hook_with_interceptor, dispatch_syscall, DeviceProfile, ThreadBlockState,
+    ThreadYieldRequest, VirtualFs, MAIN_THREAD_TID,
 };
 use crate::snapshot::EmuSnapshot;
 use crate::tape::{
@@ -61,6 +66,15 @@ pub struct EmuState {
     pub manual_stop: bool,
     /// 二期时间旅行 Hook 触发 `emu_stop()` 时置位，防止同一 PC 后续的 HLE/JNI Code Hook 二次执行
     pub(crate) tt_stopped_at_pc: bool,
+}
+
+enum SchedStepResult {
+    RetMagic,
+    Yield(ThreadYieldRequest),
+    ManualStop,
+    EndWithoutRetMagic { end_pc: u64 },
+    ExternalTimeout { pc: u64 },
+    Crash(EmuError),
 }
 
 fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(UcHookId, UcHookId)> {
@@ -141,6 +155,7 @@ pub struct AndroidEmulatorBuilder {
     heap_size: u64,
     sysroot_dirs: Vec<PathBuf>,
     enable_hle_accel: bool,
+    enable_thread_dispatcher: bool,
     jni_handler: Box<dyn JniHandler>,
     device_profile: Option<DeviceProfile>,
     initial_time_ns: Option<u64>,
@@ -168,6 +183,7 @@ impl AndroidEmulatorBuilder {
             heap_size: DEFAULT_HEAP_SIZE,
             sysroot_dirs: Vec::new(),
             enable_hle_accel: true,
+            enable_thread_dispatcher: true,
             jni_handler: Box::new(DefaultJniHandler),
             device_profile: None,
             initial_time_ns: None,
@@ -209,6 +225,12 @@ impl AndroidEmulatorBuilder {
     /// 是否启用高频 libc 热点函数原生 Rust HLE 加速（默认开启）
     pub fn hle_accel(mut self, enabled: bool) -> Self {
         self.enable_hle_accel = enabled;
+        self
+    }
+
+    /// 是否启用协作式多线程调度器（默认开启，支持 `pthread_create`/`pthread_mutex_*`/`pthread_cond_*`）
+    pub fn enable_thread_dispatcher(mut self, enabled: bool) -> Self {
+        self.enable_thread_dispatcher = enabled;
         self
     }
 
@@ -384,7 +406,14 @@ impl AndroidEmulatorBuilder {
         mem.init_heap(&mut engine)?;
         let cpu = CpuContext::init(&mut engine, &mut mem)?;
         trampolines.errno_addr = cpu.errno_addr;
+        trampolines.threads.enabled = self.enable_thread_dispatcher;
         trampolines.init(&mut engine, &mut mem)?;
+        trampolines.threads.ensure_main_thread(
+            cpu.stack_base,
+            cpu.stack_top,
+            cpu.tls_base,
+            cpu.errno_addr,
+        );
         jni.init(&mut engine, &mut mem)?;
 
         // 2. 注入完整状态到后端 UserData
@@ -692,137 +721,433 @@ impl AndroidEmulator {
         self.engine.get_data().vfs.breadcrumbs()
     }
 
-    /// 调用任意指定地址的函数（重置 `LR = RET_MAGIC_ADDR`），返回 `X0`
-    pub fn call_address(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
-        self.cpu.prepare_call(&mut self.engine, args)?;
-        {
-            let st = self.engine.get_data_mut();
-            st.manual_stop = false;
-            st.tt_stopped_at_pc = false;
-        }
-        self.last_crash = None;
-
-        if self.engine.uses_svc_trampolines() {
-            return self.run_external_trap_loop(pc);
-        }
-
-        // 若处于时间旅行录制且已执行过先前调用，为本次新调用入口打边界关键帧（无缝支持多调用录制回放）
-        if let Some(ref rec) = self.tt_recorder {
-            if rec.recorded_insns() > 0 {
-                self.engine.reg_write(RegisterARM64::PC, pc)?;
-                rec.record_call_boundary(&self.engine, &self.cpu, &self.linker)?;
-            }
-        }
-
-        let exec_res = {
-            let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
-            uc.emu_start(
-                pc,
-                RET_MAGIC_ADDR,
-                self.exec_timeout_us,
-                self.max_instructions,
-            )
-        };
-        if let Err(uc_err) = exec_res {
-            if let Some(ref rec) = self.tt_recorder {
-                rec.on_guest_crash();
-            }
-            let report = CrashReport::capture(
-                &self.engine,
-                &self.linker,
-                &self.engine.get_data().mem,
-                self.engine.get_data().vfs.breadcrumbs(),
-                format!("Unicorn({uc_err:?})"),
-            );
-            tracing::error!(
-                target: "runidbg::crash",
-                pc = format_args!("0x{:016x}", report.pc),
-                location = %report.pc_location,
-                reason = %report.reason,
-                "\n{report}"
-            );
-            self.last_crash = Some(report.clone());
-            return Err(EmuError::GuestCrash(Box::new(report)));
-        }
-
-        let end_pc = self.engine.reg_read(RegisterARM64::PC)?;
-        let manual_stop = self.engine.get_data().manual_stop;
-        if (self.exec_timeout_us > 0 || self.max_instructions > 0)
-            && !manual_stop
-            && end_pc != RET_MAGIC_ADDR
-        {
-            let report = CrashReport::capture(
-                &self.engine,
-                &self.linker,
-                &self.engine.get_data().mem,
-                self.engine.get_data().vfs.breadcrumbs(),
-                format!(
-                    "ExecutionTimeout(timeout_us={}, max_instructions={})",
-                    self.exec_timeout_us, self.max_instructions
-                ),
-            );
-            tracing::warn!(
-                target: "runidbg::crash",
-                pc = format_args!("0x{:016x}", report.pc),
-                location = %report.pc_location,
-                reason = %report.reason,
-                "\n{report}"
-            );
-            self.last_crash = Some(report);
-            return Err(EmuError::ExecutionTimeout {
-                pc: end_pc,
-                timeout_us: self.exec_timeout_us,
-                max_instructions: self.max_instructions,
-            });
-        }
-        self.engine.reg_read(RegisterARM64::X0)
+    /// 开关协作式多线程调度器
+    pub fn set_thread_dispatcher(&mut self, enabled: bool) {
+        self.engine.get_data_mut().trampolines.threads.enabled = enabled;
     }
 
-    /// 非 Unicorn 后端（Dynarmic / KVM / Hypervisor）统一的 `SVC #imm16` 外部调度循环
-    fn run_external_trap_loop(&mut self, start_pc: u64) -> EmuResult<u64> {
-        let mut cur_pc = start_pc;
-        let deadline = if self.exec_timeout_us > 0 {
-            Some(Instant::now() + Duration::from_micros(self.exec_timeout_us))
+    /// 查询协作式多线程调度器是否已启用
+    pub fn thread_dispatcher_enabled(&self) -> bool {
+        self.engine.get_data().trampolines.threads.enabled
+    }
+
+    /// 查询当前活跃（未结束）的托管线程数（含主线程）
+    pub fn active_thread_count(&self) -> usize {
+        self.engine
+            .get_data()
+            .trampolines
+            .threads
+            .live_thread_count()
+    }
+
+    /// 显式驱动就绪的协作式工作线程运行直至全部阻塞/结束或超时，返回累计执行的时间片数
+    pub fn run_threads(&mut self, timeout_ms: u64) -> EmuResult<u64> {
+        if !self.thread_dispatcher_enabled()
+            || self.engine.get_data().trampolines.threads.in_scheduler_loop
+        {
+            return Ok(0);
+        }
+        let has_work = {
+            let t = &self.engine.get_data().trampolines.threads;
+            t.has_ready_workers() || t.has_pending_timers(true)
+        };
+        if !has_work {
+            return Ok(0);
+        }
+
+        let main_ctx = capture_generic_context(&self.engine)?;
+        let prev_tid = {
+            let d = self.engine.get_data();
+            d.trampolines.threads.current_tid
+        };
+        let deadline = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
         } else {
             None
         };
+        let max_switches = self.engine.get_data().trampolines.threads.max_switches;
+        {
+            let d = self.engine.get_data_mut();
+            d.trampolines.threads.in_scheduler_loop = true;
+            d.manual_stop = false;
+            d.vfs.stop_requested = false;
+        }
 
-        loop {
-            let remaining_us = match deadline {
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        let pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
-                        let report = CrashReport::capture(
-                            &self.engine,
-                            &self.linker,
-                            &self.engine.get_data().mem,
-                            self.engine.get_data().vfs.breadcrumbs(),
-                            format!(
-                                "ExecutionTimeout(timeout_us={}, max_instructions={})",
-                                self.exec_timeout_us, self.max_instructions
-                            ),
-                        );
-                        self.last_crash = Some(report);
-                        return Err(EmuError::ExecutionTimeout {
-                            pc,
-                            timeout_us: self.exec_timeout_us,
-                            max_instructions: self.max_instructions,
-                        });
-                    }
-                    dl.duration_since(now).as_micros().max(1) as u64
+        let mut total_slices = 0u64;
+        let run_res = (|| -> EmuResult<u64> {
+            while total_slices < max_switches as u64 {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    break;
                 }
-                None => 0,
-            };
+                let Some(next_tid) = self.pick_next_runnable_thread(true) else {
+                    break;
+                };
+                let cur_pc = self.switch_to_thread(next_tid)?;
+                let remaining_us = deadline
+                    .map(|dl| dl.saturating_duration_since(Instant::now()).as_micros().max(1) as u64)
+                    .unwrap_or(0);
+                let slice_insns = self.engine.get_data().trampolines.threads.slice_insns;
+                let step_res = self.run_scheduled_step(cur_pc, remaining_us, slice_insns)?;
+                total_slices += 1;
+                if let Some(t) = self
+                    .engine
+                    .get_data_mut()
+                    .trampolines
+                    .threads
+                    .thread_mut(next_tid)
+                {
+                    t.executed_slices += 1;
+                }
+                match step_res {
+                    SchedStepResult::Yield(req) => {
+                        self.handle_thread_yield(next_tid, req)?;
+                    }
+                    SchedStepResult::RetMagic => {
+                        let retval = self.engine.reg_read(RegisterARM64::X0)?;
+                        let ptrs = self
+                            .engine
+                            .get_data_mut()
+                            .trampolines
+                            .threads
+                            .finish_thread_collect_join_ptrs(next_tid, retval);
+                        for p in ptrs {
+                            let _ = self.engine.mem_write(p, &retval.to_le_bytes());
+                        }
+                    }
+                    SchedStepResult::ManualStop => {
+                        let d = self.engine.get_data_mut();
+                        d.manual_stop = false;
+                        d.vfs.stop_requested = false;
+                        break;
+                    }
+                    SchedStepResult::EndWithoutRetMagic { end_pc }
+                    | SchedStepResult::ExternalTimeout { pc: end_pc } => {
+                        let mut ctx = capture_generic_context(&self.engine)?;
+                        ctx.pc = end_pc;
+                        let threads = &mut self.engine.get_data_mut().trampolines.threads;
+                        if let Some(t) = threads.thread_mut(next_tid) {
+                            t.saved_ctx = Some(ctx);
+                        }
+                        threads.push_ready(next_tid);
+                    }
+                    SchedStepResult::Crash(err) => return Err(err),
+                }
+            }
+            Ok(total_slices)
+        })();
 
+        // 无论正常退出还是报错，均恢复主线程寄存器上下文与 TLS/errno 环境
+        {
+            let d = self.engine.get_data_mut();
+            d.trampolines.threads.in_scheduler_loop = false;
+            d.trampolines.threads.pending_yield = None;
+            d.manual_stop = false;
+            d.vfs.stop_requested = false;
+            d.trampolines.threads.current_tid = prev_tid;
+            d.vfs.tid = prev_tid as u32;
+            d.trampolines.errno_addr = d
+                .trampolines
+                .threads
+                .thread(prev_tid)
+                .map(|t| t.errno_addr)
+                .unwrap_or(self.cpu.errno_addr);
+        }
+        let _ = restore_generic_context(&mut self.engine, &main_ctx);
+        run_res
+    }
+
+    fn ensure_worker_mapped(&mut self, tid: u64) -> EmuResult<()> {
+        let info = {
+            let t = self
+                .engine
+                .get_data()
+                .trampolines
+                .threads
+                .thread(tid)
+                .map(|m| (m.mapped, m.stack_base, m.tls_base, m.errno_addr));
+            match t {
+                Some((true, ..)) | None => return Ok(()),
+                Some((false, sb, tb, ea)) => (sb, tb, ea),
+            }
+        };
+        let (stack_base, tls_base, errno_addr) = info;
+        let mut mem = std::mem::replace(
+            &mut self.engine.get_data_mut().mem,
+            MemoryManager::new(0, 0),
+        );
+        let map_res = (|| -> EmuResult<()> {
+            mem.map_labeled(
+                &mut self.engine,
+                stack_base,
+                WORKER_STACK_SIZE,
+                Prot::READ | Prot::WRITE,
+                format!("[stack:tid={tid}]"),
+                0,
+            )?;
+            mem.map_labeled(
+                &mut self.engine,
+                tls_base,
+                WORKER_TLS_SIZE,
+                Prot::READ | Prot::WRITE,
+                format!("[tls:tid={tid}]"),
+                0,
+            )?;
+            let pthread_struct_addr = tls_base + 0x1000;
+            mem.write_u64(&mut self.engine, tls_base + TLS_SLOT_SELF * 8, tls_base)?;
+            mem.write_u64(
+                &mut self.engine,
+                tls_base + TLS_SLOT_THREAD_ID * 8,
+                pthread_struct_addr,
+            )?;
+            mem.write_u64(&mut self.engine, tls_base + TLS_SLOT_ERRNO * 8, errno_addr)?;
+            mem.write_u64(
+                &mut self.engine,
+                tls_base + TLS_SLOT_STACK_GUARD * 8,
+                DEFAULT_STACK_GUARD,
+            )?;
+            mem.write_u32(&mut self.engine, pthread_struct_addr + 0x10, tid as u32)?;
+            mem.write_u32(&mut self.engine, errno_addr, 0)?;
+            Ok(())
+        })();
+        self.engine.get_data_mut().mem = mem;
+        map_res?;
+        if let Some(t) = self
+            .engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .thread_mut(tid)
+        {
+            t.mapped = true;
+        }
+        Ok(())
+    }
+
+    fn switch_to_thread(&mut self, tid: u64) -> EmuResult<u64> {
+        self.ensure_worker_mapped(tid)?;
+        let (errno_addr, saved_ctx, pending_ret, entry_pc, arg_x0, stack_top, tls_base) = {
+            let d = self.engine.get_data_mut();
+            let t = d
+                .trampolines
+                .threads
+                .thread_mut(tid)
+                .ok_or_else(|| EmuError::Backend(format!("未知的托管线程 tid={tid}")))?;
+            t.state = ThreadBlockState::Running;
+            let info = (
+                t.errno_addr,
+                t.saved_ctx.clone(),
+                t.pending_resume_ret.take(),
+                t.entry_pc,
+                t.arg_x0,
+                t.stack_top,
+                t.tls_base,
+            );
+            d.trampolines.threads.current_tid = tid;
+            d.trampolines.errno_addr = info.0;
+            d.vfs.tid = tid as u32;
+            info
+        };
+        let _ = errno_addr;
+        if let Some(ctx) = saved_ctx {
+            restore_generic_context(&mut self.engine, &ctx)?;
+            if let Some(ret) = pending_ret {
+                self.engine.reg_write(RegisterARM64::X0, ret)?;
+            }
+            Ok(ctx.pc)
+        } else {
+            let init_ctx = crate::backend::GenericCpuContext {
+                x: {
+                    let mut x = [0u64; 31];
+                    x[0] = arg_x0;
+                    x[30] = RET_MAGIC_ADDR;
+                    x
+                },
+                sp: stack_top,
+                pc: entry_pc,
+                pstate: 0,
+                tpidr_el0: tls_base,
+                q: [0u128; 32],
+                fpcr: 0,
+                fpsr: 0,
+            };
+            restore_generic_context(&mut self.engine, &init_ctx)?;
+            Ok(entry_pc)
+        }
+    }
+
+    fn handle_thread_yield(&mut self, active_tid: u64, req: ThreadYieldRequest) -> EmuResult<()> {
+        let mut ctx = capture_generic_context(&self.engine)?;
+        // 阻塞发生在 HLE 跳板槽位内，恢复执行必须回到调用方 LR (`X30`)
+        ctx.pc = ctx.x[30];
+        let join_ptrs = {
+            let threads = &mut self.engine.get_data_mut().trampolines.threads;
+            if let Some(t) = threads.thread_mut(active_tid) {
+                t.saved_ctx = Some(ctx);
+            }
+            match req {
+                ThreadYieldRequest::BlockMutex { mutex, resume_ret } => {
+                    threads.enqueue_mutex_waiter(mutex, active_tid, resume_ret);
+                    Vec::new()
+                }
+                ThreadYieldRequest::BlockCond {
+                    cond,
+                    mutex,
+                    clk_id,
+                    deadline_ns,
+                } => {
+                    threads.enqueue_cond_waiter(cond, mutex, clk_id, active_tid, deadline_ns);
+                    Vec::new()
+                }
+                ThreadYieldRequest::BlockJoin {
+                    target_tid,
+                    retval_ptr,
+                } => {
+                    if let Some(t) = threads.thread_mut(active_tid) {
+                        t.state = ThreadBlockState::BlockedJoin {
+                            target_tid,
+                            retval_ptr,
+                        };
+                    }
+                    Vec::new()
+                }
+                ThreadYieldRequest::YieldNow {
+                    resume_ret,
+                    wake_ns,
+                } => {
+                    if let Some(wn) = wake_ns {
+                        if let Some(t) = threads.thread_mut(active_tid) {
+                            t.state = ThreadBlockState::Sleeping { wake_ns: wn };
+                            t.pending_resume_ret = Some(resume_ret);
+                        }
+                    } else {
+                        if let Some(t) = threads.thread_mut(active_tid) {
+                            t.pending_resume_ret = Some(resume_ret);
+                        }
+                        threads.push_ready(active_tid);
+                    }
+                    Vec::new()
+                }
+                ThreadYieldRequest::ExitWorker { retval } => {
+                    threads.finish_thread_collect_join_ptrs(active_tid, retval)
+                }
+            }
+        };
+        if let ThreadYieldRequest::ExitWorker { retval } = req {
+            for p in join_ptrs {
+                let _ = self.engine.mem_write(p, &retval.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn pick_next_runnable_thread(&mut self, worker_only: bool) -> Option<u64> {
+        let d = self.engine.get_data_mut();
+        let pop = |threads: &mut crate::os::ThreadManager| {
+            if worker_only {
+                threads.pop_next_ready_worker()
+            } else {
+                threads.pop_next_ready()
+            }
+        };
+        if let Some(tid) = pop(&mut d.trampolines.threads) {
+            return Some(tid);
+        }
+        let max_hops = d.trampolines.threads.live_thread_count().max(1);
+        for _ in 0..max_hops {
+            let delta_ns = {
+                let vfs = &d.vfs;
+                d.trampolines
+                    .threads
+                    .next_timer_delta_ns(worker_only, |clk| vfs.peek_clock_ns_for_id(clk))
+            };
+            let Some(delta_ns) = delta_ns else {
+                break;
+            };
+            if delta_ns > 0 {
+                d.vfs.advance_clock_nanos(delta_ns);
+            }
+            let woken = {
+                let vfs = &d.vfs;
+                d.trampolines
+                    .threads
+                    .wake_expired_timers(|clk| vfs.peek_clock_ns_for_id(clk))
+            };
+            if let Some(tid) = pop(&mut d.trampolines.threads) {
+                return Some(tid);
+            }
+            if woken == 0 {
+                break;
+            }
+        }
+        if !worker_only
+            && d.trampolines.threads.has_blocked_main()
+            && d.trampolines.threads.force_wake_main_on_deadlock()
+        {
+            return pop(&mut d.trampolines.threads);
+        }
+        None
+    }
+
+    fn run_scheduled_step(
+        &mut self,
+        cur_pc: u64,
+        remaining_us: u64,
+        max_insns: usize,
+    ) -> EmuResult<SchedStepResult> {
+        if !self.engine.uses_svc_trampolines() {
+            let exec_res = {
+                let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
+                uc.emu_start(cur_pc, RET_MAGIC_ADDR, remaining_us, max_insns)
+            };
+            if let Err(uc_err) = exec_res {
+                if let Some(ref rec) = self.tt_recorder {
+                    rec.on_guest_crash();
+                }
+                let report = CrashReport::capture(
+                    &self.engine,
+                    &self.linker,
+                    &self.engine.get_data().mem,
+                    self.engine.get_data().vfs.breadcrumbs(),
+                    format!("Unicorn({uc_err:?})"),
+                );
+                tracing::error!(
+                    target: "runidbg::crash",
+                    pc = format_args!("0x{:016x}", report.pc),
+                    location = %report.pc_location,
+                    reason = %report.reason,
+                    "\n{report}"
+                );
+                self.last_crash = Some(report.clone());
+                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
+            }
+            let pending_yield = self
+                .engine
+                .get_data_mut()
+                .trampolines
+                .threads
+                .pending_yield
+                .take();
+            if let Some(req) = pending_yield {
+                return Ok(SchedStepResult::Yield(req));
+            }
+            if self.engine.get_data().manual_stop || self.engine.get_data().vfs.stop_requested {
+                return Ok(SchedStepResult::ManualStop);
+            }
+            let end_pc = self.engine.reg_read(RegisterARM64::PC)?;
+            if end_pc == RET_MAGIC_ADDR {
+                return Ok(SchedStepResult::RetMagic);
+            }
+            return Ok(SchedStepResult::EndWithoutRetMagic { end_pc });
+        }
+
+        let mut step_pc = cur_pc;
+        loop {
             match self
                 .engine
-                .run_external_step(cur_pc, remaining_us, self.max_instructions)?
+                .run_external_step(step_pc, remaining_us, max_insns)?
             {
                 RunStopReason::Svc { imm, next_pc } => match imm {
-                    SVC_IMM_RET_MAGIC => {
-                        return self.engine.reg_read(RegisterARM64::X0);
-                    }
+                    SVC_IMM_RET_MAGIC => return Ok(SchedStepResult::RetMagic),
                     SVC_IMM_SYSCALL => {
                         let nr = self.engine.reg_read(RegisterARM64::X8)?;
                         let args = [
@@ -837,26 +1162,39 @@ impl AndroidEmulator {
                             (&mut s.mem, &mut s.vfs)
                         });
                         self.engine.reg_write(RegisterARM64::X0, ret as u64)?;
-                        if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return self.engine.reg_read(RegisterARM64::X0);
+                        if self.engine.get_data().manual_stop
+                            || self.engine.get_data().vfs.stop_requested
+                            || self.engine.is_stop_requested()
+                        {
+                            return Ok(SchedStepResult::ManualStop);
                         }
-                        cur_pc = next_pc;
+                        step_pc = next_pc;
                     }
                     SVC_IMM_HLE_TRAMPOLINE => {
                         let slot_addr = next_pc.wrapping_sub(4);
-                        // 将 PC 置于槽位地址，以便检测 HLE 是否显式重定向了 PC
-                        // （如 pthread_once / pthread_join / longjmp / dl_iterate_phdr / __system_property_read_callback）
                         self.engine.reg_write(RegisterARM64::PC, slot_addr)?;
                         dispatch_trampoline_slot(&mut self.engine, slot_addr, &mut |s| {
                             (&mut s.trampolines, &mut s.mem, &mut s.vfs)
                         });
-                        // 非 Unicorn 后端无 Trace Hook，立即清空 pending_hle_events 防止槽位累积
                         let _ = self.engine.get_data_mut().trampolines.drain_hle_events();
-                        if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return self.engine.reg_read(RegisterARM64::X0);
+                        let pending_yield = self
+                            .engine
+                            .get_data_mut()
+                            .trampolines
+                            .threads
+                            .pending_yield
+                            .take();
+                        if let Some(req) = pending_yield {
+                            return Ok(SchedStepResult::Yield(req));
+                        }
+                        if self.engine.get_data().manual_stop
+                            || self.engine.get_data().vfs.stop_requested
+                            || self.engine.is_stop_requested()
+                        {
+                            return Ok(SchedStepResult::ManualStop);
                         }
                         let pc_after = self.engine.reg_read(RegisterARM64::PC)?;
-                        cur_pc = if pc_after != slot_addr && pc_after != next_pc {
+                        step_pc = if pc_after != slot_addr && pc_after != next_pc {
                             pc_after
                         } else {
                             self.engine.reg_read(RegisterARM64::LR)?
@@ -869,10 +1207,13 @@ impl AndroidEmulator {
                             slot_addr,
                             &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
                         );
-                        if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return self.engine.reg_read(RegisterARM64::X0);
+                        if self.engine.get_data().manual_stop
+                            || self.engine.get_data().vfs.stop_requested
+                            || self.engine.is_stop_requested()
+                        {
+                            return Ok(SchedStepResult::ManualStop);
                         }
-                        cur_pc = self.engine.reg_read(RegisterARM64::LR)?;
+                        step_pc = self.engine.reg_read(RegisterARM64::LR)?;
                     }
                     other => {
                         let fault_pc = next_pc.wrapping_sub(4);
@@ -885,7 +1226,7 @@ impl AndroidEmulator {
                             format!("UnknownSvc(imm=0x{other:04x})"),
                         );
                         self.last_crash = Some(report.clone());
-                        return Err(EmuError::GuestCrash(Box::new(report)));
+                        return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
                     }
                 },
                 RunStopReason::MemoryFault { pc, detail, .. }
@@ -906,32 +1247,298 @@ impl AndroidEmulator {
                         "\n{report}"
                     );
                     self.last_crash = Some(report.clone());
-                    return Err(EmuError::GuestCrash(Box::new(report)));
+                    return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
                 }
                 RunStopReason::Timeout { pc } => {
-                    let _ = self.engine.reg_write(RegisterARM64::PC, pc);
-                    let report = CrashReport::capture(
-                        &self.engine,
-                        &self.linker,
-                        &self.engine.get_data().mem,
-                        self.engine.get_data().vfs.breadcrumbs(),
-                        format!(
-                            "ExecutionTimeout(timeout_us={}, max_instructions={})",
-                            self.exec_timeout_us, self.max_instructions
-                        ),
-                    );
-                    self.last_crash = Some(report);
-                    return Err(EmuError::ExecutionTimeout {
-                        pc,
-                        timeout_us: self.exec_timeout_us,
-                        max_instructions: self.max_instructions,
-                    });
+                    return Ok(SchedStepResult::ExternalTimeout { pc });
                 }
                 RunStopReason::Stopped => {
-                    return self.engine.reg_read(RegisterARM64::X0);
+                    return Ok(SchedStepResult::ManualStop);
                 }
             }
         }
+    }
+
+    fn capture_timeout_error(&mut self, pc: u64) -> EmuError {
+        let _ = self.engine.reg_write(RegisterARM64::PC, pc);
+        let report = CrashReport::capture(
+            &self.engine,
+            &self.linker,
+            &self.engine.get_data().mem,
+            self.engine.get_data().vfs.breadcrumbs(),
+            format!(
+                "ExecutionTimeout(timeout_us={}, max_instructions={})",
+                self.exec_timeout_us, self.max_instructions
+            ),
+        );
+        tracing::warn!(
+            target: "runidbg::crash",
+            pc = format_args!("0x{:016x}", report.pc),
+            location = %report.pc_location,
+            reason = %report.reason,
+            "\n{report}"
+        );
+        self.last_crash = Some(report);
+        EmuError::ExecutionTimeout {
+            pc,
+            timeout_us: self.exec_timeout_us,
+            max_instructions: self.max_instructions,
+        }
+    }
+
+    fn call_address_reentrant(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
+        let outer_ctx = capture_generic_context(&self.engine)?;
+        let (
+            outer_tid,
+            outer_errno_addr,
+            outer_vfs_tid,
+            outer_pending_yield,
+            outer_manual_stop,
+            outer_vfs_stop,
+            outer_tt_stopped,
+        ) = {
+            let d = self.engine.get_data_mut();
+            let state = (
+                d.trampolines.threads.current_tid,
+                d.trampolines.errno_addr,
+                d.vfs.tid,
+                d.trampolines.threads.pending_yield.take(),
+                d.manual_stop,
+                d.vfs.stop_requested,
+                d.tt_stopped_at_pc,
+            );
+            d.trampolines.threads.in_scheduler_loop = false;
+            d.manual_stop = false;
+            d.vfs.stop_requested = false;
+            d.tt_stopped_at_pc = false;
+            state
+        };
+
+        let nested_res = (|| -> EmuResult<u64> {
+            let nested_sp = if outer_ctx.sp > 0x4000 {
+                (outer_ctx.sp - 0x200) & !0xFu64
+            } else {
+                self.cpu.stack_top
+            };
+            self.engine.reg_write(RegisterARM64::SP, nested_sp)?;
+            self.engine.reg_write(RegisterARM64::LR, RET_MAGIC_ADDR)?;
+            const ARG_REGS: [RegisterARM64; 8] = [
+                RegisterARM64::X0,
+                RegisterARM64::X1,
+                RegisterARM64::X2,
+                RegisterARM64::X3,
+                RegisterARM64::X4,
+                RegisterARM64::X5,
+                RegisterARM64::X6,
+                RegisterARM64::X7,
+            ];
+            for (reg, &val) in ARG_REGS.iter().zip(args.iter()) {
+                self.engine.reg_write(*reg, val)?;
+            }
+
+            match self.run_scheduled_step(pc, self.exec_timeout_us, self.max_instructions)? {
+                SchedStepResult::RetMagic
+                | SchedStepResult::ManualStop
+                | SchedStepResult::Yield(_) => self.engine.reg_read(RegisterARM64::X0),
+                SchedStepResult::EndWithoutRetMagic { end_pc } => {
+                    let stopped = {
+                        let d = self.engine.get_data();
+                        d.manual_stop || d.vfs.stop_requested
+                    };
+                    if (self.exec_timeout_us > 0 || self.max_instructions > 0) && !stopped {
+                        Err(self.capture_timeout_error(end_pc))
+                    } else {
+                        self.engine.reg_read(RegisterARM64::X0)
+                    }
+                }
+                SchedStepResult::ExternalTimeout { pc: fault_pc } => {
+                    Err(self.capture_timeout_error(fault_pc))
+                }
+                SchedStepResult::Crash(err) => Err(err),
+            }
+        })();
+
+        let _ = restore_generic_context(&mut self.engine, &outer_ctx);
+        {
+            let d = self.engine.get_data_mut();
+            d.trampolines.threads.in_scheduler_loop = true;
+            d.trampolines.threads.current_tid = outer_tid;
+            d.trampolines.threads.pending_yield = outer_pending_yield;
+            d.trampolines.errno_addr = outer_errno_addr;
+            d.vfs.tid = outer_vfs_tid;
+            d.manual_stop = outer_manual_stop;
+            d.vfs.stop_requested = outer_vfs_stop;
+            d.tt_stopped_at_pc = outer_tt_stopped;
+        }
+        nested_res
+    }
+
+    /// 调用任意指定地址的函数（重置 `LR = RET_MAGIC_ADDR`），支持全后端协作式多线程调度，返回 `X0`
+    pub fn call_address(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
+        if self.engine.get_data().trampolines.threads.in_scheduler_loop {
+            return self.call_address_reentrant(pc, args);
+        }
+        {
+            let d = self.engine.get_data_mut();
+            d.trampolines.threads.ensure_main_thread(
+                self.cpu.stack_base,
+                self.cpu.stack_top,
+                self.cpu.tls_base,
+                self.cpu.errno_addr,
+            );
+            d.trampolines.threads.current_tid = MAIN_THREAD_TID;
+            d.trampolines.threads.pending_yield = None;
+            d.trampolines.errno_addr = self.cpu.errno_addr;
+            d.vfs.tid = MAIN_THREAD_TID as u32;
+            if let Some(mt) = d.trampolines.threads.thread_mut(MAIN_THREAD_TID) {
+                mt.state = ThreadBlockState::Running;
+                mt.saved_ctx = None;
+                mt.pending_resume_ret = None;
+            }
+            d.manual_stop = false;
+            d.vfs.stop_requested = false;
+            d.tt_stopped_at_pc = false;
+        }
+        self.cpu.prepare_call(&mut self.engine, args)?;
+        self.last_crash = None;
+
+        // 若处于时间旅行录制且已执行过先前调用，为本次新调用入口打边界关键帧（无缝支持多调用录制回放）
+        if let Some(ref rec) = self.tt_recorder {
+            if rec.recorded_insns() > 0 {
+                self.engine.reg_write(RegisterARM64::PC, pc)?;
+                rec.record_call_boundary(&self.engine, &self.cpu, &self.linker)?;
+            }
+        }
+
+        let deadline = if self.exec_timeout_us > 0 {
+            Some(Instant::now() + Duration::from_micros(self.exec_timeout_us))
+        } else {
+            None
+        };
+        let max_switches = self.engine.get_data().trampolines.threads.max_switches;
+        self.engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .in_scheduler_loop = true;
+
+        let mut active_tid = MAIN_THREAD_TID;
+        let mut cur_pc = pc;
+        let mut switches = 0usize;
+
+        let call_res = (|| -> EmuResult<u64> {
+            loop {
+                let remaining_us = match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            let fault_pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
+                            return Err(self.capture_timeout_error(fault_pc));
+                        }
+                        dl.duration_since(now).as_micros().max(1) as u64
+                    }
+                    None => 0,
+                };
+                let step_insns = if active_tid == MAIN_THREAD_TID {
+                    self.max_instructions
+                } else {
+                    let slice = self.engine.get_data().trampolines.threads.slice_insns;
+                    if self.max_instructions > 0 {
+                        slice.min(self.max_instructions)
+                    } else {
+                        slice
+                    }
+                };
+
+                match self.run_scheduled_step(cur_pc, remaining_us, step_insns)? {
+                    SchedStepResult::RetMagic => {
+                        let retval = self.engine.reg_read(RegisterARM64::X0)?;
+                        if active_tid == MAIN_THREAD_TID {
+                            return Ok(retval);
+                        }
+                        let ptrs = self
+                            .engine
+                            .get_data_mut()
+                            .trampolines
+                            .threads
+                            .finish_thread_collect_join_ptrs(active_tid, retval);
+                        for p in ptrs {
+                            let _ = self.engine.mem_write(p, &retval.to_le_bytes());
+                        }
+                    }
+                    SchedStepResult::Yield(req) => {
+                        self.handle_thread_yield(active_tid, req)?;
+                    }
+                    SchedStepResult::ManualStop => {
+                        return self.engine.reg_read(RegisterARM64::X0);
+                    }
+                    SchedStepResult::EndWithoutRetMagic { end_pc } => {
+                        if active_tid == MAIN_THREAD_TID {
+                            if (self.exec_timeout_us > 0 || self.max_instructions > 0)
+                                && !self.engine.get_data().manual_stop
+                                && !self.engine.get_data().vfs.stop_requested
+                            {
+                                return Err(self.capture_timeout_error(end_pc));
+                            }
+                            return self.engine.reg_read(RegisterARM64::X0);
+                        }
+                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            return Err(self.capture_timeout_error(end_pc));
+                        }
+                        let mut ctx = capture_generic_context(&self.engine)?;
+                        ctx.pc = end_pc;
+                        let threads = &mut self.engine.get_data_mut().trampolines.threads;
+                        if let Some(t) = threads.thread_mut(active_tid) {
+                            t.saved_ctx = Some(ctx);
+                            t.executed_slices += 1;
+                        }
+                        threads.push_ready(active_tid);
+                    }
+                    SchedStepResult::ExternalTimeout { pc: fault_pc } => {
+                        if active_tid != MAIN_THREAD_TID
+                            && deadline.is_none_or(|dl| Instant::now() < dl)
+                            && self.max_instructions == 0
+                        {
+                            let mut ctx = capture_generic_context(&self.engine)?;
+                            ctx.pc = fault_pc;
+                            let threads = &mut self.engine.get_data_mut().trampolines.threads;
+                            if let Some(t) = threads.thread_mut(active_tid) {
+                                t.saved_ctx = Some(ctx);
+                                t.executed_slices += 1;
+                            }
+                            threads.push_ready(active_tid);
+                        } else {
+                            return Err(self.capture_timeout_error(fault_pc));
+                        }
+                    }
+                    SchedStepResult::Crash(err) => return Err(err),
+                }
+
+                switches += 1;
+                if switches >= max_switches {
+                    let fault_pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
+                    return Err(self.capture_timeout_error(fault_pc));
+                }
+                let Some(next_tid) = self.pick_next_runnable_thread(false) else {
+                    let fault_pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
+                    return Err(self.capture_timeout_error(fault_pc));
+                };
+                active_tid = next_tid;
+                cur_pc = self.switch_to_thread(next_tid)?;
+            }
+        })();
+
+        {
+            let d = self.engine.get_data_mut();
+            d.trampolines.threads.in_scheduler_loop = false;
+            d.trampolines.threads.pending_yield = None;
+            d.trampolines.threads.current_tid = MAIN_THREAD_TID;
+            d.trampolines.errno_addr = self.cpu.errno_addr;
+            d.vfs.tid = MAIN_THREAD_TID as u32;
+            d.manual_stop = false;
+            d.vfs.stop_requested = false;
+        }
+        call_res
     }
 
     /// 注册一个内置 HLE 跳板符号并返回其可调用地址（适用于无 ELF 重定位的裸代码片段测试与定制 Harness）
@@ -1216,6 +1823,16 @@ impl AndroidEmulator {
 
         self.linker.restore_tape_state(linker_state);
         self.cpu = cpu_layout;
+        self.engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .ensure_main_thread(
+                self.cpu.stack_base,
+                self.cpu.stack_top,
+                self.cpu.tls_base,
+                self.cpu.errno_addr,
+            );
         self.last_crash = None;
 
         // 5. 刷清指令缓存 / JIT 翻译块缓存（Unicorn 按区间刷 TB；非 Unicorn 一次全局刷清含独占监视器）
@@ -1671,5 +2288,77 @@ impl AndroidEmulator {
 
     pub fn linker(&self) -> &DynamicLinker {
         &self.linker
+    }
+}
+
+#[cfg(test)]
+mod reentrant_thread_tests {
+    use super::*;
+    use crate::good64::assemble;
+
+    #[test]
+    fn test_call_address_reentrant_preserves_scheduler_and_worker_state() {
+        let mut emu = AndroidEmulator::builder().build().unwrap();
+        let code_addr = 0x4010_0000u64;
+        emu.cpu_mut()
+            .mem_map(code_addr, 0x1000, Prot::READ | Prot::WRITE | Prot::EXEC)
+            .unwrap();
+        let bytes = assemble("add x0, x0, x1\nret\n", code_addr).unwrap();
+        emu.cpu_mut().mem_write(code_addr, &bytes).unwrap();
+
+        let worker_tid = emu
+            .engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .register_worker(0x4010_0800, 0);
+        emu.ensure_worker_mapped(worker_tid).unwrap();
+        let (worker_stack_top, worker_tls, worker_errno) = {
+            let d = emu.engine.get_data();
+            let wt = d.trampolines.threads.thread(worker_tid).unwrap();
+            (wt.stack_top, wt.tls_base, wt.errno_addr)
+        };
+        let saved_main_ctx = capture_generic_context(&emu.engine).unwrap();
+        {
+            let d = emu.engine.get_data_mut();
+            if let Some(mt) = d.trampolines.threads.thread_mut(MAIN_THREAD_TID) {
+                mt.saved_ctx = Some(saved_main_ctx);
+            }
+            d.trampolines.threads.in_scheduler_loop = true;
+            d.trampolines.threads.current_tid = worker_tid;
+            d.trampolines.errno_addr = worker_errno;
+            d.vfs.tid = worker_tid as u32;
+        }
+        emu.engine.reg_write(RegisterARM64::SP, worker_stack_top).unwrap();
+        emu.engine
+            .reg_write(RegisterARM64::TPIDR_EL0, worker_tls)
+            .unwrap();
+        emu.engine.reg_write(RegisterARM64::X19, 0xCAFE_BABE).unwrap();
+
+        let sum = emu.call_address(code_addr, &[19, 23]).unwrap();
+        assert_eq!(sum, 42);
+
+        let d = emu.engine.get_data();
+        assert!(d.trampolines.threads.in_scheduler_loop);
+        assert_eq!(d.trampolines.threads.current_tid, worker_tid);
+        assert_eq!(d.vfs.tid, worker_tid as u32);
+        assert_eq!(d.trampolines.errno_addr, worker_errno);
+        assert!(
+            d.trampolines
+                .threads
+                .thread(MAIN_THREAD_TID)
+                .unwrap()
+                .saved_ctx
+                .is_some()
+        );
+        assert_eq!(emu.engine.reg_read(RegisterARM64::SP).unwrap(), worker_stack_top);
+        assert_eq!(
+            emu.engine.reg_read(RegisterARM64::TPIDR_EL0).unwrap(),
+            worker_tls
+        );
+        assert_eq!(
+            emu.engine.reg_read(RegisterARM64::X19).unwrap(),
+            0xCAFE_BABE
+        );
     }
 }

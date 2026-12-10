@@ -100,6 +100,8 @@ interface EmuOptions {
    * 确保“先跑找地址、再挂 Hook 重跑”的两遍法 guest 堆地址 100% 稳定。
    */
   freezeLayout?: boolean;
+  /** 是否启用协作式多线程调度器（默认 `true`，支持 `pthread_create` / `pthread_mutex_*` / `pthread_cond_*`） */
+  threadDispatcher?: boolean;
 }
 
 interface TraceOptions {
@@ -843,6 +845,8 @@ interface LoadTapeOptions {
   net?: boolean | NetOptions;
   /** 可选覆盖磁带恢复后的 `freezeLayout` 状态 */
   freezeLayout?: boolean;
+  /** 是否启用协作式多线程调度器（默认 `true`，支持 `pthread_create` / `pthread_mutex_*` / `pthread_cond_*`） */
+  threadDispatcher?: boolean;
 }
 
 interface EmuHandle {
@@ -873,6 +877,10 @@ interface EmuHandle {
   stop(): void;
   lastCrash(): CrashReport | null;
   setLimits(limits?: { timeoutMs?: number; maxInstructions?: number }): void;
+  /** 开关协作式多线程调度器（默认开启） */
+  setThreadDispatcher(enabled: boolean): void;
+  /** 显式驱动就绪的工作线程运行（用于分离守护/工作线程收尾），返回执行时间片数 */
+  runThreads(timeoutMs?: number): number;
   readonly diag: DiagNamespace;
   readonly regs: RegsNamespace;
   readonly hook: HookNamespace;

@@ -869,6 +869,9 @@ where
         true
     } else if env_range.contains(&raw_slot) {
         let env_slot = raw_slot - ENV_TRAMPOLINE_SLOT_OFFSET;
+        if env_slot == 18 {
+            get_state(uc.get_data_mut()).2.stop_requested = true;
+        }
         let clock_snap = maybe_sample_jni_clock_for_slot(uc, env_slot, get_state);
         if let Some((mono_ns, realtime_ns, uptime_ns)) = clock_snap {
             crate::jni::handler::with_jni_clock_snapshot(mono_ns, realtime_ns, uptime_ns, || {
