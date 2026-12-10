@@ -155,6 +155,76 @@ fn parse_stop_mem(s: &str) -> Result<(u64, usize)> {
     }
 }
 
+fn parse_pc_range(s: &str) -> Result<(u64, u64)> {
+    let (lhs, rhs) = s.split_once("..").ok_or_else(|| {
+        anyhow::anyhow!("无效的 --range 格式 `{s}`（期望 `<start>..<end>`，如 `0x1000..0x2000`）")
+    })?;
+    let start = parse_u64_hex_or_dec(lhs.trim())?;
+    let end = parse_u64_hex_or_dec(rhs.trim())?;
+    if start >= end {
+        bail!("--range 区间 `{s}` 无效：起始地址必须小于结束地址");
+    }
+    Ok((start, end))
+}
+
+fn open_trace_reader(
+    path: &std::path::Path,
+    explicit_ext: Option<&std::path::Path>,
+    tid: Option<u64>,
+) -> Result<TraceReader> {
+    let owned_ext;
+    let resolved_ext = if let Some(ext) = explicit_ext {
+        Some(ext)
+    } else if path.is_dir() {
+        None
+    } else {
+        owned_ext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(path);
+        owned_ext.as_deref()
+    };
+    let reader = TraceReader::open_with_tid(path, resolved_ext, tid)?;
+    Ok(reader)
+}
+
+fn default_rtrace_out_for_dir(dir: &std::path::Path) -> PathBuf {
+    if let Some(name) = dir.file_name() {
+        let mut out_name = name.to_os_string();
+        out_name.push(".rtrace");
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.join(out_name);
+            }
+        }
+        return PathBuf::from(out_name);
+    }
+    PathBuf::from("trace.rtrace")
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_temp_slice_dir() -> Result<TempDirGuard> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = env::temp_dir();
+    for attempt in 0u32..1000 {
+        let dir = base.join(format!("runidbg-tape-slice-{pid}-{nanos}-{attempt}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(TempDirGuard(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("无法创建 tape slice 临时目录")
+}
+
 fn warn_if_missing_ext(reader: &TraceReader, idx_path: &std::path::Path) {
     if reader.missing_ext_warning() {
         let lvl = reader.recorded_level_name().unwrap_or("full");
@@ -181,36 +251,39 @@ fn print_usage() {
            runidbg-cli debug <lib.so> <symbol|0xaddr> [--listen 127.0.0.1:1234] [--pkg PKG]   启动 GDB RSP 远程调试服务端（仅 Unicorn）\n\
            runidbg-cli debug --tape <file.rtape> [--checkpoint <idx|label>] [sym|0xaddr]      从 .rtape 磁带启动 GDB RSP（含二期 EVENT_LOG 时自动开启 rs/rc/watch 时间旅行调试）\n\
            runidbg-cli tape info <file.rtape>                                                 查看 .rtape 磁带检查点、时间轴事件与压缩统计\n\
+           runidbg-cli tape slice <file.rtape> [--start <N>] [--end <M>] [--level fast|reg_delta|full] [--simd] [--per-thread]\n\
+                     [--range <start>..<end>]... [--out <dir|file.rtrace>] [--json]           从二期 .rtape 时间轴按需提取精确 Trace 切片（.rtrace 自动打包）\n\
+           runidbg-cli threads <path> [--json]                                                列出多线程目录 / .rtrace v2/v1 / .idx 中的全部可用线程\n\
            runidbg-cli asm \"<insns>\" [--pc <hex>]                                             使用内置 good64 汇编器将 ARM64 汇编转为机器码并反汇编校验\n\
            runidbg-cli init-types [dir]                                                       生成 runidbg.d.ts 类型声明\n\
-           runidbg-cli dump <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--seq-range <start>..<end>] [--skip N] [--limit N]\n\
-           runidbg-cli search|find <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--val <hex>] [--addr <hex> [--len N]] [--pc <hex>]\n\
+           runidbg-cli dump <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--seq-range <start>..<end>] [--skip N] [--limit N]\n\
+           runidbg-cli search|find <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--opcode] [--val <hex>] [--addr <hex> [--len N]] [--pc <hex>]\n\
                      [--ascii <text>] [--bytes <hex>] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--no-hle] [--limit N]\n\
-           runidbg-cli strings <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--min-len N] [--max-len N]\n\
+           runidbg-cli strings <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--min-len N] [--max-len N]\n\
                      [--seq-range <start>..<end>] [--only-writes|--only-reads] [--final-only] [--dedup-addr] [--no-hle] [--utf16] [--filter <text>] [--sort seq|hits|len] [--limit N] [--json]\n\
-           runidbg-cli funcs <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--seq-range <start>..<end>]\n\
+           runidbg-cli funcs <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--seq-range <start>..<end>]\n\
                      [--min-calls N] [--min-insns N] [--sort insns|calls|seq|addr] [--limit|--top N]\n\
-           runidbg-cli regs <trace.idx|.rtrace> --at <seq> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
-           runidbg-cli mem <trace.idx> --addr <hex> --len <N> [--at <seq>] [--ext <trace.ext>] [--hex|--hexdump|--out <file.bin>]\n\
-           runidbg-cli diff <a.idx> <b.idx> [--ext-a <a.ext>] [--ext-b <b.ext>] [--base <hex>] [--limit N]\n\
+           runidbg-cli regs <trace.idx|.rtrace> --at <seq> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
+           runidbg-cli mem <trace.idx> --addr <hex> --len <N> [--at <seq>] [--ext <trace.ext>] [--tid <tid>] [--hex|--hexdump|--out <file.bin>]\n\
+           runidbg-cli diff <a.idx> <b.idx> [--ext-a <a.ext>] [--ext-b <b.ext>] [--tid-a <tid>] [--tid-b <tid>] [--base <hex>] [--limit N]\n\
                      [--target-addr <hex> [--len N] [--max-insns N]]\n\
-           runidbg-cli batch-diff <dir-or-traces...> [--pc <+0xoff|lib+0xoff|0xaddr>] [--buf <x0:x1|x0:64>] [--input|--output] [--len N] [--exact-len N] [--json]\n\
-           runidbg-cli triage <dir-or-traces...> [--base <hex>] [--elf <lib.so[@base]>] [--top N] [--json]\n\
-           runidbg-cli taint <trace.idx> [--ext <trace.ext>] [--mode <forward|backward>] (--addr <hex> [--len N] | --reg <x0>)\n\
+           runidbg-cli batch-diff <dir-or-traces...> [--tid <tid>] [--pc <+0xoff|lib+0xoff|0xaddr>] [--buf <x0:x1|x0:64>] [--input|--output] [--len N] [--exact-len N] [--json]\n\
+           runidbg-cli triage <dir-or-traces...> [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--top N] [--json]\n\
+           runidbg-cli taint <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--mode <forward|backward>] (--addr <hex> [--len N] | --reg <x0>)\n\
                      [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--max-insns N] [--limit N] [--base <hex>] [--no-mem-index] [--track-sp] [--json]\n\
-           runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>)\n\
+           runidbg-cli decompile <trace.idx> [--ext <trace.ext>] [--tid <tid>] (--addr <hex> [--len N] | --reg <x0>)\n\
                      [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--elf <so>[@base]] [--base <hex>] [--verify-trace <ref.rtrace>] [--fn <name>] [--no-simplify] [--smt2] [--out <slice.c>]\n\
-           runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--merge-by-bcmem] [--bc-reg <x23>] [--bc-deref]\n\
+           runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--dispatcher <hex>] [--merge-by-bcmem] [--bc-reg <x23>] [--bc-deref]\n\
                      [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8]\n\
                      [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--elf <lib.so[@base]>] [--limit N] [--max-insns N] [--json]\n\
-           runidbg-cli stats <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--top N] [--json]\n\
-           runidbg-cli calltree <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--max-depth N] [--min-insns N] [--json]\n\
-           runidbg-cli crypto-scan <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
-           runidbg-cli export-ida <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
-           runidbg-cli export-bn  <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
-           runidbg-cli pack <trace.idx> [--ext <trace.ext>|--no-ext] [--out <out.rtrace>] [--base <hex>] [--note <text>] [--level <0..9>]\n\
+           runidbg-cli stats <trace.idx> [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--top N] [--json]\n\
+           runidbg-cli calltree <trace.idx> [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--max-depth N] [--min-insns N] [--json]\n\
+           runidbg-cli crypto-scan <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
+           runidbg-cli export-ida <trace.idx|.rtrace> [--tid <tid>] [--base <hex>] [--out <script.py>]\n\
+           runidbg-cli export-bn  <trace.idx|.rtrace> [--tid <tid>] [--base <hex>] [--out <script.py>]\n\
+           runidbg-cli pack <trace.idx|thread-dir> [--ext <trace.ext>|--no-ext] [--out <out.rtrace>] [--base <hex>] [--note <text>] [--level <0..9>]\n\
            runidbg-cli unpack <file.rtrace> [--out-dir <dir>] [--stem <name>] [--force] [--info]\n\
-         说明: 全部离线子命令均支持直接读取单文件压缩 `.rtrace` 归档（无需手动解包）。\n\
+         说明: 全部离线子命令均支持直接读取单文件压缩 `.rtrace` (v1/v2) 归档及多线程 Trace 目录（通过 `--tid <tid>` 选择线程，无需手动解包）。\n\
          Trace 级别说明（JS `emu.trace.start({{ level, capacity }})`）:\n\
            fast      仅记录 PC/Opcode（无 .ext）\n\
            reg_delta 记录 PC/Opcode + 寄存器增量（默认，无内存 .ext）\n\
@@ -477,7 +550,20 @@ fn init_types_command(_args: &[String]) -> Result<()> {
 }
 
 fn tape_command(args: &[String]) -> Result<()> {
-    if args.len() != 2 || args[0] != "info" {
+    let usage = "用法:\n  runidbg-cli tape info <file.rtape>\n  runidbg-cli tape slice <file.rtape> [--start <N>] [--end <M>] [--level fast|reg_delta|full] [--simd] [--per-thread] [--range <start>..<end>]... [--out <dir|file.rtrace>] [--json]";
+    if args.is_empty() {
+        bail!("{usage}");
+    }
+    match args[0].as_str() {
+        "-h" | "--help" => {
+            eprintln!("{usage}");
+            return Ok(());
+        }
+        "slice" => return tape_slice_command(&args[1..]),
+        "info" => {}
+        _ => bail!("{usage}"),
+    }
+    if args.len() != 2 {
         bail!("用法: runidbg-cli tape info <file.rtape>");
     }
     let path = PathBuf::from(&args[1]);
@@ -529,6 +615,393 @@ fn tape_command(args: &[String]) -> Result<()> {
             tl.host_file_count,
             bms.join(", ")
         );
+    }
+    Ok(())
+}
+
+fn tape_slice_command(args: &[String]) -> Result<()> {
+    let usage = "用法: runidbg-cli tape slice <file.rtape> [--start <N>] [--end <M>] [--level fast|reg_delta|full] [--simd] [--per-thread] [--range <start>..<end>]... [--out <dir|file.rtrace>] [--json]";
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        if args.is_empty() {
+            bail!("{usage}");
+        }
+        eprintln!("{usage}");
+        return Ok(());
+    }
+    let tape_path = PathBuf::from(&args[0]);
+    let mut start_opt: Option<u64> = None;
+    let mut end_opt: Option<u64> = None;
+    let mut level = runidbg_arm64_emu_tracer::tracer::TraceLevel::Full;
+    let mut level_name = "full";
+    let mut trace_simd = false;
+    let mut per_thread = false;
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--start" => {
+                let v = take_flag_value(args, &mut i, "tape slice", "--start")?;
+                start_opt = Some(parse_u64_hex_or_dec(v)?);
+            }
+            "--end" => {
+                let v = take_flag_value(args, &mut i, "tape slice", "--end")?;
+                end_opt = Some(parse_u64_hex_or_dec(v)?);
+            }
+            "--level" => {
+                let v = take_flag_value(args, &mut i, "tape slice", "--level")?;
+                match v.to_ascii_lowercase().as_str() {
+                    "fast" => {
+                        level = runidbg_arm64_emu_tracer::tracer::TraceLevel::Fast;
+                        level_name = "fast";
+                    }
+                    "reg_delta" | "reg" => {
+                        level = runidbg_arm64_emu_tracer::tracer::TraceLevel::RegDelta;
+                        level_name = "reg_delta";
+                    }
+                    "full" => {
+                        level = runidbg_arm64_emu_tracer::tracer::TraceLevel::Full;
+                        level_name = "full";
+                    }
+                    other => bail!("tape slice 无效的 --level 值 `{other}`（支持 fast|reg_delta|full）"),
+                }
+            }
+            "--simd" => {
+                trace_simd = true;
+                i += 1;
+            }
+            "--per-thread" => {
+                per_thread = true;
+                i += 1;
+            }
+            "--range" => {
+                let v = take_flag_value(args, &mut i, "tape slice", "--range")?;
+                ranges.push(parse_pc_range(v)?);
+            }
+            "--out" | "-o" => {
+                let flag = args[i].as_str();
+                out_path = Some(PathBuf::from(take_flag_value(
+                    args,
+                    &mut i,
+                    "tape slice",
+                    flag,
+                )?));
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other => bail!("tape slice 未知参数: {other}"),
+        }
+    }
+
+    let tape = runidbg_arm64_emu_tracer::Tape::load_file(&tape_path)?;
+    if !tape.has_time_travel() {
+        bail!(
+            "{} 不包含二期时间旅行 EVENT_LOG，无法执行 tape slice",
+            tape_path.display()
+        );
+    }
+    let mut player = runidbg_arm64_emu_tracer::TimeTravelPlayer::from_tape(tape)?;
+    let start = start_opt.unwrap_or(0);
+    let end = end_opt.unwrap_or_else(|| player.total_insns());
+    if start > end {
+        bail!("tape slice 区间非法: --start ({start}) > --end ({end})");
+    }
+
+    let filter = if ranges.is_empty() {
+        None
+    } else {
+        let mut f = runidbg_arm64_emu_tracer::tracer::TraceFilter::new();
+        for &(r_start, r_end) in &ranges {
+            f.allow_range(r_start, r_end);
+        }
+        Some(f)
+    };
+    let slice_opts = runidbg_arm64_emu_tracer::TraceSliceOptions {
+        level,
+        filter,
+        trace_simd,
+    };
+    let final_out = out_path.unwrap_or_else(|| PathBuf::from(format!("./slice_{start}_{end}")));
+    let pack_rtrace = final_out
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rtrace"));
+
+    if pack_rtrace {
+        if let Some(parent) = final_out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_guard = make_temp_slice_dir()?;
+        let pack_opts = runidbg_arm64_emu_tracer::tracer::TraceArchivePackOptions::default();
+        if per_thread {
+            let summary =
+                player.trace_slice_per_thread_to_dir(start, end, &slice_opts, &tmp_guard.0)?;
+            let archive_info = runidbg_arm64_emu_tracer::tracer::TraceArchive::pack_thread_dir(
+                &summary.out_dir,
+                &final_out,
+                &pack_opts,
+            )?;
+            drop(tmp_guard);
+            if json_out {
+                let threads_json: Vec<String> = archive_info
+                    .threads
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{{\"tid\":{},\"insns\":{},\"ext_records\":{},\"idx_raw_bytes\":{},\"idx_comp_bytes\":{},\"ext_raw_bytes\":{},\"ext_comp_bytes\":{}}}",
+                            t.tid,
+                            t.total_insns,
+                            t.ext_records,
+                            t.idx_raw_len,
+                            t.idx_comp_len,
+                            t.ext_raw_len,
+                            t.ext_comp_len
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"tape\":{},\"start_insn\":{},\"end_insn\":{},\"level\":{},\"simd\":{},\"per_thread\":true,\"packed\":true,\"out\":{},\"archive_path\":{},\"recorded_insns\":{},\"ext_records\":{},\"archive_bytes\":{},\"raw_bytes\":{},\"ratio_percent\":{:.2},\"threads\":[{}]}}",
+                    json_str(&tape_path.display().to_string()),
+                    summary.start_insn,
+                    summary.end_insn,
+                    json_str(level_name),
+                    trace_simd,
+                    json_str(&final_out.display().to_string()),
+                    json_str(&final_out.display().to_string()),
+                    archive_info.idx_insns,
+                    archive_info.ext_events,
+                    archive_info.archive_file_len,
+                    archive_info.total_raw_bytes(),
+                    archive_info.ratio_percent(),
+                    threads_json.join(","),
+                );
+            } else {
+                println!(
+                    "已从 {} 提取多线程切片 [{}..{}) (level={level_name}, simd={trace_simd}) 并打包到 {}",
+                    tape_path.display(),
+                    summary.start_insn,
+                    summary.end_insn,
+                    final_out.display()
+                );
+                print!("{}", archive_info.format_summary());
+            }
+        } else {
+            let summary =
+                player.trace_slice_to_dir_with_options(start, end, &slice_opts, &tmp_guard.0)?;
+            let archive_info = runidbg_arm64_emu_tracer::tracer::TraceArchive::pack(
+                &summary.idx_path,
+                summary.ext_path.as_deref(),
+                &final_out,
+                &pack_opts,
+            )?;
+            drop(tmp_guard);
+            if json_out {
+                println!(
+                    "{{\"tape\":{},\"start_insn\":{},\"end_insn\":{},\"level\":{},\"simd\":{},\"per_thread\":false,\"packed\":true,\"out\":{},\"archive_path\":{},\"recorded_insns\":{},\"ext_records\":{},\"archive_bytes\":{},\"raw_bytes\":{},\"ratio_percent\":{:.2}}}",
+                    json_str(&tape_path.display().to_string()),
+                    summary.start_insn,
+                    summary.end_insn,
+                    json_str(level_name),
+                    trace_simd,
+                    json_str(&final_out.display().to_string()),
+                    json_str(&final_out.display().to_string()),
+                    summary.recorded_insns,
+                    summary.ext_records,
+                    archive_info.archive_file_len,
+                    archive_info.total_raw_bytes(),
+                    archive_info.ratio_percent(),
+                );
+            } else {
+                println!(
+                    "已从 {} 提取切片 [{}..{}) (level={level_name}, simd={trace_simd}) 并打包到 {}",
+                    tape_path.display(),
+                    summary.start_insn,
+                    summary.end_insn,
+                    final_out.display()
+                );
+                print!("{}", archive_info.format_summary());
+            }
+        }
+        return Ok(());
+    }
+
+    if per_thread {
+        let summary = player.trace_slice_per_thread_to_dir(start, end, &slice_opts, &final_out)?;
+        let total_recorded: u64 = summary.threads.iter().map(|t| t.recorded_insns).sum();
+        let total_ext: u64 = summary.threads.iter().map(|t| t.ext_records).sum();
+        if json_out {
+            let threads_json: Vec<String> = summary
+                .threads
+                .iter()
+                .map(|t| {
+                    let idx_s = t.idx_path.as_ref().map(|p| p.display().to_string());
+                    let ext_s = t.ext_path.as_ref().map(|p| p.display().to_string());
+                    format!(
+                        "{{\"tid\":{},\"total_insns\":{},\"recorded_insns\":{},\"ext_records\":{},\"idx_path\":{},\"ext_path\":{}}}",
+                        t.tid,
+                        t.total_insns,
+                        t.recorded_insns,
+                        t.ext_records,
+                        json_opt_str(idx_s.as_deref()),
+                        json_opt_str(ext_s.as_deref()),
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"tape\":{},\"start_insn\":{},\"end_insn\":{},\"level\":{},\"simd\":{},\"per_thread\":true,\"packed\":false,\"out\":{},\"out_dir\":{},\"recorded_insns\":{},\"ext_records\":{},\"threads\":[{}]}}",
+                json_str(&tape_path.display().to_string()),
+                summary.start_insn,
+                summary.end_insn,
+                json_str(level_name),
+                trace_simd,
+                json_str(&summary.out_dir.display().to_string()),
+                json_str(&summary.out_dir.display().to_string()),
+                total_recorded,
+                total_ext,
+                threads_json.join(","),
+            );
+        } else {
+            println!(
+                "已从 {} 提取多线程切片 [{}..{}) (level={level_name}, simd={trace_simd}) -> {} (共 {} 个线程, 指令={}, 扩展={})",
+                tape_path.display(),
+                summary.start_insn,
+                summary.end_insn,
+                summary.out_dir.display(),
+                summary.threads.len(),
+                total_recorded,
+                total_ext
+            );
+            for t in &summary.threads {
+                println!(
+                    "  tid={:<8} insns={:<10} ext_records={:<10} idx={}",
+                    t.tid,
+                    t.recorded_insns,
+                    t.ext_records,
+                    t.idx_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                );
+            }
+        }
+    } else {
+        let summary = player.trace_slice_to_dir_with_options(start, end, &slice_opts, &final_out)?;
+        if json_out {
+            let ext_s = summary.ext_path.as_ref().map(|p| p.display().to_string());
+            println!(
+                "{{\"tape\":{},\"start_insn\":{},\"end_insn\":{},\"level\":{},\"simd\":{},\"per_thread\":false,\"packed\":false,\"out\":{},\"idx_path\":{},\"ext_path\":{},\"recorded_insns\":{},\"ext_records\":{}}}",
+                json_str(&tape_path.display().to_string()),
+                summary.start_insn,
+                summary.end_insn,
+                json_str(level_name),
+                trace_simd,
+                json_str(&final_out.display().to_string()),
+                json_str(&summary.idx_path.display().to_string()),
+                json_opt_str(ext_s.as_deref()),
+                summary.recorded_insns,
+                summary.ext_records,
+            );
+        } else {
+            println!(
+                "已从 {} 提取切片 [{}..{}) (level={level_name}, simd={trace_simd}) -> {}",
+                tape_path.display(),
+                summary.start_insn,
+                summary.end_insn,
+                summary.idx_path.display()
+            );
+            if let Some(ref ep) = summary.ext_path {
+                println!("  .ext -> {}", ep.display());
+            }
+            println!(
+                "  记录指令: {} 条 | 扩展事件: {} 条",
+                summary.recorded_insns, summary.ext_records
+            );
+        }
+    }
+    Ok(())
+}
+
+fn threads_command(args: &[String]) -> Result<()> {
+    let usage = "用法: runidbg-cli threads <path> [--json]";
+    if args.is_empty() {
+        bail!("{usage}");
+    }
+    let mut path: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                eprintln!("{usage}");
+                return Ok(());
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => bail!("threads 未知参数: {other}"),
+            other => {
+                if path.is_some() {
+                    bail!("threads 仅接受一个路径参数，多余参数: {other}");
+                }
+                path = Some(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    let Some(path) = path else {
+        bail!("{usage}");
+    };
+    let threads = TraceReader::list_threads(&path)?;
+    if json_out {
+        let items: Vec<String> = threads
+            .iter()
+            .map(|t| {
+                let idx_s = t.idx_path.as_ref().map(|p| p.display().to_string());
+                let ext_s = t.ext_path.as_ref().map(|p| p.display().to_string());
+                format!(
+                    "{{\"tid\":{},\"total_insns\":{},\"has_ext\":{},\"idx_path\":{},\"ext_path\":{}}}",
+                    t.tid,
+                    t.total_insns,
+                    t.has_ext,
+                    json_opt_str(idx_s.as_deref()),
+                    json_opt_str(ext_s.as_deref()),
+                )
+            })
+            .collect();
+        println!(
+            "{{\"path\":{},\"count\":{},\"threads\":[{}]}}",
+            json_str(&path.display().to_string()),
+            threads.len(),
+            items.join(","),
+        );
+    } else {
+        println!(
+            "# Trace 线程列表: {} | 共 {} 个线程",
+            path.display(),
+            threads.len()
+        );
+        println!("  {:<10} {:>12} {:<7}  IDX / EXT", "TID", "INSNS", "EXT");
+        for t in &threads {
+            let loc = match (&t.idx_path, &t.ext_path) {
+                (Some(idx), Some(ext)) => format!("{} ({})", idx.display(), ext.display()),
+                (Some(idx), None) => idx.display().to_string(),
+                (None, _) => "(archive)".to_string(),
+            };
+            println!(
+                "  {:<10} {:>12} {:<7}  {}",
+                t.tid,
+                t.total_insns,
+                if t.has_ext { "yes" } else { "no" },
+                loc
+            );
+        }
     }
     Ok(())
 }
@@ -747,7 +1220,7 @@ fn debug_gdb_command(args: &[String]) -> Result<()> {
 }
 
 fn pack_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli pack <trace.idx> [--ext <trace.ext>|--no-ext] [--out <out.rtrace>] [--base <hex>] [--note <text>] [--level <0..9>]";
+    let usage = "用法: runidbg-cli pack <trace.idx|thread-dir> [--ext <trace.ext>|--no-ext] [--out <out.rtrace>] [--base <hex>] [--note <text>] [--level <0..9>]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -794,6 +1267,30 @@ fn pack_command(args: &[String]) -> Result<()> {
             }
             other => bail!("pack 未知参数: {other}"),
         }
+    }
+
+    if idx_path.is_dir() {
+        if no_ext || ext_path.is_some() {
+            bail!("pack 多线程目录模式会自动收集各线程伴生 .ext，不支持 --ext 或 --no-ext");
+        }
+        let final_out = out_path.unwrap_or_else(|| default_rtrace_out_for_dir(&idx_path));
+        if let Some(parent) = final_out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let info = runidbg_arm64_emu_tracer::tracer::TraceArchive::pack_thread_dir(
+            &idx_path,
+            &final_out,
+            &opts,
+        )?;
+        println!(
+            "已打包多线程 Trace 归档 (.rtrace v2, {} 个线程) 到 {}",
+            info.threads.len(),
+            final_out.display()
+        );
+        print!("{}", info.format_summary());
+        return Ok(());
     }
 
     if no_ext && ext_path.is_some() {
@@ -854,31 +1351,72 @@ fn unpack_command(args: &[String]) -> Result<()> {
     if info_only {
         let info = runidbg_arm64_emu_tracer::tracer::TraceArchive::inspect(&archive_path)?;
         print!("{}", info.format_summary());
+        if info.is_multi_thread {
+            println!("  multi_thread: true ({} 个线程)", info.threads.len());
+            for t in &info.threads {
+                println!(
+                    "    tid={:<8} insns={:<10} ext_records={}",
+                    t.tid, t.total_insns, t.ext_records
+                );
+            }
+        }
         return Ok(());
     }
-    let dir = out_dir.unwrap_or_else(|| {
-        archive_path
+    let dir = if let Some(d) = out_dir {
+        d
+    } else {
+        let parent = archive_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    });
+            .unwrap_or_else(|| PathBuf::from("."));
+        if runidbg_arm64_emu_tracer::tracer::TraceArchive::inspect(&archive_path)
+            .is_ok_and(|info| info.is_multi_thread)
+        {
+            let dir_name = archive_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !matches!(*s, "" | "." | ".."))
+                .unwrap_or("unpacked_trace");
+            parent.join(dir_name)
+        } else {
+            parent
+        }
+    };
     let res = runidbg_arm64_emu_tracer::tracer::TraceArchive::unpack(
         &archive_path,
         &dir,
         stem.as_deref(),
         force,
     )?;
-    println!("已解包 .idx -> {}", res.idx_path.display());
-    if let Some(ref ep) = res.ext_path {
-        println!("已解包 .ext -> {}", ep.display());
+    if res.info.is_multi_thread {
+        println!(
+            "已解包多线程 Trace 目录 ({} 个线程) -> {}",
+            res.info.threads.len(),
+            dir.display()
+        );
+        println!("  threads.json -> {}", dir.join("threads.json").display());
+        for t in &res.info.threads {
+            println!(
+                "  tid={:<8} insns={:<10} ext_records={:<10} -> {}",
+                t.tid,
+                t.total_insns,
+                t.ext_records,
+                dir.join(format!("tid_{}.idx", t.tid)).display()
+            );
+        }
+    } else {
+        println!("已解包 .idx -> {}", res.idx_path.display());
+        if let Some(ref ep) = res.ext_path {
+            println!("已解包 .ext -> {}", ep.display());
+        }
     }
     print!("{}", res.info.format_summary());
     Ok(())
 }
 
 fn diff_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli diff <a.idx> <b.idx> [--ext-a <a.ext>] [--ext-b <b.ext>] [--base <hex>] [--limit N] [--target-addr <hex> [--len N] [--max-insns N]]";
+    let usage = "用法: runidbg-cli diff <a.idx> <b.idx> [--ext-a <a.ext>] [--ext-b <b.ext>] [--tid-a <tid>] [--tid-b <tid>] [--base <hex>] [--limit N] [--target-addr <hex> [--len N] [--max-insns N]]";
     if args
         .first()
         .map(String::as_str)
@@ -894,6 +1432,8 @@ fn diff_command(args: &[String]) -> Result<()> {
     let b_idx = PathBuf::from(&args[1]);
     let mut a_ext: Option<PathBuf> = None;
     let mut b_ext: Option<PathBuf> = None;
+    let mut tid_a: Option<u64> = None;
+    let mut tid_b: Option<u64> = None;
     let mut base_addr: u64 = 0;
     let mut limit: usize = 64;
     let mut target_addr: Option<u64> = None;
@@ -909,6 +1449,14 @@ fn diff_command(args: &[String]) -> Result<()> {
             "--ext-b" => {
                 let v = take_flag_value(args, &mut i, "diff", "--ext-b")?;
                 b_ext = Some(PathBuf::from(v));
+            }
+            "--tid-a" => {
+                let v = take_flag_value(args, &mut i, "diff", "--tid-a")?;
+                tid_a = Some(parse_u64_hex_or_dec(v)?);
+            }
+            "--tid-b" => {
+                let v = take_flag_value(args, &mut i, "diff", "--tid-b")?;
+                tid_b = Some(parse_u64_hex_or_dec(v)?);
             }
             "--base" => {
                 let v = take_flag_value(args, &mut i, "diff", "--base")?;
@@ -940,14 +1488,8 @@ fn diff_command(args: &[String]) -> Result<()> {
             other => bail!("diff 未知参数: {other}"),
         }
     }
-    if a_ext.is_none() {
-        a_ext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&a_idx);
-    }
-    if b_ext.is_none() {
-        b_ext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&b_idx);
-    }
-    let ra = TraceReader::open(&a_idx, a_ext.as_deref())?;
-    let rb = TraceReader::open(&b_idx, b_ext.as_deref())?;
+    let ra = open_trace_reader(&a_idx, a_ext.as_deref(), tid_a)?;
+    let rb = open_trace_reader(&b_idx, b_ext.as_deref(), tid_b)?;
     warn_if_missing_ext(&ra, &a_idx);
     warn_if_missing_ext(&rb, &b_idx);
     if base_addr == 0 {
@@ -995,7 +1537,7 @@ fn diff_command(args: &[String]) -> Result<()> {
 }
 
 fn taint_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli taint <trace.idx> [--ext <trace.ext>] [--mode <forward|backward>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--max-insns N] [--limit N] [--base <hex>] [--no-mem-index] [--track-sp]";
+    let usage = "用法: runidbg-cli taint <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--mode <forward|backward>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--max-insns N] [--limit N] [--base <hex>] [--no-mem-index] [--track-sp]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1005,6 +1547,7 @@ fn taint_command(args: &[String]) -> Result<()> {
     }
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut mode = "backward".to_string();
     let mut target_addr: Option<u64> = None;
     let mut target_len: usize = 8;
@@ -1026,6 +1569,10 @@ fn taint_command(args: &[String]) -> Result<()> {
             "--ext" => {
                 let v = take_flag_value(args, &mut i, "taint", "--ext")?;
                 ext_path = Some(PathBuf::from(v));
+            }
+            "--tid" => {
+                let v = take_flag_value(args, &mut i, "taint", "--tid")?;
+                tid = Some(parse_u64_hex_or_dec(v)?);
             }
             "--mode" => {
                 let v = take_flag_value(args, &mut i, "taint", "--mode")?;
@@ -1109,10 +1656,7 @@ fn taint_command(args: &[String]) -> Result<()> {
         bail!("taint 必须提供 --addr <hex> 或 --reg <x0>");
     };
 
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     let explicit_base = (base_addr != 0).then_some(base_addr);
     if base_addr == 0 {
@@ -1207,7 +1751,7 @@ fn format_taint_json(
 }
 
 fn decompile_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli decompile <trace.idx> [--ext <trace.ext>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--elf <so>[@base]] [--base <hex>] [--verify-trace <ref.rtrace>] [--max-insns N] [--max-steps N] [--fn <name>] [--no-simplify] [--smt2] [--no-mem-index] [--track-sp] [--out <slice.c>]";
+    let usage = "用法: runidbg-cli decompile <trace.idx> [--ext <trace.ext>] [--tid <tid>] (--addr <hex> [--len N] | --reg <x0>) [--at <idx>] [--from-seq <idx>] [--stop-at-pc <hex>] [--stop-mem <hex[:len]>] [--fold-rodata] [--elf <so>[@base]] [--base <hex>] [--verify-trace <ref.rtrace>] [--max-insns N] [--max-steps N] [--fn <name>] [--no-simplify] [--smt2] [--no-mem-index] [--track-sp] [--out <slice.c>]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1217,6 +1761,7 @@ fn decompile_command(args: &[String]) -> Result<()> {
     }
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut target_addr: Option<u64> = None;
     let mut target_len: usize = 4;
     let mut target_reg: Option<String> = None;
@@ -1234,6 +1779,10 @@ fn decompile_command(args: &[String]) -> Result<()> {
                 ext_path = Some(PathBuf::from(take_flag_value(
                     args, &mut i, "decompile", "--ext",
                 )?));
+            }
+            "--tid" => {
+                let v = take_flag_value(args, &mut i, "decompile", "--tid")?;
+                tid = Some(parse_u64_hex_or_dec(v)?);
             }
             "--addr" => {
                 let v = take_flag_value(args, &mut i, "decompile", "--addr")?;
@@ -1342,10 +1891,7 @@ fn decompile_command(args: &[String]) -> Result<()> {
         bail!("decompile 必须提供 --addr <hex> 或 --reg <x0>");
     };
 
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     for spec in &stop_at_pc_specs {
         opts.stop_at_pcs
@@ -1370,8 +1916,7 @@ fn decompile_command(args: &[String]) -> Result<()> {
     }
     let mut opened_refs: Vec<(String, TraceReader)> = Vec::with_capacity(ref_trace_paths.len());
     for rp in &ref_trace_paths {
-        let rext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(rp);
-        let rr = TraceReader::open(rp, rext.as_deref())
+        let rr = open_trace_reader(rp, None, None)
             .with_context(|| format!("打开参考轨迹失败: {}", rp.display()))?;
         let label = rp
             .file_name()
@@ -1403,7 +1948,7 @@ fn decompile_command(args: &[String]) -> Result<()> {
 }
 
 fn vm_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--dispatcher <hex>] [--merge-by-bcmem] [--bc-reg <x23>] [--bc-deref] [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8] [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--elf <so>] [--limit N] [--max-insns N] [--json]";
+    let usage = "用法: runidbg-cli vm <trace.idx> [--ext <trace.ext>] [--tid <tid>] [--dispatcher <hex>] [--merge-by-bcmem] [--bc-reg <x23>] [--bc-deref] [--bc-addr <hex>] [--base-reg <x25>] [--reg-count 32] [--reg-size 8] [--layout <op_lsb:w,f0_lsb[:w],...>] [--min-handlers N] [--min-dispatches N] [--seq-range <start>..<end>] [--base <hex>] [--elf <so>] [--limit N] [--max-insns N] [--json]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1413,6 +1958,7 @@ fn vm_command(args: &[String]) -> Result<()> {
     }
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut opts = runidbg_arm64_emu_tracer::tracer::VmAnalysisOptions::default();
     let mut dispatcher_spec: Option<String> = None;
     let mut base_reg_name: Option<String> = None;
@@ -1427,6 +1973,11 @@ fn vm_command(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--ext" => {
                 ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "vm", "--ext")?));
+            }
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    args, &mut i, "vm", "--tid",
+                )?)?);
             }
             "--dispatcher" => {
                 dispatcher_spec = Some(
@@ -1541,10 +2092,7 @@ fn vm_command(args: &[String]) -> Result<()> {
         });
     }
 
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     let explicit_base = (base_addr != 0).then_some(base_addr);
     if base_addr == 0 {
@@ -1766,7 +2314,7 @@ fn collect_trace_files_in_dir(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
 }
 
 fn batch_diff_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli batch-diff <dir-or-trace1> [trace2 ...] [--pc <+0xoff|lib+0xoff|0xaddr>] [--buf <x0:x1|x0:64>] [--input|--output] [--len N] [--exact-len N] [--json]";
+    let usage = "用法: runidbg-cli batch-diff <dir-or-trace1> [trace2 ...] [--tid <tid>] [--pc <+0xoff|lib+0xoff|0xaddr>] [--buf <x0:x1|x0:64>] [--input|--output] [--len N] [--exact-len N] [--json]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1775,11 +2323,20 @@ fn batch_diff_command(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let mut trace_paths: Vec<PathBuf> = Vec::new();
+    let mut tid: Option<u64> = None;
     let mut opts = BatchDiffOptions::default();
     let mut json_out = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    args,
+                    &mut i,
+                    "batch-diff",
+                    "--tid",
+                )?)?);
+            }
             "--pc" => {
                 let v = take_flag_value(args, &mut i, "batch-diff", "--pc")?;
                 // 完整保留模块名与相对偏移标记，交由 batch_diff_traces 在每份轨迹的模块表中按 ASLR 独立解析
@@ -1842,7 +2399,11 @@ fn batch_diff_command(args: &[String]) -> Result<()> {
             path_arg => {
                 let p = PathBuf::from(path_arg);
                 if p.is_dir() {
-                    trace_paths.extend(collect_trace_files_in_dir(&p)?);
+                    if p.join("threads.json").is_file() {
+                        trace_paths.push(p);
+                    } else {
+                        trace_paths.extend(collect_trace_files_in_dir(&p)?);
+                    }
                 } else {
                     trace_paths.push(p);
                 }
@@ -1855,8 +2416,7 @@ fn batch_diff_command(args: &[String]) -> Result<()> {
     }
     let mut opened: Vec<(String, TraceReader)> = Vec::with_capacity(trace_paths.len());
     for p in &trace_paths {
-        let ext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(p);
-        let reader = TraceReader::open(p, ext.as_deref())
+        let reader = open_trace_reader(p, None, tid)
             .with_context(|| format!("打开轨迹失败: {}", p.display()))?;
         let label = p
             .file_name()
@@ -1925,7 +2485,7 @@ fn batch_diff_command(args: &[String]) -> Result<()> {
 }
 
 fn triage_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli triage <dir-or-trace...> [--base <hex>] [--elf <so>] [--top N] [--json]";
+    let usage = "用法: runidbg-cli triage <dir-or-trace...> [--tid <tid>] [--base <hex>] [--elf <so>] [--top N] [--json]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -1934,6 +2494,7 @@ fn triage_command(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let mut trace_paths: Vec<PathBuf> = Vec::new();
+    let mut tid: Option<u64> = None;
     let mut base_addr: u64 = 0;
     let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
     let mut top_n: usize = usize::MAX;
@@ -1941,6 +2502,11 @@ fn triage_command(args: &[String]) -> Result<()> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    args, &mut i, "triage", "--tid",
+                )?)?);
+            }
             "--base" => {
                 base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "triage", "--base")?)?;
             }
@@ -1961,7 +2527,11 @@ fn triage_command(args: &[String]) -> Result<()> {
             path_arg => {
                 let p = PathBuf::from(path_arg);
                 if p.is_dir() {
-                    trace_paths.extend(collect_trace_files_in_dir(&p)?);
+                    if p.join("threads.json").is_file() {
+                        trace_paths.push(p);
+                    } else {
+                        trace_paths.extend(collect_trace_files_in_dir(&p)?);
+                    }
                 } else {
                     trace_paths.push(p);
                 }
@@ -1993,8 +2563,7 @@ fn triage_command(args: &[String]) -> Result<()> {
             .and_then(|s| s.to_str())
             .unwrap_or("trace")
             .to_string();
-        let ext = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(p);
-        let reader = match TraceReader::open(p, ext.as_deref()) {
+        let reader = match open_trace_reader(p, None, tid) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("[warn] triage 跳过无法读取的轨迹 `{}`: {err}", p.display());
@@ -2108,7 +2677,7 @@ fn triage_command(args: &[String]) -> Result<()> {
 
 fn mem_command(args: &[String]) -> Result<()> {
     const MAX_MEM_RECONSTRUCT_LEN: usize = 16 * 1024 * 1024;
-    let usage = "用法: runidbg-cli mem <trace.idx> --addr <hex> [--len N] [--at <seq>] [--ext <trace.ext>] [--hex|--hexdump|--out <file.bin>]";
+    let usage = "用法: runidbg-cli mem <trace.idx> --addr <hex> [--len N] [--at <seq>] [--ext <trace.ext>] [--tid <tid>] [--hex|--hexdump|--out <file.bin>]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -2118,6 +2687,7 @@ fn mem_command(args: &[String]) -> Result<()> {
     }
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut addr: Option<u64> = None;
     let mut len: usize = 64;
     let mut at_seq: u32 = u32::MAX;
@@ -2129,6 +2699,11 @@ fn mem_command(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--ext" => {
                 ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "mem", "--ext")?));
+            }
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    args, &mut i, "mem", "--tid",
+                )?)?);
             }
             "--addr" => {
                 let v = take_flag_value(args, &mut i, "mem", "--addr")?;
@@ -2162,10 +2737,7 @@ fn mem_command(args: &[String]) -> Result<()> {
         }
     }
     let target_addr = addr.ok_or_else(|| anyhow::anyhow!("mem 必须提供 --addr <hex>"))?;
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     let bytes = reader.reconstruct_mem_at(target_addr, len, at_seq);
     let known = bytes.iter().filter(|b| b.is_some()).count();
@@ -2231,7 +2803,7 @@ fn mem_command(args: &[String]) -> Result<()> {
 }
 
 fn strings_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli strings <trace.idx|.rtrace> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>]\n\
+    let usage = "用法: runidbg-cli strings <trace.idx|.rtrace> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>]\n\
                    [--min-len N] [--max-len N] [--seq-range <start>..<end>] [--only-writes|--only-reads] [--final-only] [--dedup-addr]\n\
                    [--no-hle] [--utf16] [--filter <substr>] [--sort seq|hits|len] [--limit N] [--json]";
     if args.is_empty() {
@@ -2243,6 +2815,7 @@ fn strings_command(args: &[String]) -> Result<()> {
     }
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut base_addr: u64 = 0;
     let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
     let mut opts = StringScanOptions::default();
@@ -2255,6 +2828,11 @@ fn strings_command(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--ext" => {
                 ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "strings", "--ext")?));
+            }
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    args, &mut i, "strings", "--tid",
+                )?)?);
             }
             "--base" => {
                 base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "strings", "--base")?)?;
@@ -2340,10 +2918,7 @@ fn strings_command(args: &[String]) -> Result<()> {
     if only_reads {
         opts.include_writes = false;
     }
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
     for src in &elf_sources {
@@ -2384,7 +2959,7 @@ fn strings_command(args: &[String]) -> Result<()> {
 }
 
 fn funcs_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli funcs <trace.idx|.rtrace> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>]\n\
+    let usage = "用法: runidbg-cli funcs <trace.idx|.rtrace> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>]\n\
                    [--seq-range <start>..<end>] [--min-calls N] [--min-insns N] [--sort insns|calls|seq|addr] [--limit|--top N]";
     if args.is_empty() {
         bail!("{usage}");
@@ -2395,6 +2970,7 @@ fn funcs_command(args: &[String]) -> Result<()> {
     }
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut opts = FuncIdentifyOptions::default();
 
     let mut i = 1;
@@ -2402,6 +2978,11 @@ fn funcs_command(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--ext" => {
                 ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "funcs", "--ext")?));
+            }
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    args, &mut i, "funcs", "--tid",
+                )?)?);
             }
             "--base" => {
                 opts.base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "funcs", "--base")?)?;
@@ -2448,10 +3029,7 @@ fn funcs_command(args: &[String]) -> Result<()> {
             other => bail!("funcs 未知参数: {other}"),
         }
     }
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     let (report, resolver) = reader.identify_functions(&opts)?;
     print!("{}", report.format_summary(&resolver));
@@ -2459,7 +3037,7 @@ fn funcs_command(args: &[String]) -> Result<()> {
 }
 
 fn regs_command(args: &[String]) -> Result<()> {
-    let usage = "用法: runidbg-cli regs <trace.idx|.rtrace> --at <seq> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]";
+    let usage = "用法: runidbg-cli regs <trace.idx|.rtrace> --at <seq> [--ext <trace.ext>] [--tid <tid>] [--base <hex>] [--elf <lib.so[@base]>] [--json]";
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         if args.is_empty() {
             bail!("{usage}");
@@ -2469,6 +3047,7 @@ fn regs_command(args: &[String]) -> Result<()> {
     }
     let idx_path = PathBuf::from(&args[0]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut at_idx: Option<usize> = None;
     let mut base_addr: u64 = 0;
     let mut elf_sources: Vec<ElfSymbolSource> = Vec::new();
@@ -2478,6 +3057,11 @@ fn regs_command(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--ext" => {
                 ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "regs", "--ext")?));
+            }
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    args, &mut i, "regs", "--tid",
+                )?)?);
             }
             "--at" => {
                 at_idx = Some(
@@ -2501,10 +3085,7 @@ fn regs_command(args: &[String]) -> Result<()> {
         }
     }
     let target = at_idx.ok_or_else(|| anyhow::anyhow!("regs 必须指定 --at <seq>"))?;
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     if base_addr == 0 {
         if let Some(saved) = reader.archive_base_addr() {
@@ -2615,6 +3196,7 @@ fn main() -> Result<()> {
         "mcp" => return mcp_command(&args[2..]),
         "debug" => return debug_gdb_command(&args[2..]),
         "tape" => return tape_command(&args[2..]),
+        "threads" => return threads_command(&args[2..]),
         "asm" => return asm_command(&args[2..]),
         "diff" => return diff_command(&args[2..]),
         "batch-diff" => return batch_diff_command(&args[2..]),
@@ -2643,6 +3225,7 @@ fn main() -> Result<()> {
 
     let idx_path = PathBuf::from(&args[2]);
     let mut ext_path: Option<PathBuf> = None;
+    let mut tid: Option<u64> = None;
     let mut skip: usize = 0;
     let mut limit: usize = usize::MAX;
     let mut val_filter: Option<u64> = None;
@@ -2670,6 +3253,11 @@ fn main() -> Result<()> {
         match args[i].as_str() {
             "--ext" => {
                 ext_path = Some(PathBuf::from(take_flag_value(&args, &mut i, cmd, "--ext")?));
+            }
+            "--tid" => {
+                tid = Some(parse_u64_hex_or_dec(take_flag_value(
+                    &args, &mut i, cmd, "--tid",
+                )?)?);
             }
             "--skip" => {
                 skip = take_flag_value(&args, &mut i, cmd, "--skip")?
@@ -2781,11 +3369,7 @@ fn main() -> Result<()> {
         }
     }
 
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&idx_path);
-    }
-
-    let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+    let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
     warn_if_missing_ext(&reader, &idx_path);
     let explicit_base = (base_addr != 0).then_some(base_addr);
     if base_addr == 0 {
@@ -3338,4 +3922,316 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runidbg_arm64_emu_tracer::tracer::{TraceArchive, TraceReader};
+    use runidbg_arm64_emu_tracer::{AndroidEmulator, CpuBackend, RecordConfig};
+
+    fn make_test_dir(tag: &str) -> TempDirGuard {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir();
+        for attempt in 0u32..1000 {
+            let dir = base.join(format!(
+                "runidbg-cli-test-{tag}-{}-{nanos}-{attempt}",
+                std::process::id()
+            ));
+            if fs::create_dir(&dir).is_ok() {
+                return TempDirGuard(dir);
+            }
+        }
+        panic!("failed to create test dir");
+    }
+
+    fn record_tiny_rtape(tape_path: &std::path::Path) -> (u64, u64) {
+        use runidbg_arm64_emu_tracer::backend::BackendWithData;
+        use unicorn_engine::unicorn_const::Prot;
+
+        let mut emu = AndroidEmulator::builder().build().expect("build emu");
+        let code_base = 0x4000_0000u64;
+        let buf_addr = 0x4001_0000u64;
+        {
+            let mut mem = std::mem::replace(
+                &mut emu.cpu_mut().get_data_mut().mem,
+                runidbg_arm64_emu_tracer::memory::MemoryManager::new(0, 0),
+            );
+            mem.map_labeled(
+                emu.cpu_mut(),
+                code_base,
+                0x1000,
+                Prot::READ | Prot::EXEC,
+                "[test:code]",
+                0,
+            )
+            .unwrap();
+            mem.map_labeled(
+                emu.cpu_mut(),
+                buf_addr,
+                0x1000,
+                Prot::READ | Prot::WRITE,
+                "[test:data]",
+                0,
+            )
+            .unwrap();
+            emu.cpu_mut().get_data_mut().mem = mem;
+        }
+        let asm = r#"
+            mov x2, #1
+            str x2, [x0]
+            add x2, x2, #1
+            str x2, [x0]
+            add x2, x2, #1
+            str x2, [x0]
+            add x2, x2, #1
+            str x2, [x0]
+            add x2, x2, #1
+            str x2, [x0]
+            add x2, x2, #1
+            str x2, [x0]
+            add x2, x2, #1
+            str x2, [x0]
+            add x2, x2, #1
+            str x2, [x0]
+            mov x0, x2
+            ret
+        "#;
+        let code = runidbg_arm64_emu_tracer::good64::assemble(asm, code_base).unwrap();
+        emu.cpu_mut().mem_write(code_base, &code).unwrap();
+        emu.start_time_travel_record(RecordConfig {
+            keyframe_interval: 16,
+            max_insns: 0,
+            capture_jni: false,
+        })
+        .unwrap();
+        let ret = emu.call_address(code_base, &[buf_addr]).unwrap();
+        assert_eq!(ret, 8);
+        emu.stop_time_travel_record(tape_path).unwrap();
+        (code_base, buf_addr)
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_pc_range_and_default_rtrace_out() {
+        assert_eq!(
+            parse_pc_range("0x1000..0x2000").unwrap(),
+            (0x1000, 0x2000)
+        );
+        assert_eq!(parse_pc_range("100..200").unwrap(), (100, 200));
+        assert!(parse_pc_range("0x2000..0x1000").is_err());
+        assert!(parse_pc_range("0x1000..0x1000").is_err());
+        assert!(parse_pc_range("0x1000").is_err());
+
+        assert_eq!(
+            default_rtrace_out_for_dir(std::path::Path::new("/tmp/my_dir/")),
+            PathBuf::from("/tmp/my_dir.rtrace")
+        );
+        assert_eq!(
+            default_rtrace_out_for_dir(std::path::Path::new("/tmp/dir.v1")),
+            PathBuf::from("/tmp/dir.v1.rtrace")
+        );
+        assert_eq!(
+            default_rtrace_out_for_dir(std::path::Path::new("slice_0_100")),
+            PathBuf::from("slice_0_100.rtrace")
+        );
+    }
+
+    #[test]
+    fn test_tape_slice_threads_pack_unpack_and_tid_cli() {
+        let work = make_test_dir("cli_wave3c");
+        let tape_path = work.0.join("sample.rtape");
+        let (code_base, buf_addr) = record_tiny_rtape(&tape_path);
+
+        // 1. tape info 100% compatible
+        tape_command(&s(&["info", tape_path.to_str().unwrap()])).unwrap();
+
+        // 2. tape slice invalid range rejected
+        assert!(tape_command(&s(&[
+            "slice",
+            tape_path.to_str().unwrap(),
+            "--start",
+            "20",
+            "--end",
+            "5",
+        ]))
+        .is_err());
+
+        // 3. tape slice single-thread to dir (with --range & --simd)
+        let st_dir = work.0.join("slice_st");
+        let range_arg = format!("0x{code_base:x}..0x{:x}", code_base + 0x100);
+        tape_command(&s(&[
+            "slice",
+            tape_path.to_str().unwrap(),
+            "--start",
+            "0",
+            "--end",
+            "10",
+            "--level",
+            "full",
+            "--simd",
+            "--range",
+            &range_arg,
+            "--out",
+            st_dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        let st_idx = st_dir.join("slice_0_10.idx");
+        assert!(st_idx.is_file());
+        assert!(st_dir.join("slice_0_10.ext").is_file());
+
+        // 4. tape slice single-thread directly to .rtrace
+        let st_arc = work.0.join("slice_st.rtrace");
+        tape_command(&s(&[
+            "slice",
+            tape_path.to_str().unwrap(),
+            "--start",
+            "0",
+            "--end",
+            "10",
+            "--level",
+            "reg_delta",
+            "--out",
+            st_arc.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(st_arc.is_file());
+        let st_info = TraceArchive::inspect(&st_arc).unwrap();
+        assert!(!st_info.is_multi_thread);
+        assert!(st_info.idx_insns > 0);
+
+        // 5. tape slice --per-thread directly to dir
+        let mt_dir = work.0.join("slice_mt");
+        tape_command(&s(&[
+            "slice",
+            tape_path.to_str().unwrap(),
+            "--per-thread",
+            "--level",
+            "full",
+            "--out",
+            mt_dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert!(mt_dir.join("threads.json").is_file());
+
+        // 6. tape slice --per-thread directly to .rtrace v2
+        let mt_arc = work.0.join("slice_mt_direct.rtrace");
+        tape_command(&s(&[
+            "slice",
+            tape_path.to_str().unwrap(),
+            "--per-thread",
+            "--level",
+            "full",
+            "--out",
+            mt_arc.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        let mt_info = TraceArchive::inspect(&mt_arc).unwrap();
+        assert!(mt_info.is_multi_thread);
+        assert!(!mt_info.threads.is_empty());
+        let primary_tid = mt_info.threads[0].tid;
+
+        // 7. pack multi-thread directory (default <dir>.rtrace)
+        pack_command(&s(&[mt_dir.to_str().unwrap()])).unwrap();
+        let default_mt_arc = work.0.join("slice_mt.rtrace");
+        assert!(default_mt_arc.is_file());
+        assert!(TraceArchive::inspect(&default_mt_arc).unwrap().is_multi_thread);
+
+        // 8. unpack --info and unpack on v2 .rtrace
+        unpack_command(&s(&[default_mt_arc.to_str().unwrap(), "--info"])).unwrap();
+        let unpacked_mt_dir = work.0.join("unpacked_mt");
+        unpack_command(&s(&[
+            default_mt_arc.to_str().unwrap(),
+            "--out-dir",
+            unpacked_mt_dir.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(unpacked_mt_dir.join("threads.json").is_file());
+
+        // 9. threads command across dir, v2 archive, v1 archive, and raw .idx
+        for target in [&mt_dir, &default_mt_arc, &st_arc, &st_idx] {
+            threads_command(&s(&[target.to_str().unwrap()])).unwrap();
+            threads_command(&s(&[target.to_str().unwrap(), "--json"])).unwrap();
+            assert!(!TraceReader::list_threads(target).unwrap().is_empty());
+        }
+
+        // 10. --tid across offline subcommands & diff --tid-a / --tid-b
+        let tid_str = primary_tid.to_string();
+        let addr_str = format!("0x{buf_addr:x}");
+        let r_dir = open_trace_reader(&mt_dir, None, Some(primary_tid)).unwrap();
+        let r_arc = open_trace_reader(&default_mt_arc, None, Some(primary_tid)).unwrap();
+        assert_eq!(r_dir.len(), r_arc.len());
+        assert!(!r_dir.is_empty());
+        assert!(open_trace_reader(&mt_dir, None, Some(999_999)).is_err());
+
+        diff_command(&s(&[
+            mt_dir.to_str().unwrap(),
+            default_mt_arc.to_str().unwrap(),
+            "--tid-a",
+            &tid_str,
+            "--tid-b",
+            &tid_str,
+        ]))
+        .unwrap();
+        regs_command(&s(&[
+            mt_dir.to_str().unwrap(),
+            "--at",
+            "0",
+            "--tid",
+            &tid_str,
+            "--json",
+        ]))
+        .unwrap();
+        mem_command(&s(&[
+            default_mt_arc.to_str().unwrap(),
+            "--addr",
+            &addr_str,
+            "--len",
+            "8",
+            "--tid",
+            &tid_str,
+            "--hex",
+        ]))
+        .unwrap();
+        strings_command(&s(&[mt_dir.to_str().unwrap(), "--tid", &tid_str])).unwrap();
+        funcs_command(&s(&[mt_dir.to_str().unwrap(), "--tid", &tid_str])).unwrap();
+        taint_command(&s(&[
+            default_mt_arc.to_str().unwrap(),
+            "--addr",
+            &addr_str,
+            "--len",
+            "8",
+            "--tid",
+            &tid_str,
+        ]))
+        .unwrap();
+        decompile_command(&s(&[
+            default_mt_arc.to_str().unwrap(),
+            "--addr",
+            &addr_str,
+            "--len",
+            "8",
+            "--tid",
+            &tid_str,
+        ]))
+        .unwrap();
+        vm_command(&s(&[mt_dir.to_str().unwrap(), "--tid", &tid_str])).unwrap();
+        triage_command(&s(&[
+            mt_dir.to_str().unwrap(),
+            default_mt_arc.to_str().unwrap(),
+            "--tid",
+            &tid_str,
+            "--json",
+        ]))
+        .unwrap();
+    }
 }
