@@ -67,11 +67,6 @@ jobs:
           cargo clippy -p runidbg-zygisk --features agent --all-targets -- -D warnings
           cargo test -p runidbg-zygisk --features agent
 
-      - name: Clippy & test (runidbg-ffi)
-        run: |
-          cargo clippy -p runidbg-ffi --all-targets -- -D warnings
-          cargo test -p runidbg-ffi
-
       - name: Run full test suite
         run: cargo test
 

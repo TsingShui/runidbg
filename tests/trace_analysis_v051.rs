@@ -448,60 +448,6 @@ fn test_mcp_trace_strings_funcs_and_show_opcode() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "ui")]
-#[test]
-fn test_web_ui_modules_opcode_strings_and_funcs_endpoints() {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-
-    let (dir, _, _, rtrace_path) = record_rich_analysis_trace("ui");
-    let handle = runidbg_arm64_emu_tracer::ui::start_trace_ui_server(
-        &rtrace_path,
-        None,
-        0,
-        "127.0.0.1:0",
-    )
-    .unwrap();
-    let addr = handle.local_addr();
-    let http_get = |path: &str| -> serde_json::Value {
-        let mut s = TcpStream::connect(addr).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
-        let mut raw = String::new();
-        s.read_to_string(&mut raw).unwrap();
-        let body = raw.split_once("\r\n\r\n").unwrap().1;
-        serde_json::from_str(body).unwrap()
-    };
-
-    let info = http_get("/api/info");
-    assert_eq!(info["modules"].as_array().unwrap().len(), 2);
-
-    let dump = http_get("/api/trace/dump?skip=0&limit=5");
-    let first = &dump["items"].as_array().unwrap()[0];
-    assert_eq!(first["offset"], "libalpha.so+0x100");
-    assert_eq!(first["opcodeHex"], "a9bf7bfd");
-
-    let strs = http_get("/api/trace/strings?minLen=4&utf16=1");
-    assert!(strs["strings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["value"].as_str().unwrap().contains("https://api.runidbg.dev")));
-
-    let fns = http_get("/api/trace/funcs");
-    assert!(fns["functions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|f| f["location"] == "libbeta.so+0x200"));
-    assert!(fns["externalCalls"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["name"] == "JNIEnv::NewStringUTF"));
-
-    handle.shutdown();
-    let _ = fs::remove_dir_all(&dir);
-}
 
 #[test]
 fn test_hle_memcpy_memmove_memset_emits_mem_write_with_caller_pc() {

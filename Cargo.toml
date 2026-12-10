@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/runidbg-zygisk", "crates/runidbg-ffi"]
+members = [".", "crates/runidbg-zygisk"]
 default-members = ["."]
 resolver = "2"
 
@@ -7,9 +7,9 @@ resolver = "2"
 name = "runidbg-arm64-emu-tracer"
 version = "0.6.3"
 edition = "2021"
-authors = ["Ivory"]
+authors = ["Ivory", "Tsingshui"]
 license = "MIT AND Zlib"
-repository = "https://github.com/tiwe0/runidbg"
+repository = "https://github.com/TsingShui/runidbg"
 keywords = ["android", "arm64", "emulator", "unicorn", "reverse-engineering"]
 categories = ["emulators", "development-tools::debugging"]
 description = "Lightweight high-performance Android ARM64 .so emulator & binary tracer in pure Rust"
@@ -19,12 +19,11 @@ description = "Lightweight high-performance Android ARM64 .so emulator & binary 
 # - Linux 默认编译: unicorn, dynarmic, kvm（hypervisor 仅在 macOS 编译）
 # - macOS 默认编译: unicorn, dynarmic, hypervisor（kvm 仅在 Linux 编译）
 # - `--no-default-features`: 仅保留 Unicorn 最小核心（Trace / GDB 仅支持 Unicorn）
-default = ["js", "rpc", "mcp", "apk", "ui", "dynarmic", "kvm", "hypervisor"]
+default = ["js", "rpc", "mcp", "apk", "dynarmic", "kvm", "hypervisor"]
 js = ["dep:rquickjs"]
 rpc = ["js", "dep:serde_json", "dep:tokio", "dep:axum", "dep:async-channel"]
 mcp = ["js", "dep:serde_json"]
 apk = ["dep:zip"]
-ui = ["rpc"]
 dynarmic = ["dep:dynarmic"]
 kvm = []
 hypervisor = []

@@ -584,8 +584,6 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/admin/reload",
             post(handle_reload).options(handle_cors_preflight),
         );
-    #[cfg(feature = "ui")]
-    let router = router.route("/ui", get(crate::ui::serve_spa_html));
     router.fallback(handle_not_found).with_state(state)
 }
 

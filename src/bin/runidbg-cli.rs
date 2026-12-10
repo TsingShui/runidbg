@@ -206,7 +206,6 @@ fn print_usage() {
            runidbg-cli stats <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--top N] [--json]\n\
            runidbg-cli calltree <trace.idx> [--base <hex>] [--elf <lib.so[@base]>] [--max-depth N] [--min-insns N] [--json]\n\
            runidbg-cli crypto-scan <trace.idx> [--ext <trace.ext>] [--base <hex>] [--elf <lib.so[@base]>] [--json]\n\
-           runidbg-cli ui <trace.idx|.rtrace|file.rtape> [--ext <trace.ext>] [--base <hex>] [--listen 127.0.0.1:8088] [--open]\n\
            runidbg-cli export-ida <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
            runidbg-cli export-bn  <trace.idx|.rtrace> [--base <hex>] [--out <script.py>]\n\
            runidbg-cli pack <trace.idx> [--ext <trace.ext>|--no-ext] [--out <out.rtrace>] [--base <hex>] [--note <text>] [--level <0..9>]\n\
@@ -475,92 +474,6 @@ fn init_types_command(args: &[String]) -> Result<()> {
 #[cfg(not(feature = "js"))]
 fn init_types_command(_args: &[String]) -> Result<()> {
     bail!("当前构建未启用 QuickJS 脚本引擎，请使用默认 features 或 `--features js` 重新编译")
-}
-
-#[cfg(feature = "ui")]
-fn ui_command(args: &[String]) -> Result<()> {
-    if args.is_empty() {
-        bail!("用法: runidbg-cli ui <trace.idx|file.rtape> [--ext <trace.ext>] [--base <hex>] [--listen 127.0.0.1:8088] [--open]");
-    }
-    let input_path = PathBuf::from(&args[0]);
-    let mut ext_path: Option<PathBuf> = None;
-    let mut base_addr: u64 = 0;
-    let mut listen_addr = "127.0.0.1:8088".to_string();
-    let mut auto_open = false;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--ext" if i + 1 < args.len() => {
-                ext_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--base" if i + 1 < args.len() => {
-                base_addr = parse_u64_hex_or_dec(&args[i + 1])?;
-                i += 2;
-            }
-            "--listen" if i + 1 < args.len() => {
-                listen_addr = args[i + 1].clone();
-                i += 2;
-            }
-            "--open" => {
-                auto_open = true;
-                i += 1;
-            }
-            other => bail!("ui 未知参数: {other}"),
-        }
-    }
-
-    let is_rtape = input_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("rtape"))
-        || {
-            use std::io::Read;
-            let magic = runidbg_arm64_emu_tracer::tape::TAPE_MAGIC;
-            let mut head = vec![0u8; magic.len()];
-            fs::File::open(&input_path)
-                .and_then(|mut f| f.read_exact(&mut head))
-                .is_ok()
-                && head.as_slice() == magic
-        };
-
-    if is_rtape {
-        let handle =
-            runidbg_arm64_emu_tracer::ui::start_timetravel_ui_server(&input_path, &listen_addr)?;
-        let url = format!("http://{}/", handle.local_addr());
-        println!("[runidbg-ui] Time-Travel Web UI 已启动: {url}");
-        println!("[runidbg-ui] 按 Ctrl+C 退出");
-        if auto_open {
-            runidbg_arm64_emu_tracer::ui::open_in_browser(&url);
-        }
-        handle.wait();
-        return Ok(());
-    }
-
-    if ext_path.is_none() {
-        ext_path = runidbg_arm64_emu_tracer::tracer::resolve_sibling_ext_path(&input_path);
-    }
-
-    let handle = runidbg_arm64_emu_tracer::ui::start_trace_ui_server(
-        &input_path,
-        ext_path.as_deref(),
-        base_addr,
-        &listen_addr,
-    )?;
-    let url = format!("http://{}/", handle.local_addr());
-    println!("[runidbg-ui] Trace Web UI 已启动: {url}");
-    println!("[runidbg-ui] 按 Ctrl+C 退出");
-    if auto_open {
-        runidbg_arm64_emu_tracer::ui::open_in_browser(&url);
-    }
-    handle.wait();
-    Ok(())
-}
-
-#[cfg(not(feature = "ui"))]
-fn ui_command(_args: &[String]) -> Result<()> {
-    bail!("当前构建未启用 Web UI（默认关闭以保持精简），请使用 `cargo build --release --features ui` 重新编译")
 }
 
 fn tape_command(args: &[String]) -> Result<()> {
@@ -2715,7 +2628,6 @@ fn main() -> Result<()> {
         "funcs" | "functions" => return funcs_command(&args[2..]),
         "pack" => return pack_command(&args[2..]),
         "unpack" => return unpack_command(&args[2..]),
-        "ui" => return ui_command(&args[2..]),
         "init-types" => return init_types_command(&args[2..]),
         "-h" | "--help" | "help" => {
             print_usage();

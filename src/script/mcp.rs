@@ -153,41 +153,29 @@ impl McpServer {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                crate::script::gui_bridge::notify_tool_start(name, &args, &self.base_dir);
                 match self.dispatch_tool(name, &args) {
-                    Ok(payload) => {
-                        crate::script::gui_bridge::notify_tool_result(
-                            name,
-                            &args,
-                            &payload,
-                            &self.base_dir,
-                        );
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{
-                                    "type": "text",
-                                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                                }],
-                                "isError": false
-                            }
-                        })
-                    }
-                    Err(err) => {
-                        crate::script::gui_bridge::notify_tool_error(name, &err.to_string());
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{
-                                    "type": "text",
-                                    "text": format!("Tool `{name}` failed: {err}")
-                                }],
-                                "isError": true
-                            }
-                        })
-                    }
+                    Ok(payload) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            }],
+                            "isError": false
+                        }
+                    }),
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": format!("Tool `{name}` failed: {err}")
+                            }],
+                            "isError": true
+                        }
+                    }),
                 }
             }
             _ => json!({
@@ -2236,45 +2224,6 @@ impl McpServer {
                 );
                 self.eval_js_value(&code)
             }
-            "gui_get_context" => Ok(crate::script::gui_bridge::query_context()),
-            "gui_annotate" => {
-                let trace_path = match opt_str_strict(args, "idxPath")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => Some(self.resolve_mcp_path(raw)?.to_string_lossy().into_owned()),
-                    None => None,
-                };
-                let idx = opt_u64_range(args, "idx", 0, i64::MAX as u64)?;
-                let note = opt_str_strict(args, "note")?;
-                if let Some(n) = note {
-                    if n.len() > 1024 {
-                        return Err(anyhow!("gui_annotate 参数 note 长度超出上限 (1024 字节)"));
-                    }
-                }
-                let mem_addr = args
-                    .get("memAddr")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_addr_val(Some(v)))
-                    .transpose()?;
-                let mem_len = opt_u64_range(args, "memLen", 1, 4096)?;
-                let focus = opt_bool_strict(args, "focus")?.unwrap_or(true);
-                let delivered = crate::script::gui_bridge::notify_annotate(
-                    trace_path.clone(),
-                    idx,
-                    note,
-                    mem_addr,
-                    mem_len,
-                    focus,
-                );
-                Ok(json!({
-                    "delivered": delivered,
-                    "tracePath": trace_path,
-                    "idx": idx,
-                    "note": note,
-                    "memAddrHex": mem_addr.map(|a| format!("0x{a:016x}")),
-                }))
-            }
             _ => Err(anyhow!("未知的 MCP 工具: {name}")),
         }
     }
@@ -3131,7 +3080,7 @@ fn tool_definitions() -> Value {
             }
         }
     ]);
-    let extra_clock_gui = json!([
+    let extra_clock = json!([
         {
             "name": "emu_set_time",
             "description": "Configure nanosecond-precision virtual clock on an emulator instance (set exact unixNs/unixMs/unixSecs/sec+nsec, advance by advanceNs, control per-read clockStepNs including 0 for frozen exact ns, set bootNs/realtimeOffsetNs, or toggle useRealClock).",
@@ -3164,29 +3113,6 @@ fn tool_definitions() -> Value {
                     "emuId": { "type": "integer" }
                 }
             }
-        },
-        {
-            "name": "gui_get_context",
-            "description": "Read the active user selection from the running macOS RunidbgInspector GUI (active trace path, selected instruction #idx/PC, memory hex byte selection, attached ELFs, and bookmarks).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
-        },
-        {
-            "name": "gui_annotate",
-            "description": "Push a live highlight, bookmark note, focus jump (#idx), or memory Hex view directly to the running macOS RunidbgInspector GUI.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "idxPath": { "type": "string", "description": "Optional trace .rtrace/.idx path to open or target" },
-                    "idx": { "type": "integer", "minimum": 0, "description": "Instruction index #idx to focus and optionally bookmark" },
-                    "note": { "type": "string", "description": "Bookmark/HUD annotation note shown to the user" },
-                    "memAddr": { "description": "Optional memory address (hex or int) to display in Memory Hex" },
-                    "memLen": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional byte length for Memory Hex" },
-                    "focus": { "type": "boolean", "description": "Whether to scroll/focus the GUI playhead to idx (default true)" }
-                }
-            }
         }
     ]);
     if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_tape.as_array()) {
@@ -3195,7 +3121,7 @@ fn tool_definitions() -> Value {
     if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra.as_array()) {
         arr.extend(more.iter().cloned());
     }
-    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_clock_gui.as_array()) {
+    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_clock.as_array()) {
         arr.extend(more.iter().cloned());
     }
     tools

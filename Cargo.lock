@@ -810,15 +810,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "runidbg-ffi"
-version = "0.6.3"
-dependencies = [
- "bad64",
- "runidbg-arm64-emu-tracer",
- "serde_json",
-]
-
-[[package]]
 name = "runidbg-zygisk"
 version = "0.6.3"
 dependencies = [

@@ -1,4 +1,0 @@
-module CRunidbgFFI {
-    header "runidbg_ffi_bridge.h"
-    export *
-}

@@ -1,6 +1,4 @@
 mod bridge;
-#[cfg(feature = "mcp")]
-pub mod gui_bridge;
 mod hooks;
 mod jni_bridge;
 #[cfg(feature = "mcp")]

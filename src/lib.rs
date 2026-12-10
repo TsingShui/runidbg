@@ -18,8 +18,6 @@ pub mod snapshot;
 pub mod tape;
 pub mod timetravel;
 pub mod tracer;
-#[cfg(feature = "ui")]
-pub mod ui;
 
 pub use backend::{BackendKind, BackendWithData, CpuBackend};
 pub use emulator::{AndroidEmulator, AndroidEmulatorBuilder};
