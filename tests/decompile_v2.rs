@@ -873,25 +873,28 @@ fn test_decompile_v2_mcp_multi_output_16b_and_strict_len() {
     let expected_hex: String = actual_out.iter().map(|b| format!("{b:02x}")).collect();
 
     let mut mcp = McpServer::new(Path::new("."), None).unwrap();
+    let idx_lit = serde_json::to_string(idx_path.to_str().unwrap()).unwrap();
+    let ext_lit = serde_json::to_string(ext_path.to_str().unwrap()).unwrap();
     let req = json!({
         "jsonrpc": "2.0",
         "id": 42,
         "method": "tools/call",
         "params": {
-            "name": "trace_decompile",
+            "name": "execute",
             "arguments": {
-                "idxPath": idx_path.to_str().unwrap(),
-                "extPath": ext_path.to_str().unwrap(),
-                "addr": format!("0x{out_buf:x}"),
-                "len": 16,
-                "functionName": "mcp_buf16"
+                "code": format!(
+                    "const tr = Trace.open({idx_lit}, {ext_lit}); const rep = tr.taintToC({{ addr: '0x{out_buf:x}', len: 16, functionName: 'mcp_buf16' }}); tr.close(); return rep;"
+                )
             }
         }
     });
     let resp_str = mcp.handle_message(&req.to_string()).unwrap();
     let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp_str}");
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-    let body: serde_json::Value = serde_json::from_str(text).unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(envelope["ok"], json!(true));
+    let body = &envelope["result"];
     assert_eq!(body["verified"], json!(true));
     assert_eq!(body["outputLen"], json!(16));
     assert_eq!(body["expectedOutputHex"], json!(null));
@@ -904,11 +907,11 @@ fn test_decompile_v2_mcp_multi_output_16b_and_strict_len() {
             "id": 43,
             "method": "tools/call",
             "params": {
-                "name": "trace_decompile",
+                "name": "execute",
                 "arguments": {
-                    "idxPath": idx_path.to_str().unwrap(),
-                    "addr": format!("0x{out_buf:x}"),
-                    "len": bad_len
+                    "code": format!(
+                        "const tr = Trace.open({idx_lit}, {ext_lit}); try {{ return tr.taintToC({{ addr: '0x{out_buf:x}', len: {bad_len} }}); }} finally {{ tr.close(); }}"
+                    )
                 }
             }
         });
@@ -916,7 +919,7 @@ fn test_decompile_v2_mcp_multi_output_16b_and_strict_len() {
         let bad_resp: serde_json::Value = serde_json::from_str(&bad_resp_str).unwrap();
         assert!(
             bad_resp["result"]["isError"] == json!(true) || bad_resp.get("error").is_some(),
-            "MCP trace_decompile 应拒绝 len={bad_len}: {bad_resp_str}"
+            "MCP Code Mode taintToC 应拒绝 len={bad_len}: {bad_resp_str}"
         );
     }
 }

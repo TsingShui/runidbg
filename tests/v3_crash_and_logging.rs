@@ -78,57 +78,69 @@ fn test_js_last_crash_mcp_last_crash_and_rpc_request_id_sanitization() {
         .to_string_lossy()
         .into_owned();
 
-    // 1. MCP: 触发崩溃并通过 emu_last_crash 拉取完整报告
+    // 1. MCP Code Mode: 触发崩溃并通过 caught lastCrash() 与未捕获自动附加 crash 校验完整报告
     let mut mcp = McpServer::new(&root, None).expect("McpServer::new");
     let eval_crash = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "emu_eval_js",
+            "name": "execute",
             "arguments": {
                 "code": format!(r#"
-                    const e = Emu.create();
-                    __mcp.emus[1] = e;
-                    const m = e.load({so_path:?});
-                    const fnAddr = m.symbol("WebPGetDecoderVersion");
-                    e.mem.patch(fnAddr, new Uint8Array([0xa9, 0xd5, 0x9b, 0xd2, 0x20, 0x01, 0x40, 0xf9, 0xc0, 0x03, 0x5f, 0xd6]));
+                    S.emu = Emu.create();
+                    const m = S.emu.load({so_path:?});
+                    S.fnAddr = m.symbol("WebPGetDecoderVersion");
+                    S.emu.mem.patch(S.fnAddr, new Uint8Array([0xa9, 0xd5, 0x9b, 0xd2, 0x20, 0x01, 0x40, 0xf9, 0xc0, 0x03, 0x5f, 0xd6]));
                     let caught = false;
-                    try {{ e.call(fnAddr); }} catch (_) {{ caught = true; }}
-                    const c = e.lastCrash();
-                    ({{ caught, reason: c.reason, loc: c.pcLocation, hasDisasm: c.disasm.length > 0 }})
+                    try {{ S.emu.call(S.fnAddr); }} catch (_) {{ caught = true; }}
+                    const c = S.emu.lastCrash();
+                    return {{ caught, reason: c.reason, loc: c.pcLocation, hasDisasm: c.disasm.length > 0, formatted: c.formatted }};
                 "#)
             }
         }
     })
     .to_string();
     let r1: Value = serde_json::from_str(&mcp.handle_message(&eval_crash).unwrap()).unwrap();
+    assert_eq!(r1["result"]["isError"], false, "unexpected error: {r1}");
     let payload1: Value =
         serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload1["ok"], true);
     assert_eq!(payload1["result"]["caught"], true);
     assert!(payload1["result"]["reason"]
         .as_str()
         .unwrap()
         .contains("READ_UNMAPPED"));
     assert_eq!(payload1["result"]["hasDisasm"], true);
+    assert!(payload1["result"]["formatted"]
+        .as_str()
+        .unwrap()
+        .contains("runidbg Guest Crash Report"));
 
-    let last_crash_req = json!({
+    // 未捕获 guest 崩溃时，Code Mode `execute` 自动检查活跃 emulator 的 lastCrash() 并附带 crash 字段
+    let uncaught_crash_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "emu_last_crash",
-            "arguments": { "emuId": 1 }
+            "name": "execute",
+            "arguments": { "code": "S.emu.call(S.fnAddr);" }
         }
     })
     .to_string();
-    let r2: Value = serde_json::from_str(&mcp.handle_message(&last_crash_req).unwrap()).unwrap();
+    let r2: Value = serde_json::from_str(&mcp.handle_message(&uncaught_crash_req).unwrap()).unwrap();
+    assert_eq!(r2["result"]["isError"], true, "uncaught crash must set isError=true: {r2}");
     let payload2: Value =
         serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(payload2["formatted"]
+    assert_eq!(payload2["ok"], false);
+    assert!(payload2["crash"]
         .as_str()
         .unwrap()
         .contains("runidbg Guest Crash Report"));
+    assert!(payload2["crash"]
+        .as_str()
+        .unwrap()
+        .contains("READ_UNMAPPED"));
 
     // 2. RPC: 验证 X-Request-Id 响应头与脱敏后的崩溃错误摘要
     let script = format!(

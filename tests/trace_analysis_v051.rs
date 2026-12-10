@@ -381,67 +381,79 @@ fn test_mcp_trace_strings_funcs_and_show_opcode() {
 
     let (dir, _, _, rtrace_path) = record_rich_analysis_trace("mcp");
     let mut mcp = McpServer::new(&dir, None).unwrap();
+    let rtrace_lit = serde_json::to_string(rtrace_path.to_str().unwrap()).unwrap();
 
-    // 1. trace_inspect dump 带 showOpcode + 自动多模块偏移
+    // 1. Code Mode `execute`: tr.dump({ showOpcode: true, limit: 10 }) + 自动多模块偏移
     let req1 = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "trace_inspect",
+            "name": "execute",
             "arguments": {
-                "idxPath": rtrace_path.to_str().unwrap(),
-                "action": "dump",
-                "showOpcode": true,
-                "limit": 10
+                "code": format!(
+                    "S.tr = Trace.open({rtrace_lit}); return S.tr.dump({{ showOpcode: true, limit: 10 }});"
+                )
             }
         }
     });
     let r1: serde_json::Value =
         serde_json::from_str(&mcp.handle_message(&req1.to_string()).unwrap()).unwrap();
-    let b1: serde_json::Value =
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+    let env1: serde_json::Value =
         serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    let lines1 = b1["lines"].as_array().unwrap();
+    assert_eq!(env1["ok"], true);
+    let lines1 = env1["result"]["lines"].as_array().unwrap();
     let first_line = lines1[0].as_str().unwrap();
     assert!(first_line.contains("[libalpha.so+0x100]"), "{first_line}");
     assert!(first_line.contains("[a9bf7bfd]"), "{first_line}");
 
-    // 2. trace_strings
+    // 2. Code Mode `execute`: tr.scanStrings({ utf16: true })
     let req2 = json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "trace_strings",
+            "name": "execute",
             "arguments": {
-                "idxPath": rtrace_path.to_str().unwrap(),
-                "utf16": true
+                "code": "S.tr.scanStrings({ utf16: true })"
             }
         }
     });
     let r2: serde_json::Value =
         serde_json::from_str(&mcp.handle_message(&req2.to_string()).unwrap()).unwrap();
-    let b2: serde_json::Value =
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+    let env2: serde_json::Value =
         serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(b2["summary"].as_str().unwrap().contains("https://api.runidbg.dev"));
+    assert_eq!(env2["ok"], true);
+    let hits2 = env2["result"].as_array().unwrap();
+    assert!(
+        hits2.iter().any(|h| h["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https://api.runidbg.dev")),
+        "missing https://api.runidbg.dev in {hits2:?}"
+    );
 
-    // 3. trace_funcs
+    // 3. Code Mode `execute`: tr.identifyFunctions()
     let req3 = json!({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
         "params": {
-            "name": "trace_funcs",
+            "name": "execute",
             "arguments": {
-                "idxPath": rtrace_path.to_str().unwrap()
+                "code": "const rep = S.tr.identifyFunctions(); S.tr.close(); return rep;"
             }
         }
     });
     let r3: serde_json::Value =
         serde_json::from_str(&mcp.handle_message(&req3.to_string()).unwrap()).unwrap();
-    let b3: serde_json::Value =
+    assert_eq!(r3["result"]["isError"], false, "{r3}");
+    let env3: serde_json::Value =
         serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    let sum3 = b3["summary"].as_str().unwrap();
+    assert_eq!(env3["ok"], true);
+    let sum3 = env3["result"]["summary"].as_str().unwrap();
     assert!(sum3.contains("libbeta.so+0x200"), "{sum3}");
     assert!(sum3.contains("JNIEnv::NewStringUTF"), "{sum3}");
 

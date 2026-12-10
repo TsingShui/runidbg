@@ -650,24 +650,28 @@ fn test_rtrace_mcp_dump_and_base_addr_inheritance() {
     .unwrap();
 
     let mut mcp = McpServer::new(Path::new("."), None).unwrap();
-    // 1. trace_inspect(action="dump") 必须包含内嵌 .ext 的 [MEM] 行，且自动继承 base 0x40000000！
+    let arc_lit = serde_json::to_string(arc_path.to_str().unwrap()).unwrap();
+    // 1. Code Mode `execute`: tr.dump({ limit: 20 }) 必须包含内嵌 .ext 的 [MEM] 行，且自动继承 base 0x40000000！
     let req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "trace_inspect",
+            "name": "execute",
             "arguments": {
-                "idxPath": arc_path.to_str().unwrap(),
-                "action": "dump",
-                "limit": 20
+                "code": format!(
+                    "S.tr = Trace.open({arc_lit}); return S.tr.dump({{ limit: 20 }});"
+                )
             }
         }
     });
     let resp: serde_json::Value =
         serde_json::from_str(&mcp.handle_message(&req.to_string()).unwrap()).unwrap();
-    let body: serde_json::Value =
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let env1: serde_json::Value =
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(env1["ok"], true);
+    let body = &env1["result"];
     let joined = body["lines"]
         .as_array()
         .unwrap()
@@ -675,27 +679,30 @@ fn test_rtrace_mcp_dump_and_base_addr_inheritance() {
         .filter_map(|v| v.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined.contains("[MEM "), "MCP trace_inspect dump 应包含内嵌 .ext 访存行:\n{joined}");
-    assert!(joined.contains("[+0x0]"), "MCP trace_inspect 应继承 .rtrace 保存的 base:\n{joined}");
+    assert!(joined.contains("[MEM "), "MCP Code Mode tr.dump 应包含内嵌 .ext 访存行:\n{joined}");
+    assert!(joined.contains("[+0x0]"), "MCP Code Mode tr.dump 应继承 .rtrace 保存的 base:\n{joined}");
 
-    // 2. trace_decompile 直接读 .rtrace
+    // 2. Code Mode `execute`: tr.taintToC 直接读 .rtrace
     let req2 = json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "trace_decompile",
+            "name": "execute",
             "arguments": {
-                "idxPath": arc_path.to_str().unwrap(),
-                "addr": format!("0x{out_buf:x}"),
-                "len": 4
+                "code": format!(
+                    "const dec = S.tr.taintToC({{ addr: '0x{out_buf:x}', len: 4 }}); S.tr.close(); return dec;"
+                )
             }
         }
     });
     let resp2: serde_json::Value =
         serde_json::from_str(&mcp.handle_message(&req2.to_string()).unwrap()).unwrap();
-    let body2: serde_json::Value =
+    assert_eq!(resp2["result"]["isError"], false, "{resp2}");
+    let env2: serde_json::Value =
         serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(env2["ok"], true);
+    let body2 = &env2["result"];
     assert_eq!(body2["verified"], json!(true));
 }
 

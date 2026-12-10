@@ -1,187 +1,1359 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use anyhow::Result;
+use serde_json::{json, Map, Value};
 
-use crate::script::JsSession;
-use crate::timetravel::{TimeTravelPlayer, TraceSliceOptions};
-use crate::tracer::{
-    decode_instruction_with_options, format_ascii_hint, format_strings_report,
-    parse_elf_source_spec, BinaryTracer, FuncIdentifyOptions, FuncSortBy, StringScanOptions,
-    StringSortBy, SymbolResolver, TraceArchive, TraceArchivePackOptions, TraceFilter, TraceLevel,
-    TraceReader,
-};
+use crate::script::{JsSession, RUNIDBG_DTS};
 
-static MCP_SLICE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_MAX_OUTPUT_CHARS: usize = 12_000;
+const MIN_MAX_OUTPUT_CHARS: usize = 500;
+const MAX_MAX_OUTPUT_CHARS: usize = 200_000;
+const DEFAULT_QUERY_LIMIT: usize = 12;
+const MAX_QUERY_LIMIT: usize = 50;
+const TRUNCATE_HINT: &str =
+    "Full value saved in globalThis.$last; filter/slice $last in next execute call.";
 
-struct TempDirGuard {
-    path: Option<PathBuf>,
+const VALID_TOPICS: &[&str] = &[
+    "overview",
+    "recipes",
+    "emu",
+    "jni",
+    "hook",
+    "mem",
+    "vfs",
+    "net",
+    "diag",
+    "dex",
+    "trace",
+    "decompile",
+    "vm",
+    "tape",
+    "timetravel",
+    "asm",
+];
+
+const OVERVIEW_DOC: &str = r#"# runidbg Code Mode — Overview
+
+## Persistent Globals (shared across `execute` calls)
+- `Emu`: create(opts?), loadTape(path, opts?), inspectTape(path), openTimeTravel(path), backends(), asm(src, pc?), relocateAsm(bytes, oldPc, newPc), disasm(bytes, pc?)
+- `Trace`: open(p, extOrOpts?), listThreads(p), diff(a, b, max?), diffTaint(a, b, addr, len?, maxInsns?), pack(p, out?, opts?), packThreadDir(dir, out?, opts?), inspectArchive(p), unpack(p, outDir?, opts?)
+- `fs`: readBytes(p), readText(p), writeBytes(p, u8), writeText(p, s), exists(p)
+- `require(spec)` (CommonJS relative to `cwd`), `hex(Uint8Array)`, `console.log/warn/error`
+- `S`: persistent `{}` scratch bag for state across calls (e.g. `S.emu`, `S.mod`, `S.tr`)
+- `$last`: raw JS return value of previous successful `execute` (slice/filter after truncation)
+- `cwd`: canonical MCP working directory path
+
+## API Topics (`search_api({ topic })` or `search_api({ query })`)
+- `emu`        Emu.*, EmuHandle (load, call, runThreads, lastCrash), ModuleHandle, ApkHandle, RegsNamespace
+- `jni`        emu.jni.* (hook/hookField/hookMethod, callNative, new*/get*, fields, jni.trace)
+- `hook`       emu.hook.* (attach, replace, import, importReplace, code, mem, watch, syscall)
+- `mem`        emu.mem.* (alloc/allocScratch/freezeLayout, read*/write*, scan, patch, asm, disasm)
+- `vfs`        emu.vfs.* (setProperty, writeFile, mountOverlay, ns clock, setDevice, setAuxv)
+- `net`        emu.net.* (enable/disable, setNic, packets, onSend/onRecv)
+- `diag`       emu.diag.* (enable/report/generatePatchJs) & CrashReport
+- `dex`        emu.loadDex/emu.dex.* (classes, classInfo) & emu.loadApk
+- `trace`      emu.trace.* (perThread, dir, traceSimd, tids, openThread) & Trace.* / tr.* (dump, search*, query, strings, funcs, calltree, cryptoScan, simdDeltas, nzcvDelta)
+- `decompile`  tr.taintForward/taintBackward, tr.decompileSlice/taintToC, Trace.diffTaint
+- `vm`         emu.vm.* (decodeWord, watchRegfile) & tr.vmAnalyze
+- `tape`       emu.saveTape/checkpointTape/seekTape, Emu.loadTape/inspectTape, snapshot/restore
+- `timetravel` emu.record.*, Emu.openTimeTravel (seekInsn, stepBack, findPrevWrite/Read, traceSlice)
+- `asm`        Emu.asm/relocateAsm/disasm, emu.mem.asm/patchAsm/inlineJump/disasm/nop/ret
+- `recipes`    4 copy-paste workflows (EnvDiag, Trace+Decompile, Diff+Taint, Tape Relay)
+
+## Critical Pitfalls
+1. 64-bit precision: JS `number` loses precision above 2^53. Use `ctx.reg64("x0")` / `emu.regs.get64("x0")` / `mem.readU64(addr)` (`bigint`) for 64-bit hashes, bitops & pointers.
+2. Stable heap layout: pass `{ freezeLayout: true }` to `Emu.create()` (or use `emu.mem.allocScratch()`) so host buffers stay in `[host-scratch]` and never shift guest `malloc` addresses.
+3. JNI local refs: wrap repeated JNI calls in `emu.jni.withLocalFrame(() => { ... })` to prevent local reference table leaks.
+4. Offline `.ext` events: `emu.trace.start({ level: "full", output })` is the ONLY level that records `.ext` (required by `taint*`, `decompileSlice`, `query`, `reconstructMem`, `scanStrings`, `searchAscii`/`searchBytes`). Default `"reg_delta"` produces no `.ext`.
+5. Hook timing: `hook.code` / `hook.mem` fire BEFORE execution commits (`BL` return -> hook `blAddr + 4`; `hook.mem` write -> `value64` is incoming value, `mem.readBytes` is old value).
+6. Backends: only `backend: "unicorn"` supports Trace/GDB/native hooks; relay heavy init from `"dynarmic"`/`"kvm"` to `"unicorn"` via `.rtape`.
+7. `execute` ergonomics: single expressions auto-return (`S.emu.diag.report()`), multi-statement bodies use `return`, `await` works directly, and uncaught guest crashes auto-attach `lastCrash().formatted`."#;
+
+const RECIPES_DOC: &str = r#"# runidbg Code Mode — Recipes
+
+## 1. EnvDiag Patch Loop (missing files / props / JNI / syscalls)
+```js
+S.emu = Emu.create({ packageName: "com.target.app", device: "pixel8pro", freezeLayout: true });
+S.emu.diag.enable();
+S.mod = S.emu.load(cwd + "/libtarget.so");
+try { S.emu.jniOnLoad(S.mod); } catch (e) { console.log("init err:", e); }
+const report = S.emu.diag.report();
+const patchJs = S.emu.diag.generatePatchJs(); // paste & refine in next execute()
+return { report, patchJs, natives: S.emu.jni.registeredNatives() };
+```
+
+## 2. Full Trace + Offline Inspection + Decompile Slice
+```js
+const out = cwd + "/run.idx";
+S.emu.trace.start({ level: "full", output: out, capacity: 500000 });
+const ret = S.mod.call("sign", arg0, arg1);
+const stats = S.emu.trace.stop();
+const tr = Trace.open(out); // auto-loads sibling run.ext
+const strings = tr.scanStrings({ finalOnly: true, limit: 20 });
+const dec = tr.decompileSlice({ addr: outBufAddr, len: 16, foldRodata: true });
+tr.close();
+return { ret, stats, strings, verified: dec.verified, cCode: dec.cCode };
+```
+
+## 3. Dual-Run Diff + Backward Taint (pinpoint input-dependent bytes)
+```js
+function runWith(input, idxPath) {
+  const e = Emu.create({ freezeLayout: true, timeSecs: 1700000000, clockStepNs: 0 });
+  const m = e.load(cwd + "/libtarget.so");
+  const buf = e.mem.allocScratch(64);
+  e.mem.writeCString(buf, input);
+  e.trace.start({ level: "full", output: idxPath });
+  const outPtr = m.call("compute", buf, input.length);
+  e.trace.stop();
+  return outPtr;
+}
+const outA = runWith("aaaa", cwd + "/a.idx"), outB = runWith("aaab", cwd + "/b.idx");
+return { diff: Trace.diff(cwd + "/a.idx", cwd + "/b.idx", 20), taint: Trace.diffTaint(cwd + "/a.idx", cwd + "/b.idx", outA, 16) };
+```
+
+## 4. Tape Cross-Backend Relay (fast Dynarmic/KVM init -> Unicorn Trace & TimeTravel)
+```js
+const tapePath = cwd + "/state.rtape";
+const fast = Emu.create({ backend: "dynarmic", freezeLayout: true });
+const m = fast.load(cwd + "/libtarget.so");
+fast.jniOnLoad(m);
+fast.saveTape(tapePath, "after_init");
+S.emu = Emu.loadTape(tapePath, { backend: "unicorn", checkpoint: "after_init" });
+S.mod = S.emu.module("libtarget.so");
+S.emu.record.start({ keyframeInterval: 50000 });
+S.mod.call("target_fn", 1, 2);
+S.emu.record.stop(cwd + "/tt.rtape");
+S.tt = Emu.openTimeTravel(cwd + "/tt.rtape");
+return { insns: S.tt.totalInsns, regs: S.tt.regs() };
+```"#;
+
+const MCP_CODE_MODE_INIT_JS: &str = r#"
+(function (global) {
+  global.S = {};
+  global.$last = undefined;
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const _emus = [];
+  const MAX_TRACKED_EMUS = 64;
+  let _activeTimeoutMs = 0;
+
+  function _trackEmu(emu) {
+    if (emu && typeof emu === "object") {
+      if (_activeTimeoutMs > 0 && typeof emu.setLimits === "function") {
+        try {
+          emu.setLimits({ timeoutMs: _activeTimeoutMs, maxInstructions: 0 });
+        } catch (_) {}
+      }
+      _emus.push(emu);
+      if (_emus.length > MAX_TRACKED_EMUS) {
+        _emus.shift();
+      }
+    }
+    return emu;
+  }
+
+  if (global.Emu && typeof global.Emu.create === "function") {
+    const _origCreate = global.Emu.create.bind(global.Emu);
+    global.Emu.create = function (opts) {
+      return _trackEmu(_origCreate(opts));
+    };
+  }
+  if (global.Emu && typeof global.Emu.loadTape === "function") {
+    const _origLoadTape = global.Emu.loadTape.bind(global.Emu);
+    global.Emu.loadTape = function (path, opts) {
+      return _trackEmu(_origLoadTape(path, opts));
+    };
+  }
+
+  function stripTrailingSemicolons(src) {
+    let s = src.trim();
+    while (s.endsWith(";")) {
+      s = s.slice(0, -1).trimEnd();
+    }
+    return s;
+  }
+
+  function compileSmart(code) {
+    const candidate = stripTrailingSemicolons(code);
+    if (candidate.length > 0) {
+      try {
+        return new AsyncFunction("return (\n" + candidate + "\n);");
+      } catch (_) {
+        // Not a single expression; fall back to statement list compilation.
+      }
+    }
+    return new AsyncFunction(code);
+  }
+
+  function formatErr(err) {
+    if (err && typeof err === "object") {
+      const name = err.name ? String(err.name) : "Error";
+      const msg = err.message !== undefined ? String(err.message) : String(err);
+      const header = msg.startsWith(name + ":") ? msg : name + ": " + msg;
+      if (err.stack) {
+        const stack = String(err.stack).trim();
+        if (stack) {
+          return stack.startsWith(header) ? stack : header + "\n" + stack;
+        }
+      }
+      return header;
+    }
+    return String(err);
+  }
+
+  function toSafeJsonValue(val, ancestors, depth, isTop) {
+    if (val === undefined) {
+      return isTop ? null : undefined;
+    }
+    if (val === null) return null;
+    const t = typeof val;
+    if (t === "boolean" || t === "string") return val;
+    if (t === "number") return Number.isFinite(val) ? val : null;
+    if (t === "bigint") return val.toString();
+    if (t === "symbol") return String(val);
+    if (t === "function") {
+      return isTop ? "[Function: " + (val.name || "anonymous") + "]" : undefined;
+    }
+    if (val instanceof Uint8Array) {
+      return { __type: "bytes", hex: hex(val), length: val.length };
+    }
+    if (ArrayBuffer.isView(val)) {
+      const out = [];
+      for (let i = 0; i < val.length; i++) {
+        const item = val[i];
+        out.push(typeof item === "bigint" ? item.toString() : item);
+      }
+      return out;
+    }
+    if (val instanceof Date) {
+      return Number.isNaN(val.getTime()) ? null : val.toISOString();
+    }
+    if (val instanceof Error) {
+      if (ancestors.has(val)) return "[Circular]";
+      if (depth > 64) return "[MaxDepth]";
+      ancestors.add(val);
+      try {
+        const out = {
+          __type: "error",
+          name: val.name ? String(val.name) : "Error",
+          message: val.message !== undefined ? String(val.message) : "",
+        };
+        if (val.stack) out.stack = String(val.stack);
+        for (const k of Object.keys(val)) {
+          if (k === "__type" || k === "name" || k === "message" || k === "stack") continue;
+          try {
+            const v = toSafeJsonValue(val[k], ancestors, depth + 1, false);
+            if (v !== undefined) out[k] = v;
+          } catch (e) {
+            out[k] = "[GetterError: " + (e && e.message ? e.message : String(e)) + "]";
+          }
+        }
+        return out;
+      } finally {
+        ancestors.delete(val);
+      }
+    }
+    if (ancestors.has(val)) return "[Circular]";
+    if (depth > 64) return "[MaxDepth]";
+    ancestors.add(val);
+    try {
+      if (val instanceof Map) {
+        const entries = [];
+        for (const [k, v] of val.entries()) {
+          entries.push([
+            toSafeJsonValue(k, ancestors, depth + 1, true),
+            toSafeJsonValue(v, ancestors, depth + 1, true),
+          ]);
+        }
+        return { __type: "Map", entries };
+      }
+      if (val instanceof Set) {
+        const values = [];
+        for (const v of val.values()) {
+          values.push(toSafeJsonValue(v, ancestors, depth + 1, true));
+        }
+        return values;
+      }
+      if (Array.isArray(val)) {
+        const out = new Array(val.length);
+        for (let i = 0; i < val.length; i++) {
+          const item = toSafeJsonValue(val[i], ancestors, depth + 1, false);
+          out[i] = item === undefined ? null : item;
+        }
+        return out;
+      }
+      if (typeof val.toJSON === "function") {
+        try {
+          const converted = val.toJSON();
+          if (converted !== val) {
+            return toSafeJsonValue(converted, ancestors, depth + 1, isTop);
+          }
+        } catch (_) {}
+      }
+      const out = {};
+      for (const k of Object.keys(val)) {
+        try {
+          const v = toSafeJsonValue(val[k], ancestors, depth + 1, false);
+          if (v !== undefined) out[k] = v;
+        } catch (e) {
+          out[k] = "[GetterError: " + (e && e.message ? e.message : String(e)) + "]";
+        }
+      }
+      return out;
+    } finally {
+      ancestors.delete(val);
+    }
+  }
+
+  function safeJsonStringify(val) {
+    const safe = toSafeJsonValue(val, new Set(), 0, true);
+    return JSON.stringify(safe);
+  }
+
+  function summarizeValue(val) {
+    if (val === null) return { type: "null" };
+    if (val === undefined) return { type: "undefined" };
+    const t = typeof val;
+    if (t === "string") return { type: "string", length: val.length };
+    if (t === "number" || t === "boolean" || t === "bigint" || t === "function") {
+      return { type: t };
+    }
+    if (val instanceof Uint8Array) {
+      return { type: "Uint8Array", length: val.length };
+    }
+    if (ArrayBuffer.isView(val)) {
+      return { type: val.constructor ? val.constructor.name : "TypedArray", length: val.length };
+    }
+    if (val instanceof Error) {
+      return {
+        type: "Error",
+        name: val.name || "Error",
+        message: String(val.message || "").slice(0, 200),
+      };
+    }
+    if (Array.isArray(val)) {
+      const info = { type: "array", length: val.length };
+      if (val.length > 0) {
+        const first = val[0];
+        info.itemType = first === null ? "null" : Array.isArray(first) ? "array" : typeof first;
+        if (first && typeof first === "object" && !Array.isArray(first)) {
+          info.itemKeys = Object.keys(first).slice(0, 20);
+        }
+      }
+      return info;
+    }
+    const keys = Object.keys(val);
+    return {
+      type: "object",
+      keyCount: keys.length,
+      keys: keys.slice(0, 30),
+    };
+  }
+
+  function collectCrash(beforeMap, errText) {
+    for (let i = _emus.length - 1; i >= 0; i--) {
+      const e = _emus[i];
+      let c = null;
+      try {
+        c = e.lastCrash();
+      } catch (_) {}
+      if (c && c.formatted) {
+        const had = beforeMap.has(e);
+        const prev = had ? beforeMap.get(e) : undefined;
+        if (!had || prev !== c.formatted) {
+          return String(c.formatted);
+        }
+      }
+    }
+    const errStr = typeof errText === "string" ? errText : "";
+    if (errStr.length > 0) {
+      for (let i = _emus.length - 1; i >= 0; i--) {
+        const e = _emus[i];
+        let c = null;
+        try {
+          c = e.lastCrash();
+        } catch (_) {}
+        if (c && c.formatted) {
+          if (
+            errStr.includes("runidbg Guest Crash Report") ||
+            (c.reason && errStr.includes(String(c.reason)))
+          ) {
+            return String(c.formatted);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  Object.defineProperty(global, "__mcpRuntime", {
+    enumerable: false,
+    writable: false,
+    configurable: false,
+    value: {
+      async exec(code, timeoutMs) {
+        _activeTimeoutMs = Number(timeoutMs) || 0;
+        const beforeCrash = new Map();
+        for (let i = 0; i < _emus.length; i++) {
+          const e = _emus[i];
+          let fmt = null;
+          try {
+            const c = e.lastCrash();
+            if (c && c.formatted) fmt = String(c.formatted);
+          } catch (_) {}
+          beforeCrash.set(e, fmt);
+        }
+
+        let fn;
+        try {
+          fn = compileSmart(code);
+        } catch (err) {
+          return {
+            ok: false,
+            error: formatErr(err),
+            crash: null,
+          };
+        }
+
+        try {
+          const raw = await fn();
+          global.$last = raw;
+          const resultJson = safeJsonStringify(raw);
+          const lastSummary = summarizeValue(raw);
+          return {
+            ok: true,
+            resultJson,
+            lastSummary,
+          };
+        } catch (err) {
+          const errText = formatErr(err);
+          const crash = collectCrash(beforeCrash, errText);
+          return {
+            ok: false,
+            error: errText,
+            crash,
+          };
+        }
+      },
+    },
+  });
+})(globalThis);
+"#;
+
+// ============================================================================
+// Dynamic TypeScript `.d.ts` Parser & Indexer (for `search_api`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ApiMember {
+    parent: String,
+    name: String,
+    signature: String,
+    doc: String,
+    search_blob: String,
 }
 
-impl TempDirGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
+#[derive(Debug, Clone)]
+struct ApiBlock {
+    name: String,
+    source: String,
+    members: Vec<ApiMember>,
 }
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if let Some(ref p) = self.path {
-            let _ = fs::remove_dir_all(p);
+struct ApiIndex {
+    blocks: Vec<ApiBlock>,
+}
+
+static API_INDEX: OnceLock<ApiIndex> = OnceLock::new();
+
+fn api_index() -> &'static ApiIndex {
+    API_INDEX.get_or_init(|| ApiIndex::parse(RUNIDBG_DTS))
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn skip_string(bytes: &[u8], i: &mut usize) {
+    let quote = bytes[*i];
+    *i += 1;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\\' {
+            *i = (*i + 2).min(bytes.len());
+            continue;
+        }
+        *i += 1;
+        if b == quote {
+            break;
         }
     }
 }
 
-fn create_unique_mcp_slice_dir() -> Result<PathBuf> {
-    let root = std::env::temp_dir().join("runidbg_mcp_slices");
-    fs::create_dir_all(&root)
-        .with_context(|| format!("创建临时切片根目录失败: {}", root.display()))?;
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = MCP_SLICE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = root.join(format!("slice_{pid}_{nanos}_{seq}"));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("创建临时切片目录失败: {}", candidate.display()));
+fn clean_doc_comment(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let mut t = line.trim();
+        if let Some(rest) = t.strip_prefix("/**") {
+            t = rest.trim();
+        } else if let Some(rest) = t.strip_prefix("/*") {
+            t = rest.trim();
+        }
+        if let Some(rest) = t.strip_suffix("*/") {
+            t = rest.trim();
+        }
+        if let Some(rest) = t.strip_prefix('*') {
+            t = rest.trim();
+        } else if let Some(rest) = t.strip_prefix("//") {
+            t = rest.trim();
+        }
+        if !t.is_empty() && !t.starts_with("```") {
+            lines.push(t);
+        }
+    }
+    lines.join(" ")
+}
+
+fn compact_signature(raw: &str) -> String {
+    // Strip embedded comments and collapse whitespace to single spaces.
+    let bytes = raw.as_bytes();
+    let mut stripped = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
+            let start = i;
+            skip_string(bytes, &mut i);
+            stripped.push_str(&raw[start..i]);
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            stripped.push(' ');
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            stripped.push(' ');
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim()
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(" ;", ";")
+        .replace(" ,", ",")
+}
+
+fn extract_member_name(sig: &str) -> String {
+    let mut s = sig.trim();
+    for prefix in ["readonly ", "function ", "const ", "let ", "var "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+        }
+    }
+    let end = s
+        .as_bytes()
+        .iter()
+        .position(|&b| !is_ident_char(b))
+        .unwrap_or(s.len());
+    s[..end].to_string()
+}
+
+fn parse_members(parent: &str, block_doc: &str, body: &str) -> Vec<ApiMember> {
+    let bytes = body.as_bytes();
+    let mut members = Vec::new();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut member_start: Option<usize> = None;
+    let mut pending_doc = String::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' || b == b'`' {
+            if member_start.is_none() {
+                member_start = Some(i);
+            }
+            skip_string(bytes, &mut i);
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if member_start.is_none() && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0
+            {
+                let cleaned = clean_doc_comment(&body[start..i]);
+                if !cleaned.is_empty() {
+                    if !pending_doc.is_empty() {
+                        pending_doc.push(' ');
+                    }
+                    pending_doc.push_str(&cleaned);
+                }
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            if member_start.is_none() && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0
+            {
+                let cleaned = clean_doc_comment(&body[start..i]);
+                if !cleaned.is_empty() {
+                    if !pending_doc.is_empty() {
+                        pending_doc.push(' ');
+                    }
+                    pending_doc.push_str(&cleaned);
+                }
+            }
+            continue;
+        }
+
+        if member_start.is_none() {
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            member_start = Some(i);
+        }
+
+        match b {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b';' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                if let Some(start) = member_start.take() {
+                    let sig = compact_signature(&body[start..=i]);
+                    if !sig.is_empty() {
+                        let name = extract_member_name(&sig);
+                        let doc = std::mem::take(&mut pending_doc);
+                        let alias_hint = if parent.ends_with("Namespace") {
+                            " emu"
+                        } else if parent == "TraceReaderHandle" {
+                            " tr"
+                        } else if parent == "TimeTravelHandle" {
+                            " tt"
+                        } else {
+                            ""
+                        };
+                        let search_blob = format!(
+                            "{parent}{alias_hint} {name} {sig} {doc} {block_doc}"
+                        )
+                        .to_ascii_lowercase();
+                        members.push(ApiMember {
+                            parent: parent.to_string(),
+                            name,
+                            signature: sig,
+                            doc,
+                            search_blob,
+                        });
+                    } else {
+                        pending_doc.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    members
+}
+
+impl ApiIndex {
+    fn parse(src: &str) -> Self {
+        let bytes = src.as_bytes();
+        let mut blocks = Vec::new();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            let mut doc_start: Option<usize> = None;
+            let mut pending_doc = String::new();
+
+            // Skip whitespace and capture immediately attached comments.
+            loop {
+                let mut newlines = 0usize;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\n' {
+                        newlines += 1;
+                    }
+                    i += 1;
+                }
+                if newlines >= 2 {
+                    doc_start = None;
+                    pending_doc.clear();
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    if doc_start.is_none() {
+                        doc_start = Some(start);
+                    }
+                    let c = clean_doc_comment(&src[start..i]);
+                    if !c.is_empty() {
+                        if !pending_doc.is_empty() {
+                            pending_doc.push(' ');
+                        }
+                        pending_doc.push_str(&c);
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    let start = i;
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    if doc_start.is_none() {
+                        doc_start = Some(start);
+                    }
+                    let c = clean_doc_comment(&src[start..i]);
+                    if !c.is_empty() {
+                        if !pending_doc.is_empty() {
+                            pending_doc.push(' ');
+                        }
+                        pending_doc.push_str(&c);
+                    }
+                    continue;
+                }
+                break;
+            }
+
+            if i >= bytes.len() {
+                break;
+            }
+
+            let decl_start = i;
+            let block_start = doc_start.unwrap_or(decl_start);
+            let rest = &src[decl_start..];
+
+            let (kind, prefix_len, has_body) = if rest.starts_with("declare namespace ") {
+                ("namespace", "declare namespace ".len(), true)
+            } else if rest.starts_with("interface ") {
+                ("interface", "interface ".len(), true)
+            } else if rest.starts_with("type ") {
+                ("type", "type ".len(), false)
+            } else if rest.starts_with("declare function ") {
+                ("function", "declare function ".len(), false)
+            } else if rest.starts_with("declare const ") {
+                ("const", "declare const ".len(), false)
+            } else if rest.starts_with("declare let ") {
+                ("const", "declare let ".len(), false)
+            } else {
+                // Skip unrecognized line cleanly.
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            };
+
+            let name_start = decl_start + prefix_len;
+            let mut name_end = name_start;
+            while name_end < bytes.len() && is_ident_char(bytes[name_end]) {
+                name_end += 1;
+            }
+            let name = src[name_start..name_end].to_string();
+
+            if has_body {
+                let mut brace_depth = 0usize;
+                let mut open_brace: Option<usize> = None;
+                let mut close_brace: Option<usize> = None;
+                let mut pos = name_end;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if b == b'"' || b == b'\'' || b == b'`' {
+                        skip_string(bytes, &mut pos);
+                        continue;
+                    }
+                    if pos + 1 < bytes.len() && b == b'/' && bytes[pos + 1] == b'/' {
+                        while pos < bytes.len() && bytes[pos] != b'\n' {
+                            pos += 1;
+                        }
+                        continue;
+                    }
+                    if pos + 1 < bytes.len() && b == b'/' && bytes[pos + 1] == b'*' {
+                        pos += 2;
+                        while pos + 1 < bytes.len()
+                            && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/')
+                        {
+                            pos += 1;
+                        }
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == b'{' {
+                        if brace_depth == 0 {
+                            open_brace = Some(pos);
+                        }
+                        brace_depth += 1;
+                    } else if b == b'}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if brace_depth == 0 && open_brace.is_some() {
+                            close_brace = Some(pos);
+                            pos += 1;
+                            break;
+                        }
+                    }
+                    pos += 1;
+                }
+                let end = pos;
+                let members = match (open_brace, close_brace) {
+                    (Some(ob), Some(cb)) => parse_members(&name, &pending_doc, &src[ob + 1..cb]),
+                    _ => Vec::new(),
+                };
+                blocks.push(ApiBlock {
+                    name,
+                    source: src[block_start..end].trim().to_string(),
+                    members,
+                });
+                i = end;
+            } else {
+                let mut brace_depth = 0usize;
+                let mut pos = name_end;
+                while pos < bytes.len() {
+                    let b = bytes[pos];
+                    if b == b'"' || b == b'\'' || b == b'`' {
+                        skip_string(bytes, &mut pos);
+                        continue;
+                    }
+                    if pos + 1 < bytes.len() && b == b'/' && bytes[pos + 1] == b'/' {
+                        while pos < bytes.len() && bytes[pos] != b'\n' {
+                            pos += 1;
+                        }
+                        continue;
+                    }
+                    if pos + 1 < bytes.len() && b == b'/' && bytes[pos + 1] == b'*' {
+                        pos += 2;
+                        while pos + 1 < bytes.len()
+                            && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/')
+                        {
+                            pos += 1;
+                        }
+                        pos = (pos + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == b'{' {
+                        brace_depth += 1;
+                    } else if b == b'}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    } else if b == b';' && brace_depth == 0 {
+                        pos += 1;
+                        break;
+                    }
+                    pos += 1;
+                }
+                let end = pos;
+                let sig = compact_signature(&src[decl_start..end]);
+                let parent = if kind == "type" { "type" } else { "global" };
+                let search_blob =
+                    format!("{parent} {name} {sig} {pending_doc}").to_ascii_lowercase();
+                blocks.push(ApiBlock {
+                    name: name.clone(),
+                    source: src[block_start..end].trim().to_string(),
+                    members: vec![ApiMember {
+                        parent: parent.to_string(),
+                        name,
+                        signature: sig,
+                        doc: pending_doc,
+                        search_blob,
+                    }],
+                });
+                i = end;
+            }
+        }
+
+        Self { blocks }
+    }
+
+    fn block_matches_topic(name: &str, topic: &str) -> bool {
+        match topic {
+            "emu" => {
+                matches!(
+                    name,
+                    "Emu"
+                        | "EmuHandle"
+                        | "EmuOptions"
+                        | "EmuBackendKind"
+                        | "LoadOptions"
+                        | "ModuleHandle"
+                        | "ApkHandle"
+                        | "CrashReport"
+                        | "RegsNamespace"
+                        | "CpuContext"
+                        | "args"
+                        | "hex"
+                        | "require"
+                        | "fs"
+                        | "console"
+                        | "rpc"
+                ) || name.starts_with("Disasm")
+            }
+            "jni" => {
+                name.starts_with("Jni")
+                    || matches!(name, "RegisteredNativeInfo" | "UnhandledJniInfo")
+            }
+            "hook" => {
+                matches!(
+                    name,
+                    "HookNamespace"
+                        | "HookHandle"
+                        | "AttachCallbacks"
+                        | "CodeHookOptions"
+                        | "MemHookOptions"
+                        | "CpuContext"
+                        | "RegsNamespace"
+                ) || (name.contains("Hook")
+                    && !name.starts_with("Jni")
+                    && !name.contains("Packet"))
+            }
+            "mem" => {
+                matches!(name, "MemNamespace" | "HeapAllocInfo" | "HeapLayoutInfo")
+                    || name.starts_with("Mem")
+                    || name.starts_with("Heap")
+                    || name.starts_with("Disasm")
+            }
+            "vfs" => name.starts_with("Vfs") || name.starts_with("Device"),
+            "net" => {
+                name.starts_with("Net")
+                    || matches!(name, "VirtualNicConfig" | "CapturedPacket" | "PacketHookEvent")
+            }
+            "diag" => name.starts_with("Diag") || name == "CrashReport",
+            "dex" => name.starts_with("Dex") || name == "ApkHandle",
+            "trace" => name == "Trace" || name.starts_with("Trace") || name == "ThreadTraceSummary",
+            "decompile" => {
+                name.starts_with("TraceDecompile")
+                    || name.starts_with("TraceTaint")
+                    || name.starts_with("TraceDiffTaint")
+            }
+            "vm" => name.starts_with("Vm"),
+            "tape" => {
+                name.starts_with("Tape")
+                    || name.starts_with("LoadTape")
+                    || name.starts_with("Record")
+            }
+            "timetravel" => {
+                name.starts_with("TimeTravel")
+                    || matches!(
+                        name,
+                        "WatchHitInfo"
+                            | "RecordOptions"
+                            | "RecordNamespace"
+                            | "TapeTimelineInfo"
+                            | "ThreadTraceSummary"
+                    )
+            }
+            "asm" => name.contains("Asm") || name.contains("Disasm"),
+            _ => false,
+        }
+    }
+
+    fn topic_entry_points(&self, topic: &str) -> Vec<(&'static str, &[&'static str])> {
+        match topic {
+            "decompile" => vec![
+                ("Trace", &["open", "diff", "diffTaint"]),
+                (
+                    "TraceReaderHandle",
+                    &["taintForward", "taintBackward", "decompileSlice", "taintToC"],
+                ),
+            ],
+            "vm" => vec![
+                ("EmuHandle", &["vm"]),
+                ("TraceReaderHandle", &["vmAnalyze"]),
+            ],
+            "tape" => vec![
+                ("Emu", &["loadTape", "inspectTape"]),
+                (
+                    "EmuHandle",
+                    &[
+                        "tapeCheckpoint",
+                        "saveTape",
+                        "checkpointTape",
+                        "seekTape",
+                        "snapshot",
+                        "restore",
+                        "record",
+                    ],
+                ),
+            ],
+            "timetravel" => vec![
+                ("Emu", &["openTimeTravel"]),
+                ("EmuHandle", &["record"]),
+            ],
+            "dex" => vec![("EmuHandle", &["loadDex", "dex", "loadApk"])],
+            "asm" => vec![
+                ("Emu", &["asm", "relocateAsm", "disasm"]),
+                (
+                    "MemNamespace",
+                    &[
+                        "asm",
+                        "relocateAsm",
+                        "patchAsm",
+                        "inlineJump",
+                        "patch",
+                        "nop",
+                        "ret",
+                        "disasm",
+                    ],
+                ),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn render_topic(&self, topic: &str) -> String {
+        if topic == "overview" {
+            return OVERVIEW_DOC.to_string();
+        }
+        if topic == "recipes" {
+            return RECIPES_DOC.to_string();
+        }
+
+        let mut sections = Vec::new();
+        sections.push(format!("# runidbg API — topic: {topic}"));
+
+        // Include relevant entry-point methods for cross-cutting topics.
+        let entry_specs = self.topic_entry_points(topic);
+        if !entry_specs.is_empty() {
+            let mut ep_lines = Vec::new();
+            for (parent, method_names) in entry_specs {
+                if let Some(block) = self.blocks.iter().find(|b| b.name == parent) {
+                    let matched: Vec<&ApiMember> = block
+                        .members
+                        .iter()
+                        .filter(|m| method_names.contains(&m.name.as_str()))
+                        .collect();
+                    if !matched.is_empty() {
+                        ep_lines.push(format!("// {parent} entry points:"));
+                        for m in matched {
+                            if m.doc.is_empty() {
+                                ep_lines.push(format!("  {}", m.signature));
+                            } else {
+                                ep_lines.push(format!(
+                                    "  {} // {}",
+                                    m.signature,
+                                    clip_doc(&m.doc, 110)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if !ep_lines.is_empty() {
+                sections.push(ep_lines.join("\n"));
+            }
+        }
+
+        for block in &self.blocks {
+            if Self::block_matches_topic(&block.name, topic) {
+                sections.push(block.source.clone());
+            }
+        }
+
+        sections.join("\n\n")
+    }
+
+    fn search(&self, query: &str, topic_filter: Option<&str>, limit: usize) -> String {
+        let tokens: Vec<String> = query
+            .split(|c: char| c.is_whitespace() || matches!(c, '.' | '(' | ')'))
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return OVERVIEW_DOC.to_string();
+        }
+        let full_query = tokens.join(" ");
+
+        let topic_members: Vec<&ApiMember> = self
+            .blocks
+            .iter()
+            .filter(|b| match topic_filter {
+                Some(t) if t != "overview" && t != "recipes" => {
+                    Self::block_matches_topic(&b.name, t)
+                }
+                _ => true,
+            })
+            .flat_map(|b| b.members.iter())
+            .collect();
+
+        let (mut scored, used_fallback) = score_members(&topic_members, &tokens, &full_query);
+        if scored.is_empty() && topic_filter.is_some() {
+            let all_members: Vec<&ApiMember> =
+                self.blocks.iter().flat_map(|b| b.members.iter()).collect();
+            let (fallback, _) = score_members(&all_members, &tokens, &full_query);
+            scored = fallback;
+            return format_search_results(query, topic_filter, true, &scored, limit);
+        }
+        let _ = used_fallback;
+        format_search_results(query, topic_filter, false, &scored, limit)
+    }
+}
+
+fn score_members<'a>(
+    members: &[&'a ApiMember],
+    tokens: &[String],
+    full_query: &str,
+) -> (Vec<(i32, usize, &'a ApiMember)>, bool) {
+    let mut scored = Vec::new();
+    for (idx, m) in members.iter().enumerate() {
+        if !tokens.iter().all(|tok| m.search_blob.contains(tok.as_str())) {
+            continue;
+        }
+        let name_lc = m.name.to_ascii_lowercase();
+        let parent_lc = m.parent.to_ascii_lowercase();
+        let sig_lc = m.signature.to_ascii_lowercase();
+        let doc_lc = m.doc.to_ascii_lowercase();
+
+        let mut score = 0i32;
+        if name_lc == full_query {
+            score += 120;
+        } else if tokens.iter().all(|t| name_lc.contains(t.as_str())) {
+            score += 70;
+        }
+        for t in tokens {
+            if name_lc == *t {
+                score += 30;
+            }
+            if name_lc.contains(t.as_str()) {
+                score += 40;
+            }
+            if parent_lc == *t {
+                score += 20;
+            }
+            if parent_lc.contains(t.as_str()) {
+                score += 20;
+            }
+            if sig_lc.contains(t.as_str()) {
+                score += 10;
+            }
+            if doc_lc.contains(t.as_str()) {
+                score += 5;
+            }
+        }
+        if matches!(
+            m.parent.as_str(),
+            "Emu"
+                | "EmuHandle"
+                | "Trace"
+                | "TraceReaderHandle"
+                | "ModuleHandle"
+                | "TimeTravelHandle"
+                | "CpuContext"
+                | "global"
+        ) || m.parent.ends_with("Namespace")
+        {
+            score += 15;
+        }
+        scored.push((score, idx, *m));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    (scored, false)
+}
+
+fn format_search_results(
+    query: &str,
+    topic_filter: Option<&str>,
+    fell_back_global: bool,
+    scored: &[(i32, usize, &ApiMember)],
+    limit: usize,
+) -> String {
+    let total = scored.len();
+    if total == 0 {
+        return format!(
+            "# search_api query={query:?} (0 matches)\nTry broader keywords or call search_api({{ topic: \"overview\" }}) to list modules."
+        );
+    }
+
+    let capped = &scored[..total.min(limit)];
+    let mut group_order: Vec<&str> = Vec::new();
+    let mut groups: HashMap<&str, Vec<&ApiMember>> = HashMap::new();
+    for &(_, _, m) in capped {
+        let key = m.parent.as_str();
+        if !groups.contains_key(key) {
+            group_order.push(key);
+        }
+        groups.entry(key).or_default().push(m);
+    }
+
+    let mut out = String::new();
+    if let Some(t) = topic_filter {
+        if fell_back_global {
+            out.push_str(&format!(
+                "# search_api query={query:?} (0 in topic={t:?}; showing {}/{total} across all topics)\n",
+                capped.len()
+            ));
+        } else {
+            out.push_str(&format!(
+                "# search_api topic={t:?} query={query:?} (showing {}/{total} matches)\n",
+                capped.len()
+            ));
+        }
+    } else {
+        out.push_str(&format!(
+            "# search_api query={query:?} (showing {}/{total} matches)\n",
+            capped.len()
+        ));
+    }
+
+    for parent in group_order {
+        out.push_str(&format!("\n## {parent}\n"));
+        for m in &groups[parent] {
+            if m.doc.is_empty() {
+                out.push_str(&format!("- {}\n", m.signature));
+            } else {
+                out.push_str(&format!(
+                    "- {} // {}\n",
+                    m.signature,
+                    clip_doc(&m.doc, 100)
+                ));
             }
         }
     }
-    Err(anyhow!("无法创建唯一的临时切片目录（重试次数耗尽）"))
+    out.trim_end().to_string()
 }
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+fn clip_doc(doc: &str, max_chars: usize) -> String {
+    let (prefix, _, truncated) = truncate_utf8_chars(doc, max_chars);
+    if truncated {
+        format!("{}...", prefix.trim_end())
+    } else {
+        prefix.to_string()
+    }
+}
 
-const MCP_INIT_JS: &str = r#"
-globalThis.__mcp = {
-  emus: {},
-  mods: {},
-  tts: {},
-  nextEmuId: 1,
-  nextModId: 1,
-  nextTtId: 1,
-};
-"#;
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> (&str, usize, bool) {
+    let mut count = 0usize;
+    let mut cut_byte = None;
+    for (byte_idx, _) in s.char_indices() {
+        if count == max_chars {
+            cut_byte = Some(byte_idx);
+        }
+        count += 1;
+    }
+    if let Some(idx) = cut_byte {
+        (&s[..idx], count, true)
+    } else {
+        (s, count, false)
+    }
+}
 
-/// Model Context Protocol (MCP) stdio JSON-RPC 2.0 服务端
+fn js_string_literal(s: &str) -> Result<String> {
+    let mut encoded = serde_json::to_string(s)?;
+    if encoded.contains('\u{2028}') {
+        encoded = encoded.replace('\u{2028}', "\\u2028");
+    }
+    if encoded.contains('\u{2029}') {
+        encoded = encoded.replace('\u{2029}', "\\u2029");
+    }
+    Ok(encoded)
+}
+
+// ============================================================================
+// MCP Server (2-Tool Code Mode: `search_api` + `execute`)
+// ============================================================================
+
+struct ToolOutcome {
+    text: String,
+    is_error: bool,
+}
+
+impl ToolOutcome {
+    fn ok_text(text: String) -> Self {
+        Self {
+            text,
+            is_error: false,
+        }
+    }
+
+    fn ok_json(val: Value) -> Self {
+        Self {
+            text: val.to_string(),
+            is_error: false,
+        }
+    }
+
+    fn err_json(val: Value) -> Self {
+        Self {
+            text: val.to_string(),
+            is_error: true,
+        }
+    }
+}
+
+/// Model Context Protocol (MCP) Code Mode 服务端（stdio / Streamable HTTP）
 ///
-/// 底层持有持久化 `JsSession`（开启 `capture_logs = true` 防止 `console.log` 污染 `stdout` 协议流），
-/// 让 Claude / Cursor / Antigravity 等 AI Agent 直接驱动 ARM64 `.so` 仿真、Hook、内存扫描与 Trace 分析。
+/// 仅暴露 `search_api` 与 `execute` 两个高密度工具，底层持有持久化 `JsSession`
+/// （开启 `capture_logs = true` 防止 `console.log` 污染 `stdout` 协议流），
+/// 让 AI Agent 通过动态检索 `runidbg.d.ts` + 直接执行 QuickJS 代码驱动全部仿真与离线分析能力。
 pub struct McpServer {
     session: JsSession,
     base_dir: PathBuf,
-    tt_paths: HashMap<u64, PathBuf>,
+    init_script: Option<PathBuf>,
 }
 
 impl McpServer {
-    /// 创建 MCP Server 实例；可选预加载初始化脚本（如环境补丁或 `rpc.exports`）
+    /// 创建 MCP Server 实例；可选预加载初始化脚本（如环境补丁或辅助函数）
     pub fn new(base_dir: &Path, init_script: Option<&Path>) -> Result<Self> {
-        let session = JsSession::new(&[], base_dir, true)?;
-        session.eval_source(MCP_INIT_JS)?;
+        let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+        let saved_script = init_script.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let session = Self::build_session(&canon_base, saved_script.as_deref())?;
+        Ok(Self {
+            session,
+            base_dir: canon_base,
+            init_script: saved_script,
+        })
+    }
+
+    fn build_session(canon_base: &Path, init_script: Option<&Path>) -> Result<JsSession> {
+        let session = JsSession::new(&[], canon_base, true)?;
+        let cwd_lit = js_string_literal(&canon_base.to_string_lossy())?;
+        session.eval_source(&format!("globalThis.cwd = {cwd_lit};"))?;
+        session.eval_source(MCP_CODE_MODE_INIT_JS)?;
         if let Some(script) = init_script {
             session.eval_file(script)?;
             let _ = session.take_logs();
         }
-        let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
-        Ok(Self {
-            session,
-            base_dir: canon_base,
-            tt_paths: HashMap::new(),
-        })
-    }
-
-    /// 将相对路径基于 `--cwd` 解析（并校验相对路径不得通过 `..` 逃逸出 `--cwd`）
-    fn resolve_mcp_path(&self, raw: &str) -> Result<PathBuf> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err(anyhow!("无效的文件路径: {raw:?}"));
-        }
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            return Ok(p.to_path_buf());
-        }
-        let joined = self.base_dir.join(p);
-        let canon = fs::canonicalize(&joined).with_context(|| {
-            format!("无法解析工作目录相对路径 `{trimmed}` (cwd={})", self.base_dir.display())
-        })?;
-        if !canon.starts_with(&self.base_dir) {
-            return Err(anyhow!(
-                "相对路径 `{trimmed}` 超出 MCP 工作目录边界 ({})",
-                self.base_dir.display()
-            ));
-        }
-        Ok(canon)
-    }
-
-    /// 解析可能尚不存在的输出路径（绝对路径直接放行；相对路径基于 `--cwd` 且禁止通过 `..` 或符号链接逃逸）
-    fn resolve_mcp_output_path(&self, raw: &str) -> Result<PathBuf> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err(anyhow!("无效的输出路径: {raw:?}"));
-        }
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            return Ok(p.to_path_buf());
-        }
-        let mut normalized = self.base_dir.clone();
-        for comp in p.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(seg) => normalized.push(seg),
-                Component::ParentDir => {
-                    if !normalized.pop() || !normalized.starts_with(&self.base_dir) {
-                        return Err(anyhow!(
-                            "相对输出路径 `{trimmed}` 超出 MCP 工作目录边界 ({})",
-                            self.base_dir.display()
-                        ));
-                    }
-                }
-                Component::RootDir | Component::Prefix(_) => {
-                    return Err(anyhow!("无效的相对输出路径: {raw:?}"));
-                }
-            }
-        }
-        let mut ancestor = normalized.as_path();
-        let mut suffix_parts = Vec::new();
-        while !ancestor.exists() {
-            let Some(name) = ancestor.file_name() else {
-                break;
-            };
-            suffix_parts.push(name.to_os_string());
-            let Some(parent) = ancestor.parent() else {
-                break;
-            };
-            ancestor = parent;
-        }
-        let canon_ancestor = fs::canonicalize(ancestor).with_context(|| {
-            format!("无法解析输出路径祖先目录 `{}`", ancestor.display())
-        })?;
-        if !canon_ancestor.starts_with(&self.base_dir) {
-            return Err(anyhow!(
-                "相对输出路径 `{trimmed}` 超出 MCP 工作目录边界 ({})",
-                self.base_dir.display()
-            ));
-        }
-        let mut resolved = canon_ancestor;
-        for part in suffix_parts.into_iter().rev() {
-            resolved.push(part);
-        }
-        Ok(resolved)
+        Ok(session)
     }
 
     /// 阻塞运行 stdio JSON-RPC 2.0 主循环（每行一个 JSON 消息）
@@ -264,30 +1436,18 @@ impl McpServer {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match self.dispatch_tool(name, &args) {
-                    Ok(payload) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                            }],
-                            "isError": false
-                        }
-                    }),
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": format!("Tool `{name}` failed: {err}")
-                            }],
-                            "isError": true
-                        }
-                    }),
-                }
+                let outcome = self.dispatch_tool(name, &args);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": outcome.text
+                        }],
+                        "isError": outcome.is_error
+                    }
+                })
             }
             _ => json!({
                 "jsonrpc": "2.0",
@@ -299,3349 +1459,331 @@ impl McpServer {
         Some(resp.to_string())
     }
 
-    fn eval_js_value(&self, code: &str) -> Result<Value> {
-        let json_str = self.session.eval_json_string(code)?;
-        Ok(serde_json::from_str(&json_str)?)
-    }
-
-    fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Value> {
+    fn dispatch_tool(&mut self, name: &str, args: &Value) -> ToolOutcome {
         match name {
-            "emu_create" => {
-                let norm = normalize_emu_time_opts(args)?;
-                let opts_str_lit = serde_json::to_string(&serde_json::to_string(&norm)?)?;
-                let code = format!(
-                    "(() => {{ \
-                        const id = __mcp.nextEmuId++; \
-                        __mcp.emus[id] = Emu.create(JSON.parse({opts_str_lit})); \
-                        return {{ emuId: id }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_load" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let path = req_str(args, "path")?;
-                let path_json = serde_json::to_string(path)?;
-                let code = format!(
-                    "(() => {{ \
-                        const emu = __mcp.emus[{emu_id}]; \
-                        if (!emu) throw new Error('unknown emuId: {emu_id}'); \
-                        const mod = emu.load({path_json}); \
-                        const modId = __mcp.nextModId++; \
-                        __mcp.mods[modId] = {{ emuId: {emu_id}, mod }}; \
-                        return {{ modId, name: mod.name, base: mod.base, baseHex: '0x' + mod.base.toString(16), size: mod.size, exportCount: mod.exports().length }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_jni_onload" => {
-                let mod_id = req_u64(args, "modId")?;
-                let code = format!(
-                    "(() => {{ \
-                        const entry = __mcp.mods[{mod_id}]; \
-                        if (!entry) throw new Error('unknown modId: {mod_id}'); \
-                        const emu = __mcp.emus[entry.emuId]; \
-                        const ver = emu.jniOnLoad(entry.mod); \
-                        return {{ version: ver, versionHex: ver !== null ? '0x' + ver.toString(16) : null, registeredNativesCount: emu.jni.registeredNatives().length }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_exports" => {
-                let mod_id = req_u64(args, "modId")?;
-                let filter = args.get("filter").and_then(Value::as_str).unwrap_or("");
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100);
-                let filter_json = serde_json::to_string(filter)?;
-                let code = format!(
-                    "(() => {{ \
-                        const entry = __mcp.mods[{mod_id}]; \
-                        if (!entry) throw new Error('unknown modId: {mod_id}'); \
-                        const needle = {filter_json}.toLowerCase(); \
-                        const all = entry.mod.exports(); \
-                        const filtered = needle ? all.filter(s => s.toLowerCase().includes(needle)) : all; \
-                        return {{ total: filtered.length, exports: filtered.slice(0, {limit}) }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_call" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let mod_id = args.get("modId").and_then(Value::as_u64);
-                let target = args
-                    .get("target")
-                    .ok_or_else(|| anyhow!("缺少参数 target（符号名或地址）"))?;
-                let target_json = serde_json::to_string(target)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
-                let code = if let Some(mid) = mod_id {
-                    format!(
-                        "(() => {{ \
-                            const entry = __mcp.mods[{mid}]; \
-                            if (!entry) throw new Error('unknown modId: {mid}'); \
-                            const ret = entry.mod.call({target_json}, ...{call_args_json}); \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16) }}; \
-                        }})()"
-                    )
+            "search_api" => self.handle_search_api(args),
+            "execute" => self.handle_execute(args),
+            _ => ToolOutcome::err_json(json!({
+                "ok": false,
+                "error": format!("Unknown tool `{name}`. Available tools: search_api, execute")
+            })),
+        }
+    }
+
+    fn handle_search_api(&self, args: &Value) -> ToolOutcome {
+        let topic = match args.get("topic") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let norm = s.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    None
+                } else if VALID_TOPICS.contains(&norm.as_str()) {
+                    Some(norm)
                 } else {
-                    format!(
-                        "(() => {{ \
-                            const emu = __mcp.emus[{emu_id}]; \
-                            if (!emu) throw new Error('unknown emuId: {emu_id}'); \
-                            const ret = emu.call({target_json}, ...{call_args_json}); \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16) }}; \
-                        }})()"
-                    )
-                };
-                self.eval_js_value(&code)
+                    return ToolOutcome::err_json(json!({
+                        "ok": false,
+                        "error": format!(
+                            "Unknown topic `{s}`. Valid topics: {}",
+                            VALID_TOPICS.join(", ")
+                        )
+                    }));
+                }
             }
-            "emu_mem_read" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let addr = parse_addr_val(args.get("addr"))?;
-                let format_kind = args
-                    .get("format")
-                    .and_then(Value::as_str)
-                    .unwrap_or("hex");
-                let len = args.get("len").and_then(Value::as_u64).unwrap_or(64);
-                let code = match format_kind {
-                    "cstring" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return {{ value: e.mem.readCString({addr}, {len}) }}; }})()"
-                    ),
-                    "u32" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const v = e.mem.readU32({addr}); return {{ value: v, hex: '0x' + v.toString(16) }}; }})()"
-                    ),
-                    "u64" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const v = e.mem.readU64({addr}); return {{ value: v.toString(), hex: '0x' + v.toString(16) }}; }})()"
-                    ),
-                    _ => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const b = e.mem.readBytes({addr}, {len}); return {{ hex: hex(b), length: b.length }}; }})()"
-                    ),
-                };
-                self.eval_js_value(&code)
+            Some(_) => {
+                return ToolOutcome::err_json(json!({
+                    "ok": false,
+                    "error": "Parameter `topic` must be a string"
+                }));
             }
-            "emu_mem_scan" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let start = parse_addr_val(args.get("start"))?;
-                let len = req_u64(args, "len")?;
-                let pattern = req_str(args, "pattern")?;
-                let pat_json = serde_json::to_string(pattern)?;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(64);
-                let code = format!(
-                    "(() => {{ \
-                        const e = __mcp.emus[{emu_id}]; \
-                        if (!e) throw new Error('unknown emuId'); \
-                        const hits = e.mem.scan({start}, {len}, {pat_json}); \
-                        return {{ total: hits.length, hits: hits.slice(0, {limit}).map(a => ({{ addr: a, hex: '0x' + a.toString(16) }})) }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
+        };
+
+        let query = match args.get("query") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
             }
-            "emu_regs" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.regs.dump(); }})()"
-                );
-                self.eval_js_value(&code)
+            Some(_) => {
+                return ToolOutcome::err_json(json!({
+                    "ok": false,
+                    "error": "Parameter `query` must be a string"
+                }));
             }
-            "emu_eval_js" => {
-                let code = req_str(args, "code")?;
-                let _ = self.session.take_logs();
-                let result = self.eval_js_value(code)?;
+        };
+
+        let limit = match args.get("limit") {
+            None | Some(Value::Null) => DEFAULT_QUERY_LIMIT,
+            Some(v) => match v.as_i64() {
+                Some(n) => n.clamp(1, MAX_QUERY_LIMIT as i64) as usize,
+                None => {
+                    return ToolOutcome::err_json(json!({
+                        "ok": false,
+                        "error": "Parameter `limit` must be an integer"
+                    }));
+                }
+            },
+        };
+
+        let idx = api_index();
+        let text = match (topic.as_deref(), query.as_deref()) {
+            (Some(t), Some(q)) => idx.search(q, Some(t), limit),
+            (None, Some(q)) => idx.search(q, None, limit),
+            (Some(t), None) => idx.render_topic(t),
+            (None, None) => idx.render_topic("overview"),
+        };
+        ToolOutcome::ok_text(text)
+    }
+
+    fn handle_execute(&mut self, args: &Value) -> ToolOutcome {
+        let reset = match args.get("reset") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return ToolOutcome::err_json(json!({
+                    "ok": false,
+                    "error": "Parameter `reset` must be a boolean",
+                    "logs": []
+                }));
+            }
+        };
+
+        let code = match args.get("code") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return ToolOutcome::err_json(json!({
+                    "ok": false,
+                    "error": "Parameter `code` must be a string",
+                    "logs": []
+                }));
+            }
+        };
+
+        let timeout_ms = match args.get("timeoutMs") {
+            None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
+            Some(v) => match v.as_u64() {
+                Some(ms) => ms,
+                None => {
+                    return ToolOutcome::err_json(json!({
+                        "ok": false,
+                        "error": "Parameter `timeoutMs` must be a non-negative integer",
+                        "logs": []
+                    }));
+                }
+            },
+        };
+
+        let max_output_chars = match args.get("maxOutputChars") {
+            None | Some(Value::Null) => DEFAULT_MAX_OUTPUT_CHARS,
+            Some(v) => match v.as_i64() {
+                Some(n) => n.clamp(MIN_MAX_OUTPUT_CHARS as i64, MAX_MAX_OUTPUT_CHARS as i64)
+                    as usize,
+                None => {
+                    return ToolOutcome::err_json(json!({
+                        "ok": false,
+                        "error": "Parameter `maxOutputChars` must be an integer",
+                        "logs": []
+                    }));
+                }
+            },
+        };
+
+        let code_trimmed = code.map(str::trim).filter(|s| !s.is_empty());
+        if !reset && code_trimmed.is_none() {
+            return ToolOutcome::err_json(json!({
+                "ok": false,
+                "error": "Missing required parameter `code` (omit `code` only when `reset: true`)",
+                "logs": []
+            }));
+        }
+
+        if reset {
+            match Self::build_session(&self.base_dir, self.init_script.as_deref()) {
+                Ok(new_session) => {
+                    self.session = new_session;
+                }
+                Err(err) => {
+                    return ToolOutcome::err_json(json!({
+                        "ok": false,
+                        "error": format!("Failed to reset JS session: {err}"),
+                        "logs": []
+                    }));
+                }
+            }
+            if code_trimmed.is_none() {
+                return ToolOutcome::ok_json(json!({
+                    "ok": true,
+                    "reset": true,
+                    "result": null,
+                    "logs": []
+                }));
+            }
+        }
+
+        let code_str = code.unwrap_or("");
+        let _ = self.session.take_logs();
+        self.session
+            .set_all_emu_limits(timeout_ms.saturating_mul(1000), 0);
+
+        let code_lit = match js_string_literal(code_str) {
+            Ok(s) => s,
+            Err(err) => {
+                return ToolOutcome::err_json(json!({
+                    "ok": false,
+                    "error": format!("Failed to encode JS source: {err}"),
+                    "logs": []
+                }));
+            }
+        };
+
+        let call_src = format!("globalThis.__mcpRuntime.exec({code_lit}, {timeout_ms})");
+        let env_json_str = match self.session.eval_json_string(&call_src) {
+            Ok(s) => s,
+            Err(err) => {
                 let logs = self.session.take_logs();
-                Ok(json!({ "result": result, "logs": logs }))
+                let mut obj = Map::new();
+                obj.insert("ok".into(), Value::Bool(false));
+                if reset {
+                    obj.insert("reset".into(), Value::Bool(true));
+                }
+                obj.insert("error".into(), Value::String(err.to_string()));
+                obj.insert("logs".into(), json!(logs));
+                return ToolOutcome::err_json(Value::Object(obj));
             }
-            "trace_inspect" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = match opt_str_strict(args, "extPath")?.filter(|s| !s.trim().is_empty()) {
-                    Some(s) => Some(self.resolve_mcp_path(s)?),
-                    None => None,
-                };
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let tid = opt_u64_strict(args, "tid")?;
-                let action = args.get("action").and_then(Value::as_str).unwrap_or("dump");
-                let mut base_addr = args
-                    .get("base")
-                    .map(|v| parse_addr_val(Some(v)))
-                    .transpose()?
-                    .unwrap_or(0);
-                let skip = args.get("skip").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                if base_addr == 0 {
-                    base_addr = reader.archive_base_addr().unwrap_or(0);
-                }
-
-                let show_opcode = opt_bool_strict(args, "showOpcode")?.unwrap_or(false);
-                let fmt_rel = |pc: u64| -> String {
-                    reader
-                        .format_addr_tag(pc, base_addr)
-                        .map(|t| format!(" [{t}]"))
-                        .unwrap_or_default()
-                };
-
-                let mut lines = Vec::new();
-                let mut simd_deltas: Vec<Value> = Vec::new();
-                let mut nzcv_deltas: Vec<Value> = Vec::new();
-                match action {
-                    "search_val" => {
-                        let target = parse_addr_val(args.get("value"))?;
-                        for (idx, rec, reg_id) in
-                            reader.search_value_attributed(target).into_iter().skip(skip).take(limit)
-                        {
-                            let pc = rec.pc;
-                            let op = rec.opcode;
-                            lines.push(format!(
-                                "#{idx:06}{} {}",
-                                fmt_rel(pc),
-                                decode_instruction_with_options(
-                                    pc,
-                                    op,
-                                    Some((reg_id, target)),
-                                    show_opcode
-                                )
-                            ));
-                        }
-                    }
-                    "search_addr" => {
-                        let target = parse_addr_val(args.get("addr"))?;
-                        for ext in reader.search_mem_addr(target).into_iter().skip(skip).take(limit) {
-                            let seq = ext.seq_low32;
-                            let pc = ext.pc;
-                            lines.push(format!(
-                                "seq={seq} pc=0x{pc:016x}{} {}",
-                                fmt_rel(pc),
-                                BinaryTracer::format_ext_record(&ext).trim()
-                            ));
-                        }
-                    }
-                    "search_ascii" => {
-                        let ascii = req_str(args, "ascii")?;
-                        let cap = skip.saturating_add(limit);
-                        for hit in reader
-                            .search_mem_bytes_bounded(ascii.as_bytes(), None, None, cap)
-                            .into_iter()
-                            .skip(skip)
-                            .take(limit)
-                        {
-                            lines.push(format!(
-                                "seq={} pc=0x{:016x}{} [MEM W] addr=0x{:016x} len={} (\"{ascii}\")",
-                                hit.seq_low32,
-                                hit.pc,
-                                fmt_rel(hit.pc),
-                                hit.addr,
-                                hit.matched_len
-                            ));
-                        }
-                    }
-                    "search_bytes" => {
-                        let hex_str = req_str(args, "bytes")?;
-                        let pat = decode_hex_bytes(hex_str)?;
-                        let cap = skip.saturating_add(limit);
-                        for hit in reader
-                            .search_mem_bytes_bounded(&pat, None, None, cap)
-                            .into_iter()
-                            .skip(skip)
-                            .take(limit)
-                        {
-                            lines.push(format!(
-                                "seq={} pc=0x{:016x}{} [MEM W] addr=0x{:016x} len={}",
-                                hit.seq_low32,
-                                hit.pc,
-                                fmt_rel(hit.pc),
-                                hit.addr,
-                                hit.matched_len
-                            ));
-                        }
-                    }
-                    "dump" => {
-                        let end = reader.len().min(skip.saturating_add(limit));
-                        for idx in skip..end {
-                            if let Some(rec) = reader.get(idx) {
-                                let pc = rec.pc;
-                                let op = rec.opcode;
-                                let deltas = reader.reg_deltas_for(idx);
-                                let primary = deltas.first().copied();
-                                lines.push(format!(
-                                    "#{idx:06}{} {}",
-                                    fmt_rel(pc),
-                                    decode_instruction_with_options(pc, op, primary, show_opcode)
-                                ));
-                                for &(reg_id, reg_val) in deltas.iter().skip(1) {
-                                    let name = if reg_id == 31 {
-                                        "SP".to_string()
-                                    } else {
-                                        format!("X{reg_id}")
-                                    };
-                                    let hint = format_ascii_hint(reg_val, 8).unwrap_or_default();
-                                    lines.push(format!("    [REG] {name} <- 0x{reg_val:016x}{hint}"));
-                                }
-                                if reader.has_ext() {
-                                    for (reg_id, val) in reader.simd_deltas_for(&rec) {
-                                        let hi = (val >> 64) as u64;
-                                        let lo = val as u64;
-                                        simd_deltas.push(json!({
-                                            "idx": idx,
-                                            "reg": format!("q{reg_id}"),
-                                            "regId": reg_id,
-                                            "valueHex": format!("0x{hi:016x}_{lo:016x}"),
-                                        }));
-                                    }
-                                    if let Some(nzcv) = reader.nzcv_delta_for(&rec) {
-                                        let n = if (nzcv & (1 << 31)) != 0 { 'N' } else { '-' };
-                                        let z = if (nzcv & (1 << 30)) != 0 { 'Z' } else { '-' };
-                                        let c = if (nzcv & (1 << 29)) != 0 { 'C' } else { '-' };
-                                        let v = if (nzcv & (1 << 28)) != 0 { 'V' } else { '-' };
-                                        nzcv_deltas.push(json!({
-                                            "idx": idx,
-                                            "nzcv": nzcv,
-                                            "nzcvHex": format!("0x{nzcv:08x}"),
-                                            "flags": format!("{n}{z}{c}{v}"),
-                                        }));
-                                    }
-                                    for line in reader.mem_and_hle_lines_for(idx) {
-                                        lines.push(line);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    other => {
-                        return Err(anyhow!(
-                            "未知的 trace_inspect action `{other}`（支持 dump / search_val / search_addr / search_ascii / search_bytes）"
-                        ));
-                    }
-                }
-                let mut resp = json!({
-                    "totalRecords": reader.len(),
-                    "totalExtRecords": reader.ext_len(),
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "returned": lines.len(),
-                    "lines": lines,
-                });
-                if !simd_deltas.is_empty() {
-                    resp["simdDeltas"] = Value::Array(simd_deltas);
-                }
-                if !nzcv_deltas.is_empty() {
-                    resp["nzcv"] = Value::Array(nzcv_deltas);
-                }
-                Ok(resp)
-            }
-            "trace_calltree" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let tid = opt_u64_strict(args, "tid")?;
-                let mut base_addr = args
-                    .get("base")
-                    .map(|v| parse_addr_val(Some(v)))
-                    .transpose()?
-                    .unwrap_or(0);
-                let max_depth = args.get("maxDepth").and_then(Value::as_u64).unwrap_or(4) as usize;
-                let min_insns = args.get("minInsns").and_then(Value::as_u64).unwrap_or(1000) as usize;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-                let reader = open_trace_reader(&idx_path, None, tid)?;
-                if base_addr == 0 {
-                    base_addr = reader.archive_base_addr().unwrap_or(0);
-                }
-                let total = reader.len().max(1);
-                let all_nodes = reader.build_calltree();
-                let nodes: Vec<Value> = all_nodes
-                    .iter()
-                    .filter(|n| n.depth <= max_depth && (n.depth == 0 || n.insn_count() >= min_insns))
-                    .take(limit)
-                    .map(|n| {
-                        let cnt = n.insn_count();
-                        let pct = ((cnt as f64) * 1000.0 / (total as f64)).round() / 10.0;
-                        let target_off = (base_addr != 0 && n.target_pc >= base_addr)
-                            .then(|| format!("+0x{:x}", n.target_pc - base_addr));
-                        let caller_off = (base_addr != 0 && n.caller_pc >= base_addr)
-                            .then(|| format!("+0x{:x}", n.caller_pc - base_addr));
-                        json!({
-                            "depth": n.depth,
-                            "startIdx": n.start_idx,
-                            "endIdx": n.end_idx,
-                            "insnCount": cnt,
-                            "percent": pct,
-                            "targetPc": n.target_pc,
-                            "targetHex": format!("0x{:016x}", n.target_pc),
-                            "targetOffset": target_off,
-                            "callerPc": n.caller_pc,
-                            "callerHex": format!("0x{:016x}", n.caller_pc),
-                            "callerOffset": caller_off,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "totalRecords": reader.len(),
-                    "totalNodes": all_nodes.len(),
-                    "returned": nodes.len(),
-                    "nodes": nodes,
-                }))
-            }
-            "trace_crypto_scan" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let explicit_ext = match args
-                    .get("extPath")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => Some(self.resolve_mcp_path(raw)?),
-                    None => None,
-                };
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    explicit_ext.as_deref().and_then(|p| p.to_str()),
-                );
-                let tid = opt_u64_strict(args, "tid")?;
-                let mut base_addr = args
-                    .get("base")
-                    .map(|v| parse_addr_val(Some(v)))
-                    .transpose()?
-                    .unwrap_or(0);
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                if base_addr == 0 {
-                    base_addr = reader.archive_base_addr().unwrap_or(0);
-                }
-                let groups: Vec<Value> = reader
-                    .scan_crypto()
-                    .into_iter()
-                    .map(|g| {
-                        let first_off = (base_addr != 0 && g.first_pc >= base_addr)
-                            .then(|| format!("+0x{:x}", g.first_pc - base_addr));
-                        let consts: Vec<String> = g
-                            .distinct_constants
-                            .iter()
-                            .map(|c| format!("0x{c:08x}"))
-                            .collect();
-                        json!({
-                            "algorithm": g.algorithm,
-                            "startIdx": g.start_idx,
-                            "endIdx": g.end_idx,
-                            "firstPc": g.first_pc,
-                            "firstPcHex": format!("0x{:016x}", g.first_pc),
-                            "firstPcOffset": first_off,
-                            "hitCount": g.hit_count,
-                            "distinctConstants": consts,
-                            "inputAddrs": g.input_addrs.iter().map(|(a, l)| json!({
-                                "addrHex": format!("0x{a:016x}"),
-                                "len": l,
-                            })).collect::<Vec<_>>(),
-                            "outputAddrs": g.output_addrs.iter().map(|(a, l)| json!({
-                                "addrHex": format!("0x{a:016x}"),
-                                "len": l,
-                            })).collect::<Vec<_>>(),
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "totalRecords": reader.len(),
-                    "totalExtRecords": reader.ext_len(),
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "hitGroupCount": groups.len(),
-                    "groups": groups,
-                }))
-            }
-            "emu_disasm" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let addr = parse_addr_val(args.get("addr"))?;
-                let count = args.get("count").and_then(Value::as_u64).unwrap_or(16).clamp(1, 256);
-                let byte_len = count * 4;
-                let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return hex(e.mem.readBytes({addr}, {byte_len})); }})()"
-                );
-                let hex_val = self.eval_js_value(&code)?;
-                let hex_str = hex_val
-                    .as_str()
-                    .ok_or_else(|| anyhow!("读取内存失败：未返回 hex 字符串"))?;
-                let raw = decode_hex_bytes(hex_str)?;
-                let mut insns = Vec::with_capacity(count as usize);
-                for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
-                    let pc = addr + (i as u64) * 4;
-                    let word = u32::from_le_bytes(*chunk);
-                    let asm = match bad64::decode(word, pc) {
-                        Ok(inst) => format!("{inst}"),
-                        Err(_) => format!(".word 0x{word:08x}"),
-                    };
-                    insns.push(json!({
-                        "addr": pc,
-                        "addrHex": format!("0x{pc:016x}"),
-                        "word": format!("0x{word:08x}"),
-                        "asm": asm,
-                    }));
-                }
-                Ok(json!({
-                    "start": format!("0x{addr:016x}"),
-                    "count": insns.len(),
-                    "instructions": insns,
-                }))
-            }
-            "emu_trace_call" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let mod_id = args.get("modId").and_then(Value::as_u64);
-                let target = args
-                    .get("target")
-                    .ok_or_else(|| anyhow!("缺少参数 `target`"))?;
-                let target_json = serde_json::to_string(target)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
-                let level = args
-                    .get("level")
-                    .and_then(Value::as_str)
-                    .unwrap_or("reg_delta");
-                let capacity = args.get("capacity").and_then(Value::as_u64).unwrap_or(65536);
-
-                let mut trace_opts = serde_json::Map::new();
-                trace_opts.insert("level".to_string(), json!(level));
-                trace_opts.insert("capacity".to_string(), json!(capacity));
-                if let Some(output) = opt_str_strict(args, "output")? {
-                    trace_opts.insert("output".to_string(), json!(output));
-                }
-                if let Some(per_thread) = opt_bool_strict(args, "perThread")? {
-                    trace_opts.insert("perThread".to_string(), json!(per_thread));
-                }
-                if let Some(dir) = opt_str_strict(args, "dir")? {
-                    trace_opts.insert("dir".to_string(), json!(dir));
-                }
-                if let Some(trace_simd) = opt_bool_strict(args, "traceSimd")? {
-                    trace_opts.insert("traceSimd".to_string(), json!(trace_simd));
-                }
-                let trace_opts_json = serde_json::to_string(&Value::Object(trace_opts))?;
-
-                let invoke_expr = if let Some(mid) = mod_id {
-                    format!(
-                        "const entry = __mcp.mods[{mid}]; if (!entry) throw new Error('unknown modId'); const ret = entry.mod.call({target_json}, ...{call_args_json});"
-                    )
-                } else {
-                    format!("const ret = e.call({target_json}, ...{call_args_json});")
-                };
-                let code = format!(
-                    "(() => {{ \
-                        const e = __mcp.emus[{emu_id}]; \
-                        if (!e) throw new Error('unknown emuId'); \
-                        e.trace.start({trace_opts_json}); \
-                        let stats; \
-                        try {{ \
-                            {invoke_expr} \
-                            stats = e.trace.stop(); \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16), trace: stats }}; \
-                        }} catch (err) {{ \
-                            try {{ e.trace.stop(); }} catch (_) {{}} \
-                            throw err; \
-                        }} \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_hook_capture" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let hook_addr = parse_addr_val(args.get("hookAddr"))?;
-                let mod_id = args.get("modId").and_then(Value::as_u64);
-                let call_target = args
-                    .get("callTarget")
-                    .ok_or_else(|| anyhow!("缺少参数 `callTarget`"))?;
-                let target_json = serde_json::to_string(call_target)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
-                let arg_count = args.get("argCount").and_then(Value::as_u64).unwrap_or(4).min(8);
-
-                let invoke_expr = if let Some(mid) = mod_id {
-                    format!(
-                        "const entry = __mcp.mods[{mid}]; if (!entry) throw new Error('unknown modId'); const ret = entry.mod.call({target_json}, ...{call_args_json});"
-                    )
-                } else {
-                    format!("const ret = e.call({target_json}, ...{call_args_json});")
-                };
-                let code = format!(
-                    "(() => {{ \
-                        const e = __mcp.emus[{emu_id}]; \
-                        if (!e) throw new Error('unknown emuId'); \
-                        const captures = []; \
-                        const h = e.hook.attach({hook_addr}, {{ \
-                            onEnter(ctx) {{ \
-                                this._cap = {{ args: ctx.args({arg_count}).map(v => '0x' + v.toString(16)), retval: null }}; \
-                                captures.push(this._cap); \
-                            }}, \
-                            onLeave(ctx) {{ \
-                                if (this._cap) this._cap.retval = '0x' + ctx.retval.toString(16); \
-                            }} \
-                        }}); \
-                        try {{ \
-                            {invoke_expr} \
-                            return {{ retval: ret, retvalHex: '0x' + ret.toString(16), hits: captures.length, captures }}; \
-                        }} finally {{ \
-                            h.detach(); \
-                        }} \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_diag_missing" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let action = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("report");
-                let code = match action {
-                    "enable" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.diag.enable(); return {{ enabled: true }}; }})()"
-                    ),
-                    "disable" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.diag.disable(); return {{ enabled: false }}; }})()"
-                    ),
-                    "clear" => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.diag.clear(); return {{ cleared: true }}; }})()"
-                    ),
-                    _ => format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return {{ report: e.diag.report(), patchJs: e.diag.generatePatchJs() }}; }})()"
-                    ),
-                };
-                self.eval_js_value(&code)
-            }
-            "emu_last_crash" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.lastCrash(); }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_load_dex" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let path_json = if let Some(arr) = args.get("paths").and_then(Value::as_array) {
-                    serde_json::to_string(arr)?
-                } else {
-                    serde_json::to_string(req_str(args, "path")?)?
-                };
-                let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.loadDex({path_json}); }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_dex_class_info" => {
-                let emu_id = req_u64(args, "emuId")?;
-                if let Some(cls) = args.get("className").and_then(Value::as_str) {
-                    let cls_json = serde_json::to_string(cls)?;
-                    let code = format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.dex.classInfo({cls_json}); }})()"
-                    );
-                    self.eval_js_value(&code)
-                } else {
-                    let prefix_json = args
-                        .get("prefix")
-                        .and_then(Value::as_str)
-                        .map(serde_json::to_string)
-                        .transpose()?
-                        .unwrap_or_else(|| "undefined".to_string());
-                    let code = format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.dex.classes({prefix_json}); }})()"
-                    );
-                    self.eval_js_value(&code)
-                }
-            }
-            "emu_jni_set_field" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let field_name = serde_json::to_string(req_str(args, "fieldName")?)?;
-                let val_json = serde_json::to_string(args.get("value").unwrap_or(&Value::Null))?;
-                let sig_json = args
-                    .get("sig")
-                    .and_then(Value::as_str)
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "undefined".to_string());
-                if let Some(obj_ref) = args.get("objRef").and_then(Value::as_u64) {
-                    let code = format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.jni.setField({obj_ref}, {field_name}, {val_json}, {sig_json}); return {{ ok: true, value: e.jni.getField({obj_ref}, {field_name}) }}; }})()"
-                    );
-                    self.eval_js_value(&code)
-                } else {
-                    let cls_json = serde_json::to_string(req_str(args, "className")?)?;
-                    let code = format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.jni.setStaticField({cls_json}, {field_name}, {val_json}, {sig_json}); return {{ ok: true, value: e.jni.getStaticField({cls_json}, {field_name}) }}; }})()"
-                    );
-                    self.eval_js_value(&code)
-                }
-            }
-            "emu_jni_call_native" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let cls_json = serde_json::to_string(req_str(args, "className")?)?;
-                let method_json = serde_json::to_string(req_str(args, "methodName")?)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
-                let this_opt = args
-                    .get("thisObj")
-                    .and_then(Value::as_u64)
-                    .map(|r| format!("{{ this: {r} }}"))
-                    .unwrap_or_else(|| "{}".to_string());
-                let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); const ret = e.jni.callNative({cls_json}, {method_json}, {call_args_json}, {this_opt}); return {{ ret }}; }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_save_tape" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let path_json = serde_json::to_string(req_str(args, "path")?)?;
-                let label_json = args
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "undefined".to_string());
-                let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-                let code = if append {
-                    format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.checkpointTape({path_json}, {label_json}); }})()"
-                    )
-                } else {
-                    format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.saveTape({path_json}, {label_json}); }})()"
-                    )
-                };
-                self.eval_js_value(&code)
-            }
-            "emu_load_tape" => {
-                let path_json = serde_json::to_string(req_str(args, "path")?)?;
-                let norm = normalize_emu_time_opts(args)?;
-                let opts_str_lit = serde_json::to_string(&serde_json::to_string(&norm)?)?;
-                let code = format!(
-                    "(() => {{ \
-                        const id = __mcp.nextEmuId++; \
-                        const e = Emu.loadTape({path_json}, JSON.parse({opts_str_lit})); \
-                        __mcp.emus[id] = e; \
-                        const mods = e.modules().map((m) => {{ \
-                            const mid = __mcp.nextModId++; \
-                            __mcp.mods[mid] = {{ emuId: id, mod: m }}; \
-                            return {{ modId: mid, name: m.name, base: m.base, baseHex: '0x' + m.base.toString(16), size: m.size, exportCount: m.exports().length }}; \
-                        }}); \
-                        return {{ emuId: id, backend: e.backend, checkpoint: e.tapeCheckpoint, modules: mods }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_seek_tape" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let path_json = serde_json::to_string(req_str(args, "path")?)?;
-                let cp_json = args
-                    .get("checkpoint")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "undefined".to_string());
-                let code = format!(
-                    "(() => {{ \
-                        const e = __mcp.emus[{emu_id}]; \
-                        if (!e) throw new Error('unknown emuId'); \
-                        const info = e.seekTape({path_json}, {cp_json}); \
-                        const fresh = e.modules(); \
-                        const existingByKey = new Map(); \
-                        for (const [midStr, entry] of Object.entries(__mcp.mods)) {{ \
-                            if (entry && entry.emuId === {emu_id}) {{ \
-                                const key = entry.mod.name + '@' + entry.mod.base; \
-                                const hit = fresh.find((m) => (m.name + '@' + m.base) === key); \
-                                if (hit) {{ \
-                                    entry.mod = hit; \
-                                    existingByKey.set(key, Number(midStr)); \
-                                }} else {{ \
-                                    delete __mcp.mods[midStr]; \
-                                }} \
-                            }} \
-                        }} \
-                        const mods = fresh.map((m) => {{ \
-                            const key = m.name + '@' + m.base; \
-                            let mid = existingByKey.get(key); \
-                            if (mid === undefined) {{ \
-                                mid = __mcp.nextModId++; \
-                                __mcp.mods[mid] = {{ emuId: {emu_id}, mod: m }}; \
-                            }} \
-                            return {{ modId: mid, name: m.name, base: m.base, baseHex: '0x' + m.base.toString(16), size: m.size, exportCount: m.exports().length }}; \
-                        }}); \
-                        return Object.assign({{}}, info, {{ loadedModules: mods }}); \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "tape_info" => {
-                let path_json = serde_json::to_string(req_str(args, "path")?)?;
-                let code = format!("Emu.inspectTape({path_json})");
-                self.eval_js_value(&code)
-            }
-            "tt_record_start" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let opts_json = serde_json::to_string(args)?;
-                let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); e.record.start({opts_json}); return {{ ok: true, emuId: {emu_id} }}; }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "tt_record_stop" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let path_json = serde_json::to_string(req_str(args, "path")?)?;
-                let bm_code = if let Some(bm) = args.get("bookmark").and_then(Value::as_str) {
-                    let bm_json = serde_json::to_string(bm)?;
-                    format!("e.record.bookmark({bm_json}); ")
-                } else {
-                    String::new()
-                };
-                let code = format!(
-                    "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); {bm_code}return e.record.stop({path_json}); }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "tt_open" => {
-                let raw_path = req_str(args, "path")?;
-                let resolved = self.resolve_mcp_path(raw_path)?;
-                let path_json = serde_json::to_string(&resolved.to_string_lossy())?;
-                let code = format!(
-                    "(() => {{ \
-                        const id = __mcp.nextTtId++; \
-                        const tt = Emu.openTimeTravel({path_json}); \
-                        __mcp.tts[id] = tt; \
-                        return {{ ttId: id, totalInsns: tt.totalInsns, keyframes: tt.keyframes, bookmarks: tt.bookmarks, modules: tt.modules }}; \
-                    }})()"
-                );
-                let val = self.eval_js_value(&code)?;
-                if let Some(tt_id) = val.get("ttId").and_then(Value::as_u64) {
-                    self.tt_paths.insert(tt_id, resolved);
-                }
-                Ok(val)
-            }
-            "tt_seek" => {
-                let tt_id = req_u64(args, "ttId")?;
-                let has_bm = args.get("bookmark").is_some_and(|v| !v.is_null());
-                let has_delta = args.get("delta").is_some_and(|v| !v.is_null());
-                let has_insn = args.get("insn").is_some_and(|v| !v.is_null());
-                let selector_count = usize::from(has_bm) + usize::from(has_delta) + usize::from(has_insn);
-                if selector_count == 0 {
-                    return Err(anyhow!("tt_seek 需要提供 insn、bookmark 或 delta 参数之一"));
-                }
-                if selector_count > 1 {
-                    return Err(anyhow!(
-                        "tt_seek 的 insn、bookmark、delta 参数互斥，每次调用只能提供其中一个"
-                    ));
-                }
-                let action = if has_bm {
-                    let bm = args
-                        .get("bookmark")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| anyhow!("tt_seek 参数 bookmark 必须为字符串"))?;
-                    let bm_json = serde_json::to_string(bm)?;
-                    format!("tt.seekBookmark({bm_json})")
-                } else if has_delta {
-                    let delta = args
-                        .get("delta")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| anyhow!("tt_seek 参数 delta 必须为整数"))?;
-                    if delta < 0 {
-                        format!("tt.stepBack({})", delta.unsigned_abs())
-                    } else {
-                        format!("tt.stepForward({delta})")
-                    }
-                } else {
-                    let insn = args
-                        .get("insn")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| anyhow!("tt_seek 参数 insn 必须为非负整数"))?;
-                    format!("tt.seekInsn({insn})")
-                };
-                let code = format!(
-                    "(() => {{ \
-                        const tt = __mcp.tts[{tt_id}]; \
-                        if (!tt) throw new Error('unknown ttId'); \
-                        const stop = {action}; \
-                        return {{ stop, regs: tt.regs() }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "tt_reverse_watch" => {
-                let tt_id = req_u64(args, "ttId")?;
-                let addr = parse_addr_val(args.get("addr"))?;
-                let len = match args.get("len") {
-                    None | Some(Value::Null) => 1u64,
-                    Some(v) => {
-                        let l = v
-                            .as_u64()
-                            .ok_or_else(|| anyhow!("tt_reverse_watch 参数 len 必须为正整数"))?;
-                        if l == 0 {
-                            return Err(anyhow!("tt_reverse_watch 参数 len 必须 >= 1"));
-                        }
-                        l
-                    }
-                };
-                let kind = match args.get("kind") {
-                    None | Some(Value::Null) => "write".to_string(),
-                    Some(v) => v
-                        .as_str()
-                        .ok_or_else(|| anyhow!("tt_reverse_watch 参数 kind 必须为字符串"))?
-                        .to_ascii_lowercase(),
-                };
-                let method = match kind.as_str() {
-                    "write" | "w" => "findPrevWrite",
-                    "read" | "r" => "findPrevRead",
-                    "access" | "rw" | "a" => "findPrevAccess",
-                    other => {
-                        return Err(anyhow!(
-                            "无效的 tt_reverse_watch kind `{other}`（支持 write / read / access）"
-                        ))
-                    }
-                };
-                let preview_len = len.min(256);
-                let truncated = len > 256;
-                let code = format!(
-                    "(() => {{ \
-                        const tt = __mcp.tts[{tt_id}]; \
-                        if (!tt) throw new Error('unknown ttId'); \
-                        const hit = tt.{method}({addr}n, {len}); \
-                        if (!hit) return {{ hit: null, currentInsn: tt.currentInsn() }}; \
-                        let memHexBeforeInsn = null; \
-                        try {{ \
-                            memHexBeforeInsn = Array.from(tt.mem.readBytes({addr}n, {preview_len})).map((b) => b.toString(16).padStart(2, '0')).join(''); \
-                        }} catch (_) {{}} \
-                        return {{ hit, regs: tt.regs(), memHexBeforeInsn, memHexTruncated: {truncated} }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "tt_mem_read" => {
-                let tt_id = req_u64(args, "ttId")?;
-                let addr = parse_addr_val(args.get("addr"))?;
-                let len = args
-                    .get("len")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(64)
-                    .clamp(1, 65536);
-                let code = format!(
-                    "(() => {{ \
-                        const tt = __mcp.tts[{tt_id}]; \
-                        if (!tt) throw new Error('unknown ttId'); \
-                        const bytes = Array.from(tt.mem.readBytes({addr}n, {len})); \
-                        const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join(''); \
-                        const ascii = bytes.map((b) => (b >= 0x20 && b <= 0x7e) ? String.fromCharCode(b) : '.').join(''); \
-                        return {{ addrHex: '0x' + ({addr}n).toString(16), len: bytes.length, hex, ascii, currentInsn: tt.currentInsn() }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "tt_close" => {
-                let tt_id = req_u64(args, "ttId")?;
-                let code = format!(
-                    "(() => {{ \
-                        const tt = __mcp.tts[{tt_id}]; \
-                        if (!tt) return {{ closed: false, ttId: {tt_id} }}; \
-                        const closed = tt.close(); \
-                        delete __mcp.tts[{tt_id}]; \
-                        return {{ closed, ttId: {tt_id} }}; \
-                    }})()"
-                );
-                let val = self.eval_js_value(&code)?;
-                self.tt_paths.remove(&tt_id);
-                Ok(val)
-            }
-            "tt_trace_slice" => {
-                let tt_id_opt = opt_u64_strict(args, "ttId")?;
-                let path_opt = opt_str_strict(args, "path")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let tape_path = match (tt_id_opt, path_opt) {
-                    (Some(_), Some(_)) => {
-                        return Err(anyhow!(
-                            "tt_trace_slice 的 ttId 与 path 参数互斥，请只提供其中一个"
-                        ));
-                    }
-                    (None, None) => {
-                        return Err(anyhow!("tt_trace_slice 需要提供 ttId 或 path 参数"));
-                    }
-                    (Some(tt_id), None) => self
-                        .tt_paths
-                        .get(&tt_id)
-                        .cloned()
-                        .ok_or_else(|| anyhow!("unknown ttId: {tt_id}"))?,
-                    (None, Some(raw_path)) => self.resolve_mcp_path(raw_path)?,
-                };
-                let start_insn = opt_u64_strict(args, "startInsn")?
-                    .ok_or_else(|| anyhow!("缺少非负整数参数 `startInsn`"))?;
-                let end_insn = opt_u64_strict(args, "endInsn")?
-                    .ok_or_else(|| anyhow!("缺少非负整数参数 `endInsn`"))?;
-                if end_insn < start_insn {
-                    return Err(anyhow!(
-                        "tt_trace_slice 参数 endInsn ({end_insn}) 不能小于 startInsn ({start_insn})"
-                    ));
-                }
-                let level_raw = opt_str_strict(args, "level")?.unwrap_or("full");
-                let (level, level_name) = match level_raw {
-                    "fast" => (TraceLevel::Fast, "fast"),
-                    "reg_delta" | "regdelta" => (TraceLevel::RegDelta, "reg_delta"),
-                    "full" => (TraceLevel::Full, "full"),
-                    other => {
-                        return Err(anyhow!(
-                            "无效的 tt_trace_slice level `{other}`（支持 fast / reg_delta / full）"
-                        ));
-                    }
-                };
-                let trace_simd = opt_bool_strict(args, "traceSimd")?.unwrap_or(false);
-                let per_thread = opt_bool_strict(args, "perThread")?.unwrap_or(false);
-
-                let mut filter: Option<TraceFilter> = None;
-                if let Some(raw_ranges) = args.get("allowRanges").filter(|v| !v.is_null()) {
-                    let arr = raw_ranges.as_array().ok_or_else(|| {
-                        anyhow!("tt_trace_slice 参数 allowRanges 必须为 [start, end] 二元组数组")
-                    })?;
-                    let mut tf = TraceFilter::new();
-                    for item in arr {
-                        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(|| {
-                            anyhow!("tt_trace_slice allowRanges 元素必须为 [start, end] 长度 2 的数组")
-                        })?;
-                        let s = parse_addr_val(Some(&pair[0]))?;
-                        let e = parse_addr_val(Some(&pair[1]))?;
-                        if s >= e {
-                            return Err(anyhow!(
-                                "tt_trace_slice allowRanges 区间非法: start (0x{s:x}) >= end (0x{e:x})"
-                            ));
-                        }
-                        tf.allow_range(s, e);
-                    }
-                    if !tf.is_empty() {
-                        filter = Some(tf);
-                    }
-                }
-
-                let out_rtrace = match opt_str_strict(args, "outRtrace")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => Some(self.resolve_mcp_output_path(raw)?),
-                    None => None,
-                };
-                let mut temp_dir_guard: Option<TempDirGuard> = None;
-                let out_dir = match opt_str_strict(args, "outDir")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => self.resolve_mcp_output_path(raw)?,
-                    None => {
-                        let dir = create_unique_mcp_slice_dir()?;
-                        temp_dir_guard = Some(TempDirGuard::new(dir.clone()));
-                        dir
-                    }
-                };
-                let keep_raw_output = temp_dir_guard.is_none() || out_rtrace.is_none();
-
-                let slice_opts = TraceSliceOptions {
-                    level,
-                    filter,
-                    trace_simd,
-                };
-                let mut player = TimeTravelPlayer::open(&tape_path)?;
-                if per_thread {
-                    let summary = player.trace_slice_per_thread_to_dir(
-                        start_insn,
-                        end_insn,
-                        &slice_opts,
-                        &out_dir,
-                    )?;
-                    if let Some(ref rtrace_path) = out_rtrace {
-                        if let Some(parent) = rtrace_path.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                fs::create_dir_all(parent)?;
-                            }
-                        }
-                        TraceArchive::pack_thread_dir(
-                            &summary.out_dir,
-                            rtrace_path,
-                            &TraceArchivePackOptions::default(),
-                        )?;
-                    }
-                    let total_recorded: u64 =
-                        summary.threads.iter().map(|t| t.recorded_insns).sum();
-                    let total_ext: u64 = summary.threads.iter().map(|t| t.ext_records).sum();
-                    let threads_json: Vec<Value> = summary
-                        .threads
-                        .iter()
-                        .map(|t| {
-                            json!({
-                                "tid": t.tid,
-                                "totalInsns": t.total_insns,
-                                "recordedInsns": t.recorded_insns,
-                                "droppedInsns": t.dropped_insns,
-                                "extRecords": t.ext_records,
-                                "droppedExt": t.dropped_ext,
-                                "idxPath": if keep_raw_output {
-                                    t.idx_path.as_ref().map(|p| p.to_string_lossy().into_owned())
-                                } else {
-                                    None
-                                },
-                                "extPath": if keep_raw_output {
-                                    t.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned())
-                                } else {
-                                    None
-                                },
-                            })
-                        })
-                        .collect();
-                    if keep_raw_output {
-                        if let Some(mut guard) = temp_dir_guard {
-                            guard.disarm();
-                        }
-                    }
-                    Ok(json!({
-                        "startInsn": summary.start_insn,
-                        "endInsn": summary.end_insn,
-                        "level": level_name,
-                        "traceSimd": trace_simd,
-                        "perThread": true,
-                        "idxPath": Value::Null,
-                        "extPath": Value::Null,
-                        "outDir": if keep_raw_output {
-                            json!(summary.out_dir.to_string_lossy())
-                        } else {
-                            Value::Null
-                        },
-                        "rtracePath": out_rtrace.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        "recordedInsns": total_recorded,
-                        "extRecords": total_ext,
-                        "threads": threads_json,
-                    }))
-                } else {
-                    let summary = player.trace_slice_to_dir_with_options(
-                        start_insn,
-                        end_insn,
-                        &slice_opts,
-                        &out_dir,
-                    )?;
-                    if let Some(ref rtrace_path) = out_rtrace {
-                        if let Some(parent) = rtrace_path.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                fs::create_dir_all(parent)?;
-                            }
-                        }
-                        TraceArchive::pack(
-                            &summary.idx_path,
-                            summary.ext_path.as_deref(),
-                            rtrace_path,
-                            &TraceArchivePackOptions::default(),
-                        )?;
-                    }
-                    if keep_raw_output {
-                        if let Some(mut guard) = temp_dir_guard {
-                            guard.disarm();
-                        }
-                    }
-                    Ok(json!({
-                        "startInsn": summary.start_insn,
-                        "endInsn": summary.end_insn,
-                        "level": level_name,
-                        "traceSimd": trace_simd,
-                        "perThread": false,
-                        "idxPath": if keep_raw_output {
-                            json!(summary.idx_path.to_string_lossy())
-                        } else {
-                            Value::Null
-                        },
-                        "extPath": if keep_raw_output {
-                            summary
-                                .ext_path
-                                .as_ref()
-                                .map(|p| json!(p.to_string_lossy()))
-                                .unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        },
-                        "outDir": if keep_raw_output {
-                            json!(out_dir.to_string_lossy())
-                        } else {
-                            Value::Null
-                        },
-                        "rtracePath": out_rtrace.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        "recordedInsns": summary.recorded_insns,
-                        "extRecords": summary.ext_records,
-                    }))
-                }
-            }
-            "trace_threads" => {
-                let raw_path = opt_str_strict(args, "path")?
-                    .or(opt_str_strict(args, "idxPath")?)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("trace_threads 需要提供 path 或 idxPath 参数"))?;
-                let resolved = self.resolve_mcp_path(raw_path)?;
-                let threads = TraceReader::list_threads(&resolved)?;
-                Ok(json!({
-                    "path": resolved.to_string_lossy(),
-                    "count": threads.len(),
-                    "threads": threads.iter().map(|t| json!({
-                        "tid": t.tid,
-                        "totalInsns": t.total_insns,
-                        "hasExt": t.has_ext,
-                        "idxPath": t.idx_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        "extPath": t.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    })).collect::<Vec<_>>(),
-                }))
-            }
-            "emu_run_threads" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let timeout_ms = opt_u64_strict(args, "timeoutMs")?.unwrap_or(5000);
-                let code = format!(
-                    "(() => {{ \
-                        const e = __mcp.emus[{emu_id}]; \
-                        if (!e) throw new Error('unknown emuId: {emu_id}'); \
-                        const slices = e.runThreads({timeout_ms}); \
-                        return {{ emuId: {emu_id}, slices }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "trace_taint" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = opt_str_strict(args, "extPath")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| self.resolve_mcp_path(p))
-                    .transpose()?;
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let tid = opt_u64_strict(args, "tid")?;
-                let mode = opt_str_strict(args, "mode")?
-                    .unwrap_or("backward")
-                    .to_ascii_lowercase();
-                let reg_opt = args.get("reg").filter(|v| !v.is_null());
-                let addr_opt = args.get("addr").filter(|v| !v.is_null());
-                if reg_opt.is_some() && addr_opt.is_some() {
-                    return Err(anyhow!("trace_taint 的 reg 与 addr 参数互斥，请只提供其中一个"));
-                }
-                let seed = if let Some(rv) = reg_opt {
-                    let reg_name = rv
-                        .as_str()
-                        .ok_or_else(|| anyhow!("trace_taint 参数 reg 必须为字符串"))?;
-                    let slot = crate::tracer::parse_reg_slot(reg_name)
-                        .ok_or_else(|| anyhow!("无效的寄存器名: {reg_name}"))?;
-                    crate::tracer::TaintSeed::Reg { reg_id: slot }
-                } else if let Some(av) = addr_opt {
-                    let addr = parse_addr_val(Some(av))?;
-                    let len = opt_u64_range(args, "len", 1, 4096)?.unwrap_or(8) as usize;
-                    crate::tracer::TaintSeed::Mem { addr, len }
-                } else {
-                    return Err(anyhow!("trace_taint 需要提供 addr 或 reg 参数"));
-                };
-                let anchor_idx = match opt_u64_strict(args, "atIdx")? {
-                    Some(v) => Some(v as usize),
-                    None => opt_u64_strict(args, "startIdx")?.map(|v| v as usize),
-                };
-                let min_idx = match opt_u64_strict(args, "fromIdx")? {
-                    Some(v) => Some(v as usize),
-                    None => opt_u64_strict(args, "minIdx")?.map(|v| v as usize),
-                };
-                let mut stop_at_pcs = Vec::new();
-                if let Some(v_pcs) = args.get("stopAtPcs").filter(|v| !v.is_null()) {
-                    let arr = v_pcs
-                        .as_array()
-                        .ok_or_else(|| anyhow!("trace_taint 参数 stopAtPcs 必须为地址数组"))?;
-                    for v in arr {
-                        stop_at_pcs.push(parse_addr_val(Some(v))?);
-                    }
-                }
-                let mut stop_mem_ranges = Vec::new();
-                if let Some(v_sm) = args.get("stopMem").filter(|v| !v.is_null()) {
-                    let arr = v_sm
-                        .as_array()
-                        .ok_or_else(|| anyhow!("trace_taint 参数 stopMem 必须为对象数组"))?;
-                    for item in arr {
-                        if !item.is_object() {
-                            return Err(anyhow!("trace_taint stopMem 元素必须为 {{ addr, len? }} 对象"));
-                        }
-                        let a = parse_addr_val(item.get("addr"))?;
-                        let l = match item.get("len").filter(|v| !v.is_null()) {
-                            Some(lv) => {
-                                let n = lv
-                                    .as_u64()
-                                    .ok_or_else(|| anyhow!("stopMem[].len 必须为正整数"))?;
-                                if n == 0 || n > 65536 {
-                                    return Err(anyhow!("stopMem[].len 必须在 1..=65536 之间，收到 {n}"));
-                                }
-                                n as usize
-                            }
-                            None => 8,
-                        };
-                        stop_mem_ranges.push((a, l));
-                    }
-                }
-                let max_insns = opt_u64_strict(args, "maxInsns")?.unwrap_or(0) as usize;
-                let max_steps = opt_u64_range(args, "maxSteps", 1, 2000)?.unwrap_or(200) as usize;
-                let track_mem_index = opt_bool_strict(args, "trackMemIndex")?.unwrap_or(true);
-                let track_sp = opt_bool_strict(args, "trackSp")?.unwrap_or(false);
-                let opts = crate::tracer::TaintOptions {
-                    anchor_idx,
-                    min_idx,
-                    stop_at_pcs,
-                    stop_mem_ranges,
-                    max_insns,
-                    max_steps,
-                    track_mem_index,
-                    track_sp,
-                };
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                let report = match mode.as_str() {
-                    "forward" | "fwd" => reader.taint_forward(&seed, &opts),
-                    "backward" | "bwd" | "slice" => reader.taint_backward(&seed, &opts),
-                    other => {
-                        return Err(anyhow!(
-                            "无效的 trace_taint mode `{other}`（支持 forward / backward）"
-                        ));
-                    }
-                };
-                Ok(json!({
-                    "mode": report.mode,
-                    "seed": report.seed_desc,
-                    "anchorIdx": report.anchor_idx,
-                    "stopIdx": report.stop_idx,
-                    "scannedInsns": report.scanned_insns,
-                    "totalMatchingSteps": report.total_matching_steps,
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "originAnnotations": report.origin_annotations,
-                    "steps": report.steps.iter().map(|s| json!({
-                        "idx": s.idx,
-                        "seq": s.seq,
-                        "pc": s.pc,
-                        "pcHex": format!("0x{:016x}", s.pc),
-                        "asm": s.asm,
-                        "kind": s.kind,
-                        "sources": s.sources,
-                        "dests": s.dests,
-                        "tagMaskHex": format!("0x{:x}", s.tag_mask),
-                        "valueHex": s.value.map(|v| format!("0x{v:x}")),
-                    })).collect::<Vec<_>>(),
-                    "taintedRegs": report.tainted_regs.iter().map(|(n, m)| json!({
-                        "name": n,
-                        "tagMaskHex": format!("0x{m:x}"),
-                    })).collect::<Vec<_>>(),
-                    "taintedMemRanges": report.tainted_mem_ranges.iter().map(|&(a, l, m)| json!({
-                        "addr": a,
-                        "addrHex": format!("0x{a:016x}"),
-                        "len": l,
-                        "tagMaskHex": format!("0x{m:x}"),
-                    })).collect::<Vec<_>>(),
-                }))
-            }
-            "trace_query" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = opt_str_strict(args, "extPath")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| self.resolve_mcp_path(p))
-                    .transpose()?;
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let tid = opt_u64_strict(args, "tid")?;
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                let limit = opt_u64_range(args, "limit", 1, 1000)?.unwrap_or(100) as usize;
-                let min_seq = opt_u64_strict(args, "minSeq")?.map(|v| v.min(u32::MAX as u64) as u32);
-                let max_seq = opt_u64_strict(args, "maxSeq")?.map(|v| v.min(u32::MAX as u64) as u32);
-                let at_seq = max_seq.or(opt_u64_strict(args, "at")?.map(|v| v.min(u32::MAX as u64) as u32));
-                let val_opt = args.get("value").filter(|v| !v.is_null());
-                let addr_opt = args.get("addr").filter(|v| !v.is_null());
-                if val_opt.is_some() && addr_opt.is_some() {
-                    return Err(anyhow!("trace_query 的 value 与 addr 参数互斥，请只提供其中一个"));
-                }
-                let hits = if let Some(val_v) = val_opt {
-                    let target = parse_addr_val(Some(val_v))?;
-                    let width_raw = match opt_u64_range(args, "width", 1, 8)? {
-                        Some(w) => Some(w),
-                        None => opt_u64_range(args, "align", 1, 8)?,
-                    };
-                    let width = width_raw
-                        .map(|w| w as u8)
-                        .unwrap_or_else(|| if target > u32::MAX as u64 { 8 } else { 4 });
-                    reader.query_writes_by_value(target, width, min_seq, at_seq, limit)
-                } else if let Some(addr_v) = addr_opt {
-                    let addr = parse_addr_val(Some(addr_v))?;
-                    let len = opt_u64_range(args, "len", 1, u64::MAX)?.unwrap_or(1);
-                    let writes_only = opt_bool_strict(args, "writesOnly")?;
-                    let kind_str = opt_str_strict(args, "kind")?.map(str::to_ascii_lowercase);
-                    let (include_reads, include_writes) = match (kind_str.as_deref(), writes_only) {
-                        (Some("r" | "read" | "reads"), Some(true)) => {
-                            return Err(anyhow!("trace_query 参数 kind=\"r\" 与 writesOnly=true 互斥"));
-                        }
-                        (Some("r" | "read" | "reads"), _) => (true, false),
-                        (Some("w" | "write" | "writes"), _) => (false, true),
-                        (Some("rw" | "all"), Some(true)) => {
-                            return Err(anyhow!("trace_query 参数 kind=\"rw\" 与 writesOnly=true 互斥"));
-                        }
-                        (Some("rw" | "all"), _) => (true, true),
-                        (None, Some(true)) => (false, true),
-                        (None, _) => (true, true),
-                        (Some(other), _) => {
-                            return Err(anyhow!("无效的 trace_query kind `{other}`（支持 r/w/rw）"));
-                        }
-                    };
-                    let include_hle = opt_bool_strict(args, "includeHle")?.unwrap_or(true);
-                    reader.query_addr_history_filtered(
-                        addr,
-                        len,
-                        min_seq,
-                        at_seq,
-                        include_reads,
-                        include_writes,
-                        include_hle,
-                        limit,
-                    )
-                } else {
-                    return Err(anyhow!("trace_query 需要提供 value 或 addr 参数"));
-                };
-                Ok(json!({
-                    "count": hits.len(),
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "hits": hits.iter().map(|h| json!({
-                        "seq": h.seq_low32,
-                        "pc": h.pc,
-                        "pcHex": format!("0x{:016x}", h.pc),
-                        "addr": h.addr,
-                        "addrHex": format!("0x{:016x}", h.addr),
-                        "size": h.size,
-                        "kind": h.kind,
-                        "value": h.value,
-                        "valueHex": format!("0x{:x}", h.value),
-                        "srcHex": (h.src != 0).then(|| format!("0x{:016x}", h.src)),
-                    })).collect::<Vec<_>>(),
-                }))
-            }
-            "trace_diff" => {
-                let idx_a = self.resolve_mcp_path(req_str(args, "idxPathA")?)?;
-                let idx_b = self.resolve_mcp_path(req_str(args, "idxPathB")?)?;
-                let ext_a_ov = opt_str_strict(args, "extPathA")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| self.resolve_mcp_path(p))
-                    .transpose()?;
-                let ext_b_ov = opt_str_strict(args, "extPathB")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| self.resolve_mcp_path(p))
-                    .transpose()?;
-                let ext_a = resolve_ext_path(
-                    &idx_a,
-                    ext_a_ov.as_deref().and_then(|p| p.to_str()),
-                );
-                let ext_b = resolve_ext_path(
-                    &idx_b,
-                    ext_b_ov.as_deref().and_then(|p| p.to_str()),
-                );
-                let limit = opt_u64_range(args, "limit", 1, 500)?.unwrap_or(64) as usize;
-                let tid_a = opt_u64_strict(args, "tidA")?;
-                let tid_b = opt_u64_strict(args, "tidB")?;
-                let ra = open_trace_reader(&idx_a, ext_a.as_deref(), tid_a)?;
-                let rb = open_trace_reader(&idx_b, ext_b.as_deref(), tid_b)?;
-                if let Some(taddr_v) = args.get("targetAddr").filter(|v| !v.is_null()) {
-                    let taddr = parse_addr_val(Some(taddr_v))?;
-                    let len = opt_u64_range(args, "len", 1, 4096)?.unwrap_or(16) as usize;
-                    let max_insns = opt_u64_strict(args, "maxInsns")?.unwrap_or(0) as usize;
-                    let dt = TraceReader::diff_taint_bytes(&ra, &rb, taddr, len, max_insns);
-                    let fmt_opt_bytes = |bs: &[Option<u8>]| -> String {
-                        let mut s = String::with_capacity(bs.len() * 2);
-                        for b in bs {
-                            match b {
-                                Some(v) => s.push_str(&format!("{v:02x}")),
-                                None => s.push_str("??"),
-                            }
-                        }
-                        s
-                    };
-                    return Ok(json!({
-                        "targetAddrHex": format!("0x{:016x}", dt.target_addr),
-                        "len": dt.len,
-                        "identicalBytes": dt.identical_bytes,
-                        "differingBytes": dt.differing_bytes,
-                        "missingExtWarningA": ra.missing_ext_warning(),
-                        "missingExtWarningB": rb.missing_ext_warning(),
-                        "summaryText": dt.format_summary(),
-                        "spans": dt.spans.iter().map(|sp| json!({
-                            "offset": sp.offset,
-                            "addrHex": format!("0x{:016x}", sp.addr),
-                            "len": sp.len,
-                            "bytesAHex": fmt_opt_bytes(&sp.bytes_a),
-                            "bytesBHex": fmt_opt_bytes(&sp.bytes_b),
-                            "originsARegs": sp.origins_a_regs,
-                            "originsAMem": sp.origins_a_mem.iter().map(|(a, l)| format!("0x{a:x}[{l}]")).collect::<Vec<_>>(),
-                            "originsAHle": sp.origins_a_hle,
-                            "originsBRegs": sp.origins_b_regs,
-                            "originsBMem": sp.origins_b_mem.iter().map(|(a, l)| format!("0x{a:x}[{l}]")).collect::<Vec<_>>(),
-                            "originsBHle": sp.origins_b_hle,
-                        })).collect::<Vec<_>>(),
-                    }));
-                }
-                let summary = TraceReader::diff_traces(&ra, &rb, limit);
-                Ok(json!({
-                    "totalA": summary.total_a,
-                    "totalB": summary.total_b,
-                    "missingExtWarningA": ra.missing_ext_warning(),
-                    "missingExtWarningB": rb.missing_ext_warning(),
-                    "commonPrefixInsns": summary.common_prefix_insns,
-                    "firstControlDivergenceIdx": summary.first_control_divergence_idx,
-                    "firstDataDivergenceIdx": summary.first_data_divergence_idx,
-                    "diffs": summary.diffs.iter().map(|d| json!({
-                        "idx": d.idx,
-                        "kind": d.kind,
-                        "pcA": d.pc_a,
-                        "pcAHex": format!("0x{:016x}", d.pc_a),
-                        "pcB": d.pc_b,
-                        "pcBHex": format!("0x{:016x}", d.pc_b),
-                        "detail": d.detail,
-                    })).collect::<Vec<_>>(),
-                }))
-            }
-            "trace_vm_analyze" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = opt_str_strict(args, "extPath")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| self.resolve_mcp_path(p))
-                    .transpose()?;
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let mut opts = crate::tracer::VmAnalysisOptions::default();
-                if let Some(v) = args.get("dispatcherPc").filter(|v| !v.is_null()) {
-                    opts.dispatcher_pc = Some(parse_addr_val(Some(v))?);
-                }
-                if let Some(s) = opt_str_strict(args, "bcReg")? {
-                    let slot = crate::tracer::parse_gpr_slot(s)
-                        .ok_or_else(|| anyhow!("无效的 bcReg 寄存器名: {s}"))?;
-                    opts.bc_reg = Some(slot);
-                }
-                if let Some(b) = opt_bool_strict(args, "bcDeref")? {
-                    opts.bc_deref = b;
-                }
-                if let Some(v) = args.get("bcPtrAddr").filter(|v| !v.is_null()) {
-                    opts.bc_ptr_addr = Some(parse_addr_val(Some(v))?);
-                }
-                if opts.bc_reg.is_some() && opts.bc_ptr_addr.is_some() {
-                    return Err(anyhow!("trace_vm_analyze 的 bcReg 与 bcPtrAddr 互斥，请只提供其中一个"));
-                }
-                if opts.bc_deref && opts.bc_reg.is_none() {
-                    return Err(anyhow!("trace_vm_analyze 的 bcDeref: true 必须配合 bcReg 使用"));
-                }
-                let reg_count = opt_u64_range(args, "regCount", 1, 256)?.unwrap_or(32) as usize;
-                let reg_size = match opt_u64_strict(args, "regSize")? {
-                    None => 8u8,
-                    Some(4) => 4u8,
-                    Some(8) => 8u8,
-                    Some(other) => return Err(anyhow!("参数 `regSize` 仅支持 4 或 8，收到 {other}")),
-                };
-                if let Some(s) = opt_str_strict(args, "baseReg")? {
-                    let base_reg = crate::tracer::parse_gpr_slot(s)
-                        .ok_or_else(|| anyhow!("无效的 baseReg 寄存器名: {s}"))?;
-                    opts.regfile = Some(crate::tracer::VmRegfileConfig {
-                        base_reg,
-                        count: reg_count,
-                        size: reg_size,
-                    });
-                }
-                if let Some(spec) = opt_str_strict(args, "layout")? {
-                    let lay = crate::tracer::VmWordLayout::parse_spec(spec)
-                        .map_err(|e| anyhow!("无效的 layout: {e}"))?;
-                    opts.layout = Some(lay);
-                }
-                if let Some(mh) = opt_u64_range(args, "minHandlers", 1, 10000)? {
-                    opts.min_handlers = mh as usize;
-                }
-                if let Some(md) = opt_u64_range(args, "minDispatches", 1, 1_000_000)? {
-                    opts.min_dispatches = md as usize;
-                }
-                if let Some(mi) = opt_u64_strict(args, "minIdx")? {
-                    opts.min_idx = Some(mi as usize);
-                }
-                if let Some(mx) = opt_u64_strict(args, "maxIdx")? {
-                    opts.max_idx = Some(mx as usize);
-                }
-                if let (Some(lo), Some(hi)) = (opts.min_idx, opts.max_idx) {
-                    if lo > hi {
-                        return Err(anyhow!("trace_vm_analyze 参数 minIdx ({lo}) 不能大于 maxIdx ({hi})"));
-                    }
-                }
-                if let Some(mi) = opt_u64_strict(args, "maxInsns")? {
-                    opts.max_insns = mi as usize;
-                }
-                opts.max_steps = opt_u64_range(args, "maxSteps", 1, 2000)?.unwrap_or(200) as usize;
-                let mut base_addr = args
-                    .get("baseAddr")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_addr_val(Some(v)))
-                    .transpose()?
-                    .unwrap_or(0);
-
-                let tid = opt_u64_strict(args, "tid")?;
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                if base_addr == 0 {
-                    base_addr = reader.archive_base_addr().unwrap_or(0);
-                }
-                let report = reader.analyze_vm(&opts);
-                Ok(json!({
-                    "scannedInsns": report.scanned_insns,
-                    "totalVmSteps": report.total_vm_steps,
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "selectedDispatcherHex": report.selected_dispatcher.map(|p| format!("0x{p:016x}")),
-                    "detectedBcReg": report.detected_bc_reg,
-                    "detectedBcMemAddrHex": report.detected_bc_mem_addr.map(|a| format!("0x{a:016x}")),
-                    "dispatchers": report.dispatchers.iter().map(|d| json!({
-                        "pcHex": format!("0x{:016x}", d.pc),
-                        "kind": d.kind,
-                        "targetReg": crate::tracer::format_reg_slot(d.target_reg),
-                        "totalDispatches": d.total_dispatches,
-                        "uniqueHandlers": d.unique_handlers,
-                        "score": d.score,
-                        "jumpTableBaseHex": d.jump_table_base.map(|b| format!("0x{b:016x}")),
-                        "jumpTableEntrySize": d.jump_table_entry_size,
-                        "detectedBcReg": d.detected_bc_reg.map(crate::tracer::format_reg_slot),
-                        "detectedBcMemAddrHex": d.detected_bc_mem_addr.map(|a| format!("0x{a:016x}")),
-                    })).collect::<Vec<_>>(),
-                    "handlers": report.handlers.iter().map(|h| json!({
-                        "handlerPcHex": format!("0x{:016x}", h.handler_pc),
-                        "opcodes": h.opcodes,
-                        "hitCount": h.hit_count,
-                        "minArm64Insns": h.min_arm64_insns,
-                        "maxArm64Insns": h.max_arm64_insns,
-                        "avgArm64Insns": h.avg_arm64_insns(),
-                        "bcStepHist": h.bc_step_hist,
-                        "firstStep": h.first_step,
-                        "firstTraceIdx": h.first_trace_idx,
-                    })).collect::<Vec<_>>(),
-                    "steps": report.steps.iter().map(|s| json!({
-                        "step": s.step,
-                        "traceIdx": s.trace_idx,
-                        "seq": s.seq,
-                        "handlerPcHex": format!("0x{:016x}", s.handler_pc),
-                        "arm64Insns": s.arm64_insns,
-                        "bcPcHex": s.bc_pc.map(|p| format!("0x{p:016x}")),
-                        "bcStep": s.bc_step,
-                        "rawWordHex": s.raw_word.map(|w| format!("0x{w:x}")),
-                        "decodedText": s.decoded.as_ref().map(|d| d.format_compact()),
-                        "op": s.decoded.as_ref().map(|d| d.op).or(s.table_opcode),
-                        "fields": s.decoded.as_ref().map(|d| &d.fields),
-                        "regfileBaseHex": s.regfile_base.map(|b| format!("0x{b:016x}")),
-                        "baseRelocated": s.base_relocated,
-                        "regDiffs": s.reg_diffs.iter().map(|d| d.format_compact()).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
-                    "summaryText": report.format_summary(base_addr),
-                }))
-            }
-            "trace_decompile" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = opt_str_strict(args, "extPath")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| self.resolve_mcp_path(p))
-                    .transpose()?;
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let reg_opt = args.get("reg").filter(|v| !v.is_null());
-                let addr_opt = args.get("addr").filter(|v| !v.is_null());
-                if reg_opt.is_some() && addr_opt.is_some() {
-                    return Err(anyhow!(
-                        "trace_decompile 的 reg 与 addr 参数互斥，请只提供其中一个"
-                    ));
-                }
-                let seed = if let Some(rv) = reg_opt {
-                    let reg_name = rv
-                        .as_str()
-                        .ok_or_else(|| anyhow!("trace_decompile 参数 reg 必须为字符串"))?;
-                    let slot = crate::tracer::parse_reg_slot(reg_name)
-                        .ok_or_else(|| anyhow!("无效的寄存器名: {reg_name}"))?;
-                    crate::tracer::TaintSeed::Reg { reg_id: slot }
-                } else if let Some(av) = addr_opt {
-                    let addr = parse_addr_val(Some(av))?;
-                    let len = opt_u64_range(args, "len", 1, 64)?.unwrap_or(4) as usize;
-                    crate::tracer::TaintSeed::Mem { addr, len }
-                } else {
-                    return Err(anyhow!("trace_decompile 需要提供 addr 或 reg 参数"));
-                };
-                let mut opts = crate::tracer::DecompileOptions::default();
-                if let Some(v) = opt_u64_strict(args, "atIdx")? {
-                    opts.anchor_idx = Some(v as usize);
-                }
-                if let Some(v) = opt_u64_strict(args, "fromIdx")?
-                    .or(opt_u64_strict(args, "minIdx")?)
-                {
-                    opts.from_idx = Some(v as usize);
-                }
-                if let Some(v_pcs) = args.get("stopAtPcs").filter(|v| !v.is_null()) {
-                    let arr = v_pcs
-                        .as_array()
-                        .ok_or_else(|| anyhow!("trace_decompile 参数 stopAtPcs 必须为地址数组"))?;
-                    for v in arr {
-                        opts.stop_at_pcs.push(parse_addr_val(Some(v))?);
-                    }
-                }
-                if let Some(v_sm) = args.get("stopMem").filter(|v| !v.is_null()) {
-                    let arr = v_sm
-                        .as_array()
-                        .ok_or_else(|| anyhow!("trace_decompile 参数 stopMem 必须为对象数组"))?;
-                    for item in arr {
-                        if !item.is_object() {
-                            return Err(anyhow!(
-                                "trace_decompile stopMem 元素必须为 {{ addr, len? }} 对象"
-                            ));
-                        }
-                        let a = parse_addr_val(item.get("addr"))?;
-                        let l = match item.get("len").filter(|v| !v.is_null()) {
-                            Some(lv) => {
-                                let n = lv
-                                    .as_u64()
-                                    .ok_or_else(|| anyhow!("stopMem[].len 必须为正整数"))?;
-                                if n == 0 || n > 65536 {
-                                    return Err(anyhow!(
-                                        "stopMem[].len 必须在 1..=65536 之间，收到 {n}"
-                                    ));
-                                }
-                                n as usize
-                            }
-                            None => 8,
-                        };
-                        opts.stop_mem_ranges.push((a, l));
-                    }
-                }
-                if let Some(v) = opt_bool_strict(args, "foldRodata")? {
-                    opts.fold_rodata = v;
-                }
-                if let Some(v) = opt_u64_strict(args, "maxInsns")? {
-                    opts.max_insns = v as usize;
-                }
-                if let Some(v) = opt_u64_range(args, "maxSteps", 1, 16384)? {
-                    opts.max_steps = v as usize;
-                }
-                if let Some(v) = opt_bool_strict(args, "trackMemIndex")? {
-                    opts.track_mem_index = v;
-                }
-                if let Some(v) = opt_bool_strict(args, "trackSp")? {
-                    opts.track_sp = v;
-                }
-                if let Some(v) = opt_bool_strict(args, "simplify")? {
-                    opts.simplify = v;
-                }
-                if let Some(v) = opt_bool_strict(args, "emitSmt2")? {
-                    opts.emit_smt2 = v;
-                }
-                if let Some(fn_name) = opt_str_strict(args, "functionName")? {
-                    if !fn_name.trim().is_empty() {
-                        opts.function_name = fn_name.trim().to_string();
-                    }
-                }
-                let tid = opt_u64_strict(args, "tid")?;
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                let report = reader.decompile_slice(&seed, &opts);
-                Ok(json!({
-                    "seed": report.seed_desc,
-                    "anchorIdx": report.anchor_idx,
-                    "stopIdx": report.stop_idx,
-                    "scannedInsns": report.scanned_insns,
-                    "sliceInsns": report.slice_insns,
-                    "rawNodes": report.raw_nodes,
-                    "simplifiedNodes": report.simplified_nodes,
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "originAnnotations": report.origin_annotations,
-                    "outputLen": report.output_len,
-                    "expectedOutputHex": report.expected_output.map(|v| format!("0x{v:x}")),
-                    "evaluatedOutputHex": report.evaluated_output.map(|v| format!("0x{v:x}")),
-                    "expectedOutputBytesHex": report.expected_output_bytes_hex,
-                    "evaluatedOutputBytesHex": report.evaluated_output_bytes_hex,
-                    "verified": report.verified,
-                    "cCode": report.c_code,
-                    "smt2": report.smt2,
-                    "inputs": report.inputs.iter().map(|i| json!({
-                        "name": i.name,
-                        "kind": i.kind,
-                        "addrHex": i.addr.map(|a| format!("0x{a:016x}")),
-                        "widthBytes": i.width_bytes,
-                        "sampleHex": i.sample_hex,
-                    })).collect::<Vec<_>>(),
-                    "tables": report.tables.iter().map(|t| json!({
-                        "name": t.name,
-                        "baseAddrHex": format!("0x{:016x}", t.base_addr),
-                        "elemBytes": t.elem_bytes,
-                        "observedCount": t.observed_entries.len(),
-                    })).collect::<Vec<_>>(),
-                }))
-            }
-            "trace_mem" => {
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = opt_str_strict(args, "extPath")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| self.resolve_mcp_path(p))
-                    .transpose()?;
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let addr = parse_addr_val(args.get("addr"))?;
-                let len = opt_u64_range(args, "len", 1, 65536)?.unwrap_or(64) as usize;
-                let at_seq = opt_u64_strict(args, "atSeq")?
-                    .or(opt_u64_strict(args, "at")?)
-                    .map(|v| v.min(u32::MAX as u64) as u32)
-                    .unwrap_or(u32::MAX);
-                let tid = opt_u64_strict(args, "tid")?;
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                let bytes = reader.reconstruct_mem_at(addr, len, at_seq);
-                let mut hex = String::with_capacity(len * 2);
-                let mut known = 0usize;
-                for mb in &bytes {
-                    match mb {
-                        Some(b) => {
-                            known += 1;
-                            hex.push_str(&format!("{b:02x}"));
-                        }
-                        None => hex.push_str("??"),
-                    }
-                }
-                Ok(json!({
-                    "addrHex": format!("0x{addr:016x}"),
-                    "len": len,
-                    "atSeq": at_seq,
-                    "knownBytes": known,
-                    "hex": hex,
-                    "missingExtWarning": reader.missing_ext_warning(),
-                }))
-            }
-            "trace_strings" => {
-                const MAX_MCP_ELF_PATHS: usize = 16;
-                const MAX_MCP_SUMMARY_BYTES: usize = 32 * 1024;
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = match opt_str_strict(args, "extPath")?.filter(|s| !s.trim().is_empty()) {
-                    Some(s) => Some(self.resolve_mcp_path(s)?),
-                    None => None,
-                };
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let base_addr = args
-                    .get("base")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_addr_val(Some(v)))
-                    .transpose()?
-                    .unwrap_or(0);
-                let mut opts = StringScanOptions::default();
-                if let Some(v) = opt_u64_range(args, "minLen", 2, 64)? {
-                    opts.min_len = v as usize;
-                }
-                if let Some(v) = opt_u64_range(args, "maxLen", 2, 4096)? {
-                    opts.max_len = v as usize;
-                }
-                if let Some(v) = opt_u64_strict(args, "minSeq")? {
-                    opts.min_seq = Some(v.min(u32::MAX as u64) as u32);
-                }
-                if let Some(v) = opt_u64_strict(args, "maxSeq")? {
-                    opts.max_seq = Some(v.min(u32::MAX as u64) as u32);
-                }
-                let only_writes = opt_bool_strict(args, "onlyWrites")?.unwrap_or(false);
-                let only_reads = opt_bool_strict(args, "onlyReads")?.unwrap_or(false);
-                if only_writes && only_reads {
-                    return Err(anyhow!("trace_strings 参数 onlyWrites 与 onlyReads 互斥，请只提供其中一个"));
-                }
-                if only_writes {
-                    opts.include_reads = false;
-                }
-                if only_reads {
-                    opts.include_writes = false;
-                    opts.include_hle = false;
-                }
-                if let Some(v) = opt_bool_strict(args, "includeHle")? {
-                    opts.include_hle = v;
-                }
-                if let Some(v) = opt_bool_strict(args, "utf16")? {
-                    opts.include_utf16 = v;
-                }
-                if let Some(v) = opt_bool_strict(args, "finalOnly")? {
-                    opts.final_only = v;
-                }
-                if let Some(v) = opt_bool_strict(args, "dedupAddr")? {
-                    opts.dedup_addr = v;
-                }
-                if let Some(s) = opt_str_strict(args, "filter")? {
-                    if !s.trim().is_empty() {
-                        opts.filter = Some(s.to_string());
-                    }
-                }
-                if let Some(s) = opt_str_strict(args, "sort")? {
-                    opts.sort_by = match s {
-                        "seq" | "first" => StringSortBy::FirstSeq,
-                        "hits" | "count" => StringSortBy::Hits,
-                        "len" | "length" => StringSortBy::Length,
-                        other => return Err(anyhow!("trace_strings 无效 sort 值: {other}（支持 seq|hits|len）")),
-                    };
-                }
-                if let Some(v) = opt_u64_range(args, "limit", 1, 500)? {
-                    opts.limit = v as usize;
-                }
-                let tid = opt_u64_strict(args, "tid")?;
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
-                if let Some(raw_elfs) = args.get("elfPaths").filter(|v| !v.is_null()) {
-                    let arr = raw_elfs
-                        .as_array()
-                        .ok_or_else(|| anyhow!("trace_strings elfPaths 必须为字符串数组"))?;
-                    if arr.len() > MAX_MCP_ELF_PATHS {
-                        return Err(anyhow!(
-                            "trace_strings elfPaths 数量 {} 超出上限 ({MAX_MCP_ELF_PATHS})",
-                            arr.len()
-                        ));
-                    }
-                    for item in arr {
-                        let spec = item
-                            .as_str()
-                            .ok_or_else(|| anyhow!("trace_strings elfPaths 元素必须为字符串"))?;
-                        let trimmed = spec.trim();
-                        let src = if !trimmed.is_empty()
-                            && self
-                                .resolve_mcp_path(trimmed)
-                                .ok()
-                                .is_some_and(|p| p.is_file())
-                        {
-                            crate::tracer::ElfSymbolSource {
-                                path: self.resolve_mcp_path(trimmed)?,
-                                base_override: None,
-                            }
-                        } else {
-                            let mut parsed =
-                                parse_elf_source_spec(spec).map_err(|e| anyhow!(e))?;
-                            parsed.path = self.resolve_mcp_path(
-                                parsed.path.to_str().ok_or_else(|| anyhow!("无效 ELF 路径编码"))?,
-                            )?;
-                            parsed
-                        };
-                        resolver.load_elf(&src.path, src.base_override)?;
-                    }
-                }
-                let hits = reader.scan_strings(&opts);
-                let summary_slice = &hits[..hits.len().min(60)];
-                let mut summary =
-                    format_strings_report(summary_slice, &resolver, reader.len(), reader.ext_len());
-                if summary.len() > MAX_MCP_SUMMARY_BYTES {
-                    let mut cut = MAX_MCP_SUMMARY_BYTES;
-                    while cut > 0 && !summary.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    summary.truncate(cut);
-                    summary.push_str("\n... (summary truncated)\n");
-                }
-                let items: Vec<Value> = hits
-                    .into_iter()
-                    .map(|h| {
-                        json!({
-                            "value": h.value,
-                            "encoding": h.encoding,
-                            "byteLen": h.byte_len,
-                            "addrHex": format!("0x{:016x}", h.addr),
-                            "firstSeq": h.first_seq,
-                            "lastSeq": h.last_seq,
-                            "firstPcHex": format!("0x{:016x}", h.first_pc),
-                            "location": resolver.resolve_addr(h.first_pc).map(|r| r.format_short()),
-                            "symbol": resolver.resolve_symbol(h.first_pc),
-                            "source": h.source,
-                            "hitCount": h.hit_count,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "count": items.len(),
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "strings": items,
-                    "summary": summary,
-                }))
-            }
-            "trace_funcs" => {
-                const MAX_MCP_ELF_PATHS: usize = 16;
-                const MAX_MCP_SUMMARY_BYTES: usize = 32 * 1024;
-                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
-                let ext_override = match opt_str_strict(args, "extPath")?.filter(|s| !s.trim().is_empty()) {
-                    Some(s) => Some(self.resolve_mcp_path(s)?),
-                    None => None,
-                };
-                let ext_path = resolve_ext_path(
-                    &idx_path,
-                    ext_override.as_deref().and_then(|p| p.to_str()),
-                );
-                let mut opts = FuncIdentifyOptions::default();
-                if let Some(v) = args.get("base").filter(|v| !v.is_null()) {
-                    opts.base_addr = parse_addr_val(Some(v))?;
-                }
-                if let Some(raw_elfs) = args.get("elfPaths").filter(|v| !v.is_null()) {
-                    let arr = raw_elfs
-                        .as_array()
-                        .ok_or_else(|| anyhow!("trace_funcs elfPaths 必须为字符串数组"))?;
-                    if arr.len() > MAX_MCP_ELF_PATHS {
-                        return Err(anyhow!(
-                            "trace_funcs elfPaths 数量 {} 超出上限 ({MAX_MCP_ELF_PATHS})",
-                            arr.len()
-                        ));
-                    }
-                    for item in arr {
-                        let spec = item
-                            .as_str()
-                            .ok_or_else(|| anyhow!("trace_funcs elfPaths 元素必须为字符串"))?;
-                        let trimmed = spec.trim();
-                        let src = if !trimmed.is_empty()
-                            && self
-                                .resolve_mcp_path(trimmed)
-                                .ok()
-                                .is_some_and(|p| p.is_file())
-                        {
-                            crate::tracer::ElfSymbolSource {
-                                path: self.resolve_mcp_path(trimmed)?,
-                                base_override: None,
-                            }
-                        } else {
-                            let mut parsed =
-                                parse_elf_source_spec(spec).map_err(|e| anyhow!(e))?;
-                            parsed.path = self.resolve_mcp_path(
-                                parsed.path.to_str().ok_or_else(|| anyhow!("无效 ELF 路径编码"))?,
-                            )?;
-                            parsed
-                        };
-                        opts.elf_sources.push(src);
-                    }
-                }
-                if let Some(v) = opt_u64_strict(args, "minSeq")? {
-                    opts.min_seq = Some(v.min(u32::MAX as u64) as u32);
-                }
-                if let Some(v) = opt_u64_strict(args, "maxSeq")? {
-                    opts.max_seq = Some(v.min(u32::MAX as u64) as u32);
-                }
-                if let Some(v) = opt_u64_range(args, "minCalls", 1, 1_000_000)? {
-                    opts.min_calls = v as usize;
-                }
-                if let Some(v) = opt_u64_strict(args, "minInsns")? {
-                    opts.min_insns = v as usize;
-                }
-                if let Some(s) = opt_str_strict(args, "sort")? {
-                    opts.sort_by = match s {
-                        "insns" | "hot" => FuncSortBy::TotalInsns,
-                        "calls" | "count" => FuncSortBy::Calls,
-                        "seq" | "first" => FuncSortBy::FirstSeq,
-                        "addr" | "pc" => FuncSortBy::Addr,
-                        other => return Err(anyhow!("trace_funcs 无效 sort 值: {other}（支持 insns|calls|seq|addr）")),
-                    };
-                }
-                if let Some(v) = opt_u64_range(args, "limit", 1, 500)? {
-                    opts.limit = v as usize;
-                }
-                let tid = opt_u64_strict(args, "tid")?;
-                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
-                let (report, resolver) = reader.identify_functions(&opts)?;
-                let mut summary = report.format_summary(&resolver);
-                if summary.len() > MAX_MCP_SUMMARY_BYTES {
-                    let mut cut = MAX_MCP_SUMMARY_BYTES;
-                    while cut > 0 && !summary.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    summary.truncate(cut);
-                    summary.push_str("\n... (summary truncated)\n");
-                }
-                let functions: Vec<Value> = report
-                    .functions
-                    .into_iter()
-                    .map(|f| {
-                        json!({
-                            "entryPcHex": format!("0x{:016x}", f.entry_pc),
-                            "module": f.module_name,
-                            "offsetHex": f.module_offset.map(|o| format!("0x{o:x}")),
-                            "symbol": f.symbol_name,
-                            "source": f.source,
-                            "hasPrologue": f.has_prologue,
-                            "callCount": f.call_count,
-                            "totalInsns": f.total_insns,
-                            "minInsns": f.min_insns,
-                            "maxInsns": f.max_insns,
-                            "firstIdx": f.first_idx,
-                            "lastIdx": f.last_idx,
-                            "cryptoTags": f.crypto_tags,
-                        })
-                    })
-                    .collect();
-                let external_calls: Vec<Value> = report
-                    .external_calls
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "name": e.name,
-                            "kind": e.kind,
-                            "callCount": e.call_count,
-                            "firstIdx": e.first_idx,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "scannedInsns": report.scanned_insns,
-                    "loadedElfSymbols": report.loaded_elf_symbols,
-                    "totalIdentified": report.total_identified,
-                    "missingExtWarning": reader.missing_ext_warning(),
-                    "functions": functions,
-                    "externalCalls": external_calls,
-                    "summary": summary,
-                }))
-            }
-            "emu_asm" => {
-                const MAX_ASM_SOURCE_LEN: usize = 64 * 1024;
-                let source = req_str(args, "source")?;
-                if source.len() > MAX_ASM_SOURCE_LEN {
-                    return Err(anyhow!(
-                        "emu_asm 源码长度 {} 超出上限 ({MAX_ASM_SOURCE_LEN} 字节)",
-                        source.len()
-                    ));
-                }
-                let explicit_addr = args
-                    .get("addr")
-                    .filter(|v| !v.is_null())
-                    .or_else(|| args.get("pc").filter(|v| !v.is_null()))
-                    .map(|v| parse_addr_val(Some(v)))
-                    .transpose()?;
-                let patch = args.get("patch").and_then(Value::as_bool).unwrap_or(false);
-                if patch && explicit_addr.is_none() {
-                    return Err(anyhow!("emu_asm 在 patch=true 时必须显式提供 addr 或 pc"));
-                }
-                let pc = explicit_addr.unwrap_or(0);
-                let bytes = crate::good64::assemble(source, pc)?;
-                let hex = bytes
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let mut disasm = Vec::new();
-                let (chunks, rem) = bytes.as_chunks::<4>();
-                for (idx, chunk) in chunks.iter().enumerate() {
-                    let cur_pc = pc.wrapping_add((idx * 4) as u64);
-                    let word = u32::from_le_bytes(*chunk);
-                    let text = bad64::decode(word, cur_pc)
-                        .map(|ins| ins.to_string())
-                        .unwrap_or_else(|_| format!(".word 0x{word:08x}"));
-                    disasm.push(format!("0x{cur_pc:016x}: {word:08x}  {text}"));
-                }
-                if !rem.is_empty() {
-                    let rem_pc = pc.wrapping_add((chunks.len() * 4) as u64);
-                    let rem_hex = rem
-                        .iter()
-                        .map(|b| format!("0x{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    disasm.push(format!("0x{rem_pc:016x}: .byte {rem_hex}"));
-                }
-                let mut patched = false;
-                if patch {
-                    let emu_id = req_u64(args, "emuId")?;
-                    let src_json = serde_json::to_string(source)?;
-                    let code = format!(
-                        "(() => {{ const e = __mcp.emus[{emu_id}]; if (!e) throw new Error('unknown emuId'); return e.mem.patchAsm({pc}n, {src_json}); }})()"
-                    );
-                    let _ = self.eval_js_value(&code)?;
-                    patched = true;
-                }
-                Ok(json!({
-                    "pcHex": format!("0x{pc:016x}"),
-                    "byteLen": bytes.len(),
-                    "hex": hex,
-                    "disasm": disasm,
-                    "patched": patched,
-                }))
-            }
-            "emu_set_time" => {
-                let obj = args
-                    .as_object()
-                    .ok_or_else(|| anyhow!("emu_set_time 参数必须为 JSON 对象"))?;
-                const ALLOWED_KEYS: &[&str] = &[
-                    "emuId",
-                    "unixNs",
-                    "unixMs",
-                    "unixSecs",
-                    "sec",
-                    "nsec",
-                    "advanceNs",
-                    "clockStepNs",
-                    "bootNs",
-                    "bootTimeNs",
-                    "realtimeOffsetNs",
-                    "useRealClock",
-                ];
-                for key in obj.keys() {
-                    if !ALLOWED_KEYS.contains(&key.as_str()) {
-                        return Err(anyhow!("emu_set_time 包含未识别的参数 `{key}`"));
-                    }
-                }
-                let emu_id = req_u64(args, "emuId")?;
-                let has_unix_ns = args.get("unixNs").is_some_and(|v| !v.is_null());
-                let has_unix_ms = args.get("unixMs").is_some_and(|v| !v.is_null());
-                let has_sec = args.get("sec").is_some_and(|v| !v.is_null());
-                let has_nsec = args.get("nsec").is_some_and(|v| !v.is_null());
-                let has_unix_secs = args.get("unixSecs").is_some_and(|v| !v.is_null());
-                let has_advance = args.get("advanceNs").is_some_and(|v| !v.is_null());
-                let has_boot_ns = args.get("bootNs").is_some_and(|v| !v.is_null());
-                let has_boot_time_ns = args.get("bootTimeNs").is_some_and(|v| !v.is_null());
-                if has_boot_ns && has_boot_time_ns {
-                    return Err(anyhow!("参数 `bootNs` 与 `bootTimeNs` 互斥，单次调用只能指定一项"));
-                }
-                let primary_count = usize::from(has_unix_ns)
-                    + usize::from(has_unix_ms)
-                    + usize::from(has_sec)
-                    + usize::from(has_unix_secs);
-                if primary_count > 1 {
-                    return Err(anyhow!(
-                        "参数 unixNs/unixMs/sec/unixSecs 互斥，单次调用只能指定一项"
-                    ));
-                }
-                if has_nsec && !has_sec {
-                    return Err(anyhow!("参数 `nsec` 必须与 `sec` 一起提供"));
-                }
-                let use_real_opt = opt_bool_strict(args, "useRealClock")?;
-                if use_real_opt == Some(true) && (primary_count > 0 || has_advance) {
-                    return Err(anyhow!(
-                        "useRealClock: true 不能与 unixNs/unixMs/sec/unixSecs/advanceNs 同时指定"
-                    ));
-                }
-
-                // 在生成任何 JS 之前在 Rust 侧完成全部数值解析与 u64 纳秒溢出检查，确保报错时零部分状态污染
-                let primary_ns: Option<u64> = if let Some(v) =
-                    args.get("unixNs").filter(|v| !v.is_null())
-                {
-                    Some(parse_u64_dec_or_hex(v, "unixNs")?)
-                } else if let Some(v) = args.get("unixMs").filter(|v| !v.is_null()) {
-                    let ms = parse_u64_dec_or_hex(v, "unixMs")?;
-                    Some(
-                        ms.checked_mul(1_000_000)
-                            .ok_or_else(|| anyhow!("参数 `unixMs` 转换为纳秒后超出 u64 上限"))?,
-                    )
-                } else if let Some(v) = args.get("sec").filter(|v| !v.is_null()) {
-                    let sec = parse_u64_dec_or_hex(v, "sec")?;
-                    let nsec = if let Some(nv) = args.get("nsec").filter(|v| !v.is_null()) {
-                        let parsed = parse_u64_dec_or_hex(nv, "nsec")?;
-                        if parsed >= 1_000_000_000 {
-                            return Err(anyhow!(
-                                "参数 `nsec` 超出合法范围 [0, 999999999]，实际收到 {parsed}"
-                            ));
-                        }
-                        parsed
-                    } else {
-                        0
-                    };
-                    Some(
-                        sec.checked_mul(1_000_000_000)
-                            .and_then(|s| s.checked_add(nsec))
-                            .ok_or_else(|| anyhow!("参数 `(sec, nsec)` 转换为纳秒后超出 u64 上限"))?,
-                    )
-                } else if let Some(v) = args.get("unixSecs").filter(|v| !v.is_null()) {
-                    let secs = v
-                        .as_f64()
-                        .ok_or_else(|| anyhow!("参数 `unixSecs` 必须为非负数字"))?;
-                    if !secs.is_finite()
-                        || secs < 0.0
-                        || secs.trunc() > (u64::MAX / 1_000_000_000) as f64
-                    {
-                        return Err(anyhow!(
-                            "参数 `unixSecs` 必须为非负有限数字且不超过 64 位纳秒时间戳上限"
-                        ));
-                    }
-                    let mut whole_secs = secs.trunc() as u64;
-                    let mut rounded_ns = (secs.fract() * 1_000_000_000.0).round() as u64;
-                    if rounded_ns >= 1_000_000_000 {
-                        whole_secs = whole_secs
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow!("参数 `unixSecs` 进位后超出 u64 上限"))?;
-                        rounded_ns -= 1_000_000_000;
-                    }
-                    Some(
-                        whole_secs
-                            .checked_mul(1_000_000_000)
-                            .and_then(|s| s.checked_add(rounded_ns))
-                            .ok_or_else(|| anyhow!("参数 `unixSecs` 转换为纳秒后超出 u64 上限"))?,
-                    )
-                } else {
-                    None
-                };
-                let step_opt = args
-                    .get("clockStepNs")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_u64_dec_or_hex(v, "clockStepNs"))
-                    .transpose()?;
-                let rt_off_opt = args
-                    .get("realtimeOffsetNs")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_i64_dec(v, "realtimeOffsetNs"))
-                    .transpose()?;
-                let boot_opt = if let Some(v) = args.get("bootNs").filter(|v| !v.is_null()) {
-                    Some(parse_u64_dec_or_hex(v, "bootNs")?)
-                } else if let Some(v) = args.get("bootTimeNs").filter(|v| !v.is_null()) {
-                    Some(parse_u64_dec_or_hex(v, "bootTimeNs")?)
-                } else {
-                    None
-                };
-                let advance_opt = args
-                    .get("advanceNs")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_u64_dec_or_hex(v, "advanceNs"))
-                    .transpose()?;
-
-                let mut stmts: Vec<String> = Vec::new();
-                if let Some(real) = use_real_opt {
-                    stmts.push(format!(
-                        "e.vfs.useRealClock({});",
-                        if real { "true" } else { "false" }
-                    ));
-                }
-                if let Some(ns) = primary_ns {
-                    stmts.push(format!("e.vfs.setTimeNanos('{ns}');"));
-                }
-                if let Some(step) = step_opt {
-                    stmts.push(format!("e.vfs.setClockStepNanos('{step}');"));
-                }
-                if let Some(off) = rt_off_opt {
-                    stmts.push(format!("e.vfs.setRealtimeOffsetNanos('{off}');"));
-                }
-                if let Some(boot) = boot_opt {
-                    stmts.push(format!("e.vfs.setBootTimeNanos('{boot}');"));
-                }
-                if let Some(delta) = advance_opt {
-                    stmts.push(format!("e.vfs.advanceTimeNanos('{delta}');"));
-                }
-                let body = stmts.join(" ");
-                let code = format!(
-                    "(() => {{ \
-                        const e = __mcp.emus[{emu_id}]; \
-                        if (!e) throw new Error('unknown emuId: {emu_id}'); \
-                        {body} \
-                        const info = e.vfs.timeInfo(); \
-                        return {{ \
-                            unixNs: info.unixNs.toString(), \
-                            realtimeNs: info.realtimeNs.toString(), \
-                            unixSecs: info.unixSecs, \
-                            subsecNanos: info.subsecNanos, \
-                            clockStepNs: info.clockStepNs.toString(), \
-                            bootNs: info.bootNs.toString(), \
-                            uptimeNs: info.uptimeNs.toString(), \
-                            realtimeOffsetNs: info.realtimeOffsetNs.toString(), \
-                            useRealClock: info.useRealClock \
-                        }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            "emu_get_time" => {
-                let emu_id = req_u64(args, "emuId")?;
-                let code = format!(
-                    "(() => {{ \
-                        const e = __mcp.emus[{emu_id}]; \
-                        if (!e) throw new Error('unknown emuId: {emu_id}'); \
-                        const info = e.vfs.timeInfo(); \
-                        return {{ \
-                            unixNs: info.unixNs.toString(), \
-                            realtimeNs: info.realtimeNs.toString(), \
-                            unixSecs: info.unixSecs, \
-                            subsecNanos: info.subsecNanos, \
-                            clockStepNs: info.clockStepNs.toString(), \
-                            bootNs: info.bootNs.toString(), \
-                            uptimeNs: info.uptimeNs.toString(), \
-                            realtimeOffsetNs: info.realtimeOffsetNs.toString(), \
-                            useRealClock: info.useRealClock \
-                        }}; \
-                    }})()"
-                );
-                self.eval_js_value(&code)
-            }
-            _ => Err(anyhow!("未知的 MCP 工具: {name}")),
-        }
-    }
-}
-
-fn open_trace_reader(
-    path: &Path,
-    ext_path: Option<&Path>,
-    tid: Option<u64>,
-) -> Result<TraceReader> {
-    Ok(TraceReader::open_with_tid(path, ext_path, tid)?)
-}
-
-fn resolve_ext_path(idx_path: &Path, explicit: Option<&str>) -> Option<PathBuf> {
-    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
-    if idx_path.is_dir() {
-        return None;
-    }
-    crate::tracer::resolve_sibling_ext_path(idx_path)
-}
-
-fn normalize_emu_time_opts(args: &Value) -> Result<Value> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| anyhow!("参数必须为 JSON 对象"))?;
-    let mut norm = obj.clone();
-    for key in [
-        "timeNs",
-        "timeNanos",
-        "timeMs",
-        "timeMillis",
-        "clockStepNs",
-        "clockStepNanos",
-        "bootTimeNs",
-        "bootNs",
-    ] {
-        if let Some(v) = norm.get(key).filter(|v| !v.is_null()) {
-            let parsed = parse_u64_dec_or_hex(v, key)?;
-            norm.insert(key.to_string(), Value::String(parsed.to_string()));
-        }
-    }
-    if let Some(v) = norm.get("realtimeOffsetNs").filter(|v| !v.is_null()) {
-        let parsed = parse_i64_dec(v, "realtimeOffsetNs")?;
-        norm.insert(
-            "realtimeOffsetNs".to_string(),
-            Value::String(parsed.to_string()),
-        );
-    }
-    Ok(Value::Object(norm))
-}
-
-fn parse_u64_dec_or_hex(v: &Value, key: &str) -> Result<u64> {
-    if let Some(n) = v.as_u64() {
-        return Ok(n);
-    }
-    if let Some(s) = v.as_str() {
-        let t = s.trim();
-        let parsed = if t.starts_with('+') {
-            None
-        } else if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-            if hex.starts_with('+') {
-                None
-            } else {
-                u64::from_str_radix(hex, 16).ok()
-            }
-        } else {
-            t.parse::<u64>().ok()
         };
-        if let Some(n) = parsed {
-            return Ok(n);
-        }
-    }
-    Err(anyhow!("参数 `{key}` 必须为无符号 64 位整数或十进制/0x十六进制字符串"))
-}
+        let logs = self.session.take_logs();
 
-fn parse_i64_dec(v: &Value, key: &str) -> Result<i64> {
-    if let Some(n) = v.as_i64() {
-        return Ok(n);
-    }
-    if let Some(s) = v.as_str() {
-        let t = s.trim();
-        let parsed = if let Some(rest) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
-            if rest.starts_with('+') || rest.starts_with('-') {
-                None
-            } else {
-                i128::from_str_radix(rest, 16)
-                    .ok()
-                    .and_then(|mag| mag.checked_neg())
-                    .and_then(|val| i64::try_from(val).ok())
+        let envelope: Value = match serde_json::from_str(&env_json_str) {
+            Ok(v) => v,
+            Err(err) => {
+                return ToolOutcome::err_json(json!({
+                    "ok": false,
+                    "error": format!("Malformed internal execution envelope: {err}"),
+                    "logs": logs
+                }));
             }
-        } else if let Some(rest) = t
-            .strip_prefix("+0x")
-            .or_else(|| t.strip_prefix("+0X"))
-            .or_else(|| t.strip_prefix("0x"))
-            .or_else(|| t.strip_prefix("0X"))
-        {
-            if rest.starts_with('+') || rest.starts_with('-') {
-                None
-            } else {
-                i128::from_str_radix(rest, 16)
-                    .ok()
-                    .and_then(|val| i64::try_from(val).ok())
-            }
-        } else {
-            t.parse::<i64>().ok()
         };
-        if let Some(n) = parsed {
-            return Ok(n);
+
+        let ok = envelope.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if !ok {
+            let err_msg = envelope
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown JS error");
+            let mut obj = Map::new();
+            obj.insert("ok".into(), Value::Bool(false));
+            if reset {
+                obj.insert("reset".into(), Value::Bool(true));
+            }
+            obj.insert("error".into(), Value::String(err_msg.to_string()));
+            obj.insert("logs".into(), json!(logs));
+            if let Some(crash) = envelope
+                .get("crash")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("crash".into(), Value::String(crash.to_string()));
+            }
+            return ToolOutcome::err_json(Value::Object(obj));
         }
-    }
-    Err(anyhow!("参数 `{key}` 必须为有符号 64 位整数或十进制/0x十六进制字符串"))
-}
 
-fn opt_u64_strict(args: &Value, key: &str) -> Result<Option<u64>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| anyhow!("参数 `{key}` 必须为非负整数")),
-    }
-}
+        let result_json = envelope
+            .get("resultJson")
+            .and_then(Value::as_str)
+            .unwrap_or("null");
+        let last_summary = envelope
+            .get("lastSummary")
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "unknown" }));
 
-fn opt_u64_range(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>> {
-    let Some(v) = opt_u64_strict(args, key)? else {
-        return Ok(None);
-    };
-    if v < min || v > max {
-        return Err(anyhow!("参数 `{key}` 超出合法范围 [{min}, {max}]，实际收到 {v}"));
-    }
-    Ok(Some(v))
-}
-
-fn opt_bool_strict(args: &Value, key: &str) -> Result<Option<bool>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| anyhow!("参数 `{key}` 必须为布尔值")),
-    }
-}
-
-fn opt_str_strict<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(Some)
-            .ok_or_else(|| anyhow!("参数 `{key}` 必须为字符串")),
-    }
-}
-
-fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
-    let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
-    if !clean.len().is_multiple_of(2) {
-        return Err(anyhow!("无效的十六进制长度"));
-    }
-    let mut out = Vec::with_capacity(clean.len() / 2);
-    for i in (0..clean.len()).step_by(2) {
-        let byte = u8::from_str_radix(&clean[i..i + 2], 16)
-            .map_err(|e| anyhow!("解析十六进制字节失败: {e}"))?;
-        out.push(byte);
-    }
-    Ok(out)
-}
-
-fn req_u64(args: &Value, key: &str) -> Result<u64> {
-    args.get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow!("缺少整数参数 `{key}`"))
-}
-
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("缺少字符串参数 `{key}`"))
-}
-
-fn parse_addr_val(v: Option<&Value>) -> Result<u64> {
-    let v = v.ok_or_else(|| anyhow!("缺少地址/数值参数"))?;
-    if let Some(n) = v.as_u64() {
-        return Ok(n);
-    }
-    if let Some(s) = v.as_str() {
-        let s = s.trim();
-        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            return u64::from_str_radix(hex, 16)
-                .map_err(|_| anyhow!("无效的十六进制数: {s}"));
+        let (preview, full_chars, truncated) = truncate_utf8_chars(result_json, max_output_chars);
+        if truncated {
+            let mut obj = Map::new();
+            obj.insert("ok".into(), Value::Bool(true));
+            if reset {
+                obj.insert("reset".into(), Value::Bool(true));
+            }
+            obj.insert("truncated".into(), Value::Bool(true));
+            obj.insert("fullChars".into(), json!(full_chars));
+            obj.insert("preview".into(), Value::String(preview.to_string()));
+            obj.insert("logs".into(), json!(logs));
+            obj.insert("lastSummary".into(), last_summary);
+            obj.insert("hint".into(), Value::String(TRUNCATE_HINT.to_string()));
+            return ToolOutcome::ok_json(Value::Object(obj));
         }
-        return s.parse::<u64>().map_err(|_| anyhow!("无效的整数: {s}"));
+
+        let parsed_result: Value =
+            serde_json::from_str(result_json).unwrap_or_else(|_| Value::String(result_json.into()));
+        let mut obj = Map::new();
+        obj.insert("ok".into(), Value::Bool(true));
+        if reset {
+            obj.insert("reset".into(), Value::Bool(true));
+        }
+        obj.insert("result".into(), parsed_result);
+        obj.insert("logs".into(), json!(logs));
+        ToolOutcome::ok_json(Value::Object(obj))
     }
-    Err(anyhow!("地址/数值参数必须是整数或十六进制字符串"))
 }
 
 fn tool_definitions() -> Value {
-    let mut tools = json!([
+    json!([
         {
-            "name": "emu_create",
-            "description": "Create a new Android ARM64 emulator instance in the persistent runidbg session.",
+            "name": "search_api",
+            "description": "Search runidbg JS API docs & recipes from live runidbg.d.ts. Call with no args (or topic='overview') first for globals, namespaces & pitfalls; use topic='recipes' for workflows, topic='<module>' for TS signatures, or query='kw1 kw2' for multi-token search.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "backend": { "type": "string", "description": "CPU backend: unicorn (default; required for trace/GDB/native hooks), dynarmic, kvm (Linux), hypervisor/hyper (macOS). Non-Unicorn backends are emulation-only." },
-                    "packageName": { "type": "string", "description": "Android package name (default: com.example.app)" },
-                    "searchPaths": { "type": "array", "items": { "type": "string" }, "description": "Sysroot / .so search directories" },
-                    "hleAccel": { "type": "boolean", "description": "Enable Rust HLE libc acceleration (default: true)" },
-                    "freezeLayout": { "type": "boolean", "description": "Isolate host emu.mem.alloc() into [host-scratch] so guest malloc heap addresses stay deterministic across runs" },
-                    "timeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp in exact nanoseconds (decimal string or 64-bit integer)" },
-                    "timeMs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp in milliseconds" },
-                    "timeSecs": { "type": "number", "description": "Optional initial virtual Unix timestamp in seconds" },
-                    "clockStepNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional deterministic clock increment in nanoseconds per guest read (0 = frozen exact ns, 1 = +1ns, default 1000000 = 1ms)" },
-                    "bootTimeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional virtual boot timestamp in nanoseconds" },
-                    "bootNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Alias of bootTimeNs" },
-                    "realtimeOffsetNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional signed nanosecond offset for CLOCK_REALTIME relative to monotonic clock" },
-                    "realClock": { "type": "boolean", "description": "Use host real-time nanosecond clock instead of deterministic virtual clock" },
-                    "useRealClock": { "type": "boolean", "description": "Alias of realClock" }
-                }
-            }
-        },
-        {
-            "name": "emu_load",
-            "description": "Load an Android ARM64 ELF .so library and execute its .init_array constructors.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "path"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "path": { "type": "string", "description": "Host path to the ARM64 .so file" }
-                }
-            }
-        },
-        {
-            "name": "emu_jni_onload",
-            "description": "Invoke JNI_OnLoad on a loaded module and return JNI version and RegisterNatives count.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["modId"],
-                "properties": {
-                    "modId": { "type": "integer" }
-                }
-            }
-        },
-        {
-            "name": "emu_exports",
-            "description": "List exported symbols of a loaded module with optional case-insensitive substring filter.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["modId"],
-                "properties": {
-                    "modId": { "type": "integer" },
-                    "filter": { "type": "string" },
-                    "limit": { "type": "integer", "default": 100 }
-                }
-            }
-        },
-        {
-            "name": "emu_call",
-            "description": "Call an exported symbol name or raw ARM64 address with up to 8 integer arguments.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "target"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "modId": { "type": "integer", "description": "Required when target is a symbol name" },
-                    "target": { "description": "Exported symbol name (string) or raw address (integer)" },
-                    "args": { "type": "array", "items": { "type": "integer" } }
-                }
-            }
-        },
-        {
-            "name": "emu_mem_read",
-            "description": "Read guest memory as hex bytes, C string, u32, or u64.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "addr"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "addr": { "description": "Guest address (integer or '0x...' hex string)" },
-                    "format": { "type": "string", "enum": ["hex", "cstring", "u32", "u64"], "default": "hex" },
-                    "len": { "type": "integer", "default": 64 }
-                }
-            }
-        },
-        {
-            "name": "emu_mem_scan",
-            "description": "Scan guest memory for a hex byte pattern with '??' wildcards.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "start", "len", "pattern"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "start": { "description": "Start address (integer or '0x...' string)" },
-                    "len": { "type": "integer" },
-                    "pattern": { "type": "string", "description": "Hex pattern e.g. 'fd 7b ?? a9'" },
-                    "limit": { "type": "integer", "default": 64 }
-                }
-            }
-        },
-        {
-            "name": "emu_regs",
-            "description": "Dump current ARM64 registers (x0..x30, sp, pc, nzcv) of an emulator instance.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" }
-                }
-            }
-        },
-        {
-            "name": "emu_eval_js",
-            "description": "Evaluate arbitrary runidbg QuickJS code in the persistent session (access __mcp.emus[id], __mcp.mods[id], __mcp.tts[id], Emu, hooks, patches, trace, etc.).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["code"],
-                "properties": {
-                    "code": { "type": "string" }
-                }
-            }
-        },
-        {
-            "name": "trace_inspect",
-            "description": "Inspect offline binary trace files (trace.idx / trace.ext, .rtrace archive, or multi-thread trace directory) via dump (with post-exec reg/SIMD/NZCV attribution & ASCII hints), search_val, search_addr, search_ascii, or search_bytes.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling .ext exists)" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "base": { "description": "Optional module base address for [+0x...] offset annotations (int or '0x...')" },
-                    "action": { "type": "string", "enum": ["dump", "search_val", "search_addr", "search_ascii", "search_bytes"], "default": "dump" },
-                    "value": { "description": "Target register value for search_val (int or '0x...')" },
-                    "addr": { "description": "Target memory address for search_addr (int or '0x...')" },
-                    "ascii": { "type": "string", "description": "Target ASCII substring in MemWrite stream for search_ascii" },
-                    "bytes": { "type": "string", "description": "Target hex byte sequence in MemWrite stream for search_bytes" },
-                    "showOpcode": { "type": "boolean", "description": "Include 32-bit raw ARM64 opcode hex in dump lines (default false)" },
-                    "skip": { "type": "integer", "default": 0 },
-                    "limit": { "type": "integer", "default": 50 }
-                }
-            }
-        },
-        {
-            "name": "trace_calltree",
-            "description": "Build a chronological BL/BLR/RET call tree from an offline trace.idx file, .rtrace archive, or multi-thread trace directory (automatically folds external .plt calls) to identify major execution phases and instruction budgets.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "base": { "description": "Optional module base address for [+0x...] offset annotations (int or '0x...')" },
-                    "maxDepth": { "type": "integer", "default": 4 },
-                    "minInsns": { "type": "integer", "default": 1000 },
-                    "limit": { "type": "integer", "default": 200 }
-                }
-            }
-        },
-        {
-            "name": "trace_crypto_scan",
-            "description": "Scan an offline binary trace (trace.idx + optional trace.ext, .rtrace archive, or multi-thread trace directory) for standard cryptographic constants (MD5, SHA-1, SHA-256, SM3, SM4, AES, ChaCha20/Salsa20, CRC32, TEA/XTEA, MurmurHash3) and return grouped invocation windows.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling .ext exists)" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "base": { "description": "Optional module base address for [+0x...] offset annotations (int or '0x...')" }
-                }
-            }
-        },
-        {
-            "name": "emu_disasm",
-            "description": "Disassemble ARM64 instructions starting at a guest address using bad64.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "addr"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "addr": { "description": "Start guest address (int or '0x...' hex string)" },
-                    "count": { "type": "integer", "default": 16, "description": "Number of ARM64 instructions (1..256)" }
-                }
-            }
-        },
-        {
-            "name": "emu_trace_call",
-            "description": "Attach a temporary tracer, invoke a symbol/address, detach tracer, and return return value + trace stats (Unicorn backend only).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "target"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "modId": { "type": "integer" },
-                    "target": { "description": "Exported symbol name or raw address" },
-                    "args": { "type": "array", "items": { "type": "integer" } },
-                    "level": { "type": "string", "enum": ["fast", "reg_delta", "full"], "default": "reg_delta" },
-                    "capacity": { "type": "integer", "default": 65536 },
-                    "output": { "type": "string", "description": "Optional output .idx/.rtrace file path (omitted = in-memory trace)" },
-                    "perThread": { "type": "boolean", "description": "Optional per-thread trace mode (default false)" },
-                    "dir": { "type": "string", "description": "Optional output directory for per-thread traces (threads.json + tid_<tid>.idx/.ext)" },
-                    "traceSimd": { "type": "boolean", "description": "Optional NEON/SIMD (Q0..=Q31) + NZCV delta tracking in .ext (default false)" }
-                }
-            }
-        },
-        {
-            "name": "emu_hook_capture",
-            "description": "Temporarily attach onEnter/onLeave hook at hookAddr, call callTarget, and return all captured arguments and return values (Unicorn backend only).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "hookAddr", "callTarget"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "hookAddr": { "description": "Guest address to hook (int or '0x...')" },
-                    "modId": { "type": "integer" },
-                    "callTarget": { "description": "Exported symbol name or address to invoke" },
-                    "args": { "type": "array", "items": { "type": "integer" } },
-                    "argCount": { "type": "integer", "default": 4 }
-                }
-            }
-        },
-        {
-            "name": "emu_diag_missing",
-            "description": "Control or query missing-environment diagnostics (missing files, properties, syscalls, JNI) and generate JS patch template.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "action": { "type": "string", "enum": ["enable", "disable", "clear", "report"], "default": "report" }
-                }
-            }
-        },
-        {
-            "name": "emu_last_crash",
-            "description": "Retrieve the last Guest ARM64 crash report (PC, module+offset, bad64 disassembly, registers, FP backtrace, recent breadcrumbs).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" }
-                }
-            }
-        },
-        {
-            "name": "emu_load_dex",
-            "description": "Load a single .dex file, an .apk/.zip archive (auto-extracting all classes*.dex), a directory of classes*.dex files, or an array of paths into the lightweight DEX metadata index (including <clinit> static array constants).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "path": { "type": "string", "description": "Path to a .dex, .apk/.zip, or directory containing *.dex" },
-                    "paths": { "type": "array", "items": { "type": "string" } }
-                }
-            }
-        },
-        {
-            "name": "emu_dex_class_info",
-            "description": "Query DEX class metadata (superClass, interfaces, fields, methods, staticValues) by className, or list indexed classes by prefix.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "className": { "type": "string" },
-                    "prefix": { "type": "string" }
-                }
-            }
-        },
-        {
-            "name": "emu_jni_set_field",
-            "description": "Set a JNI static field (className + fieldName) or instance field (objRef + fieldName), supporting primitives, strings, [C/[B/[I/[J arrays via sig, or jobject handles.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "fieldName", "value"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "className": { "type": "string" },
-                    "objRef": { "type": "integer" },
-                    "fieldName": { "type": "string" },
-                    "value": {},
-                    "sig": { "type": "string", "description": "Optional JNI signature e.g. [C, I, J, Ljava/lang/String;" }
-                }
-            }
-        },
-        {
-            "name": "emu_jni_call_native",
-            "description": "Call a RegisterNatives JNI method with optional instance `thisObj` (jobject handle) for instance methods.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "className", "methodName"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "className": { "type": "string" },
-                    "methodName": { "type": "string" },
-                    "args": { "type": "array", "items": { "type": "integer" } },
-                    "thisObj": { "type": "integer", "description": "Optional jobject handle passed as X1 (this) for instance methods" }
-                }
-            }
-        },
-        {
-            "name": "emu_save_tape",
-            "description": "Save full emulator runtime state to a persistent compressed .rtape file (returns TapeSummary {version, fileSize, checkpoints, timeline}), or append an incremental 4KB dirty-page checkpoint when append=true (returns TapeCheckpointInfo).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "path"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "path": { "type": "string", "description": "Destination .rtape file path" },
-                    "label": { "type": "string", "description": "Checkpoint bookmark name (e.g. after_init, before_sign)" },
-                    "append": { "type": "boolean", "description": "If true, append an incremental 4KB dirty-page delta checkpoint to an existing tape" }
-                }
-            }
-        }
-    ]);
-    let extra_tape = json!([
-        {
-            "name": "emu_load_tape",
-            "description": "Load a .rtape checkpoint into a new emulator instance (supports cross-backend relay, e.g. Dynarmic/Hyper/KVM tape -> Unicorn for tracing/hooks). Returns {emuId, backend, checkpoint, modules}.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": { "type": "string", "description": "Path to .rtape file" },
-                    "checkpoint": {
-                        "anyOf": [
-                            { "type": "integer", "minimum": 0 },
-                            { "type": "string" }
-                        ],
-                        "description": "Checkpoint index, bookmark label, or 'latest'"
+                    "topic": {
+                        "type": "string",
+                        "enum": VALID_TOPICS,
+                        "description": "Doc section or API module"
                     },
-                    "backend": { "type": "string", "description": "Target CPU backend (unicorn, dynarmic, kvm, hypervisor)" },
-                    "searchPaths": { "type": "array", "items": { "type": "string" }, "description": "Optional additional library search paths" },
-                    "device": { "type": "string", "description": "Optional device profile preset override" },
-                    "realClock": { "type": "boolean", "description": "Optional real-clock override" },
-                    "useRealClock": { "type": "boolean", "description": "Alias of realClock" },
-                    "timeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp override in nanoseconds" },
-                    "timeMs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp override in milliseconds" },
-                    "timeSecs": { "type": "number", "description": "Optional initial virtual Unix timestamp override in seconds" },
-                    "clockStepNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional deterministic clock step override in nanoseconds" },
-                    "bootTimeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional virtual boot timestamp override in nanoseconds" },
-                    "bootNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Alias of bootTimeNs" },
-                    "realtimeOffsetNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional signed CLOCK_REALTIME offset override in nanoseconds" },
-                    "net": { "type": ["boolean", "object"], "description": "Optional network policy override" },
-                    "freezeLayout": { "type": "boolean", "description": "Optional freezeLayout override (isolate host emu.mem.alloc() into [host-scratch])" }
-                }
-            }
-        },
-        {
-            "name": "emu_seek_tape",
-            "description": "Rewind or fast-forward an existing emulator instance to any checkpoint on a .rtape file, refreshing __mcp.mods and returning checkpoint info plus loadedModules.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "path"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "path": { "type": "string" },
-                    "checkpoint": {
-                        "anyOf": [
-                            { "type": "integer", "minimum": 0 },
-                            { "type": "string" }
-                        ],
-                        "description": "Checkpoint index, bookmark label, or 'latest'"
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive multi-token AND search across types/methods/docs"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Max query matches (default 12)"
                     }
                 }
             }
         },
         {
-            "name": "tape_info",
-            "description": "Inspect a .rtape file and list all checkpoints, dirty-page counts, compressed sizes, source backends, loaded modules, and Phase 2 time-travel timeline summary if present.",
+            "name": "execute",
+            "description": "Run JS in persistent QuickJS+ARM64 emulator session. Globals: Emu, Trace, fs, require, hex, S (persistent state), $last (raw last return), cwd. Supports single expr, multi-stmt return, and async/await. Large results truncate to $last; crashes auto-attach lastCrash().",
             "inputSchema": {
                 "type": "object",
-                "required": ["path"],
                 "properties": {
-                    "path": { "type": "string" }
-                }
-            }
-        }
-    ]);
-    let extra = json!([
-        {
-            "name": "tt_record_start",
-            "description": "Start Phase 2 deterministic Time-Travel recording on a Unicorn emulator (captures periodic delta keyframes, real-clock reads, host sysroot files, and external JNI callbacks).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "keyframeInterval": { "type": "integer", "minimum": 0, "description": "Auto-keyframe interval in instructions (default 100000)" },
-                    "maxInsns": { "type": "integer", "minimum": 0, "description": "Optional max instructions cap (0 = unlimited)" },
-                    "captureJni": { "type": "boolean", "description": "Capture external JNI callbacks for offline JS-free replay (default true)" }
-                }
-            }
-        },
-        {
-            "name": "tt_record_stop",
-            "description": "Stop Time-Travel recording and write the complete .rtape file (keyframes + CHUNK_EVENT_LOG) to disk.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId", "path"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "path": { "type": "string", "description": "Destination .rtape file path" },
-                    "bookmark": { "type": "string", "description": "Optional final bookmark label before stopping" }
-                }
-            }
-        },
-        {
-            "name": "tt_open",
-            "description": "Open a recorded Time-Travel .rtape file for offline instruction-exact seeking, reverse stepping, and reverse memory watchpoint hunting.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": { "type": "string" }
-                }
-            }
-        },
-        {
-            "name": "tt_seek",
-            "description": "Seek a Time-Travel session to an exact instruction index, named bookmark, or relative step delta (negative = step back, positive = step forward), returning stop info and registers.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["ttId"],
-                "properties": {
-                    "ttId": { "type": "integer" },
-                    "insn": { "type": "integer", "minimum": 0 },
-                    "bookmark": { "type": "string" },
-                    "delta": { "type": "integer", "description": "Relative instruction step (e.g. -1 to reverse-stepi)" }
-                }
-            }
-        },
-        {
-            "name": "tt_reverse_watch",
-            "description": "Reverse-search backward from current instruction to the exact ARM64 instruction that last wrote/read [addr, addr+len), jump directly there, and return hit location + registers + pre-instruction memory hex preview (capped at 256B).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["ttId", "addr"],
-                "properties": {
-                    "ttId": { "type": "integer" },
-                    "addr": { "description": "Guest memory address (integer or '0x...' hex string)" },
-                    "len": { "type": "integer", "minimum": 1, "description": "Byte length to watch (default 1)" },
-                    "kind": { "type": "string", "enum": ["write", "read", "access"], "description": "Watchpoint kind (default write)" }
-                }
-            }
-        },
-        {
-            "name": "tt_mem_read",
-            "description": "Read guest memory at the current instruction position of an open Time-Travel session (returns hex & ASCII dump, max 65536 bytes).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["ttId", "addr"],
-                "properties": {
-                    "ttId": { "type": "integer" },
-                    "addr": { "description": "Guest memory address (integer or '0x...' hex string)" },
-                    "len": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Bytes to read (default 64)" }
-                }
-            }
-        },
-        {
-            "name": "tt_close",
-            "description": "Close an open Time-Travel player session and release its Unicorn instance, keyframe cache, and micro-snapshot ring.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["ttId"],
-                "properties": {
-                    "ttId": { "type": "integer" }
-                }
-            }
-        },
-        {
-            "name": "trace_taint",
-            "description": "Offline byte-granular ARM64 taint tracking (forward) or causal backward slicing (backward) on trace.idx + trace.ext, crossing HLE memcpy/memmove/memset and immune to stack-frame / VM regfile address reuse.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "mode": { "type": "string", "enum": ["forward", "backward"], "description": "Analysis direction (default backward)" },
-                    "addr": { "description": "Seed/target memory address (integer or '0x...' hex string)" },
-                    "len": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Memory byte length (default 8)" },
-                    "reg": { "type": "string", "description": "Seed/target register name (e.g. 'x0', 'w8', 'v0', 'q1')" },
-                    "atIdx": { "type": "integer", "minimum": 0, "description": "Anchor instruction index (start for forward, observation point for backward)" },
-                    "startIdx": { "type": "integer", "minimum": 0, "description": "Alias of atIdx for forward mode" },
-                    "fromIdx": { "type": "integer", "minimum": 0, "description": "Optional backward slice lower bound index (inclusive)" },
-                    "stopAtPcs": { "type": "array", "items": {}, "description": "Optional PC list where backward slicing stops and promotes boundary state to origins" },
-                    "stopMem": { "type": "array", "items": { "type": "object", "required": ["addr"], "properties": { "addr": {}, "len": { "type": "integer", "minimum": 1, "maximum": 65536 } } }, "description": "Optional memory ranges [{addr, len}] pinned as origins when read during backward slicing" },
-                    "maxInsns": { "type": "integer", "minimum": 0, "description": "Optional max instructions to scan (0 = all)" },
-                    "maxSteps": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Max propagation steps returned (default 200)" },
-                    "trackMemIndex": { "type": "boolean", "description": "Track indexed load register dependencies such as S-Box lookups (default true)" },
-                    "trackSp": { "type": "boolean", "description": "Track stack pointer SP arithmetic (default false)" }
-                }
-            }
-        },
-        {
-            "name": "trace_query",
-            "description": "Offline omniscient memory/value query over trace.idx + trace.ext (including HLE memcpy/memset/malloc/free events). Query either by written value+width or by address history.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string" },
-                    "extPath": { "type": "string" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "value": { "description": "Find all writes producing this value (integer or '0x...' hex)" },
-                    "width": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Value match byte width (1..8)" },
-                    "align": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Alias of width (1..8)" },
-                    "addr": { "description": "Find read/write/HLE history touching [addr, addr+len)" },
-                    "len": { "type": "integer", "minimum": 1, "description": "Byte length for addr query (default 1)" },
-                    "minSeq": { "type": "integer", "minimum": 0, "description": "Optional lower seq bound" },
-                    "maxSeq": { "type": "integer", "minimum": 0, "description": "Optional upper seq bound" },
-                    "at": { "type": "integer", "minimum": 0, "description": "Upper seq bound (alias of maxSeq)" },
-                    "writesOnly": { "type": "boolean", "description": "For addr query, return only writes & HLE mutations" },
-                    "kind": { "type": "string", "enum": ["r", "w", "rw"], "description": "For addr query, filter by reads ('r'), writes ('w'), or both ('rw')" },
-                    "includeHle": { "type": "boolean", "description": "For addr query, include HLE events (default true)" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Max hits returned (default 100)" }
-                }
-            }
-        },
-        {
-            "name": "trace_diff",
-            "description": "Differential comparison between two offline traces (a.idx vs b.idx, .rtrace archives, or multi-thread trace directories), reporting common prefix length, first control-flow/data divergence, or (when targetAddr is set) per-byte buffer diff with automatic backward taint linkage.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPathA", "idxPathB"],
-                "properties": {
-                    "idxPathA": { "type": "string" },
-                    "idxPathB": { "type": "string" },
-                    "extPathA": { "type": "string" },
-                    "extPathB": { "type": "string" },
-                    "tidA": { "type": "integer", "minimum": 0, "description": "Optional thread ID for trace A (multi-thread trace directory or .rtrace v2 archive)" },
-                    "tidB": { "type": "integer", "minimum": 0, "description": "Optional thread ID for trace B (multi-thread trace directory or .rtrace v2 archive)" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Max diff entries returned (default 64)" },
-                    "targetAddr": { "description": "Optional buffer address for dual-run diff + automatic backward taint linkage" },
-                    "len": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Buffer length when targetAddr is set (default 16)" },
-                    "maxInsns": { "type": "integer", "minimum": 0, "description": "Optional max instructions for backward taint linkage (0 = all)" }
-                }
-            }
-        },
-        {
-            "name": "trace_vm_analyze",
-            "description": "Offline custom-VM & OLLVM reverse-engineering analyzer on trace.idx + trace.ext: auto-detects dispatch loops (BR/BLR), jump tables, bytecode PC registers, handler distribution (vm_opmap), per-handler consumed bytecode lengths, optional bitfield instruction-word decoding, and symbolic VM regfile diffs (auto-handling base-register relocation).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "dispatcherPc": { "description": "Optional explicit dispatcher PC (integer or '0x...' hex); omitted = auto-detect" },
-                    "bcReg": { "type": "string", "description": "Optional bytecode PC register (e.g. 'x23'); omitted = auto-detect" },
-                    "bcDeref": { "type": "boolean", "description": "If true, treat [bcReg] memory as the bytecode PC pointer" },
-                    "bcPtrAddr": { "description": "Optional fixed memory address holding the bytecode PC pointer" },
-                    "baseReg": { "type": "string", "description": "Optional VM regfile base register (e.g. 'x25') to emit symbolic R[n] diffs and track base relocation" },
-                    "regCount": { "type": "integer", "minimum": 1, "maximum": 256, "description": "Number of virtual registers (default 32)" },
-                    "regSize": { "type": "integer", "enum": [4, 8], "description": "Virtual register byte width (4 or 8, default 8)" },
-                    "layout": { "type": "string", "description": "Optional instruction-word bitfield spec '<op_lsb>:<op_width>[,<f0_lsb>[:<f0_width>],...]', e.g. '6:6,12:5,17:5,22:5,27:5'" },
-                    "minHandlers": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Min unique handler targets for dispatcher detection (default 3)" },
-                    "minDispatches": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "Min dispatch hits for dispatcher detection (default 4)" },
-                    "minIdx": { "type": "integer", "minimum": 0, "description": "Optional lower instruction index bound (inclusive)" },
-                    "maxIdx": { "type": "integer", "minimum": 0, "description": "Optional upper instruction index bound (inclusive)" },
-                    "maxInsns": { "type": "integer", "minimum": 0, "description": "Max native instructions to scan (0 = all)" },
-                    "maxSteps": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Max VM steps returned in report (default 200)" },
-                    "baseAddr": { "description": "Optional module base address for +0x... offsets in summaryText" }
-                }
-            }
-        },
-        {
-            "name": "trace_decompile",
-            "description": "Dynamic taint slice -> single-path Bit-Vector SSA symbolic lifting -> algebraic/rotate/MBA deobfuscation -> self-verified compilable pseudo-C (and optional QF_BV / QF_UFBV SMT-LIB2 export). Zero path explosion, zero external solver dependency.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "addr": { "description": "Target output memory address (integer or '0x...' hex string; mutually exclusive with reg)" },
-                    "len": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Output memory width in bytes (1/2/4/8 scalar return; 3/5/6/7 and 9..64 exact-length uint8_t *out buffer; default 4)" },
-                    "reg": { "type": "string", "description": "Target output register (e.g. 'x0', 'w0'; mutually exclusive with addr)" },
-                    "atIdx": { "type": "integer", "minimum": 0, "description": "Observation instruction index (default last instruction)" },
-                    "fromIdx": { "type": "integer", "minimum": 0, "description": "Optional slice lower bound index (inclusive) to isolate a single loop round or phase" },
-                    "stopAtPcs": { "type": "array", "items": {}, "description": "Optional PC list where slicing stops and promotes boundary state to symbolic inputs" },
-                    "stopMem": { "type": "array", "items": { "type": "object", "required": ["addr"], "properties": { "addr": {}, "len": { "type": "integer", "minimum": 1, "maximum": 65536 } } }, "description": "Optional memory ranges [{addr, len}] pinned as symbolic inputs when read" },
-                    "foldRodata": { "type": "boolean", "description": "Fold memory never written in the trace (e.g. .rodata / VM bytecode) into constants (default false)" },
-                    "maxInsns": { "type": "integer", "minimum": 0, "description": "Max instructions to scan backward (0 = all)" },
-                    "maxSteps": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "Max taint slice steps (default 4096)" },
-                    "functionName": { "type": "string", "description": "Generated C function name (default 'decompiled_slice')" },
-                    "simplify": { "type": "boolean", "description": "Enable algebraic, rotate, and MBA deobfuscation passes (default true)" },
-                    "emitSmt2": { "type": "boolean", "description": "Also emit standard QF_BV / QF_UFBV SMT-LIB2 for external Z3/Bitwuzla inversion (default false)" },
-                    "trackMemIndex": { "type": "boolean", "description": "Track indexed table/S-Box lookups (default true)" },
-                    "trackSp": { "type": "boolean", "description": "Track SP arithmetic (default false)" }
-                }
-            }
-        },
-        {
-            "name": "trace_mem",
-            "description": "Reconstruct a memory buffer [addr, addr+len) at a specific sequence number (or trace end) from offline trace.idx + trace.ext write & HLE history.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath", "addr"],
-                "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "addr": { "description": "Start memory address (integer or '0x...' hex string)" },
-                    "len": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Byte length to reconstruct (default 64, max 65536)" },
-                    "atSeq": { "type": "integer", "minimum": 0, "description": "Optional upper sequence number (default end of trace)" },
-                    "at": { "type": "integer", "minimum": 0, "description": "Alias of atSeq" }
-                }
-            }
-        },
-        {
-            "name": "trace_strings",
-            "description": "Replay offline trace .ext memory & HLE events to automatically extract all printable ASCII / UTF-8 / optional UTF-16LE strings with first/last seq, instruction PC (module+offset), and buffer address.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx, .rtrace archive, or multi-thread trace directory" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "base": { "description": "Optional fallback module base address" },
-                    "elfPaths": { "type": "array", "maxItems": 16, "items": { "type": "string" }, "description": "Optional ELF symbol files ('path' or 'path@0xbase')" },
-                    "minLen": { "type": "integer", "minimum": 2, "maximum": 64, "description": "Minimum string length (default 4)" },
-                    "maxLen": { "type": "integer", "minimum": 2, "maximum": 4096, "description": "Maximum string length (default 512)" },
-                    "minSeq": { "type": "integer", "minimum": 0 },
-                    "maxSeq": { "type": "integer", "minimum": 0 },
-                    "onlyWrites": { "type": "boolean" },
-                    "onlyReads": { "type": "boolean" },
-                    "includeHle": { "type": "boolean" },
-                    "utf16": { "type": "boolean", "description": "Also scan UTF-16LE strings (default false)" },
-                    "finalOnly": { "type": "boolean", "description": "Only scan final memory state (plus pre-free heap buffers), skipping overwrite churn (default false)" },
-                    "dedupAddr": { "type": "boolean", "description": "Deduplicate overlapping writes by address, keeping only the latest state per memory range (default false)" },
-                    "filter": { "type": "string", "description": "Case-insensitive substring filter" },
-                    "sort": { "type": "string", "enum": ["seq", "hits", "len"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
-                }
-            }
-        },
-        {
-            "name": "trace_funcs",
-            "description": "Identify traced ARM64 functions (BL/BLR/prologues), resolve ELF .dynsym/.symtab symbols, recognize JNIEnv vtable & HLE external calls, and cross-link crypto algorithm tags.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["idxPath"],
-                "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx, .rtrace archive, or multi-thread trace directory" },
-                    "extPath": { "type": "string", "description": "Optional trace.ext path" },
-                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
-                    "base": { "description": "Optional fallback module base address" },
-                    "elfPaths": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Optional ELF symbol files ('path' or 'path@0xbase')" },
-                    "minSeq": { "type": "integer", "minimum": 0 },
-                    "maxSeq": { "type": "integer", "minimum": 0 },
-                    "minCalls": { "type": "integer", "minimum": 1, "maximum": 1000000 },
-                    "minInsns": { "type": "integer", "minimum": 0 },
-                    "sort": { "type": "string", "enum": ["insns", "calls", "seq", "addr"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
-                }
-            }
-        },
-        {
-            "name": "emu_asm",
-            "description": "Assemble ARM64 instructions using built-in lightweight assembler `good64` (returns hex bytes & bad64 verification disassembly; set patch=true with emuId+addr to patch guest memory and flush cache).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["source"],
-                "properties": {
-                    "source": { "type": "string", "description": "ARM64 assembly source (supports ';' or newline separation, local labels, mov imm64 expansion, and .word/.quad directives)" },
-                    "addr": { "description": "Base PC / target patch address (integer or '0x...' hex, default 0)" },
-                    "pc": { "description": "Alias of addr" },
-                    "patch": { "type": "boolean", "description": "If true, write assembled bytes into emuId at addr and flush instruction cache" },
-                    "emuId": { "type": "integer", "description": "Target emulator ID (required when patch=true)" }
-                }
-            }
-        }
-    ]);
-    let extra_clock = json!([
-        {
-            "name": "emu_set_time",
-            "description": "Configure nanosecond-precision virtual clock on an emulator instance (set exact unixNs/unixMs/unixSecs/sec+nsec, advance by advanceNs, control per-read clockStepNs including 0 for frozen exact ns, set bootNs/realtimeOffsetNs, or toggle useRealClock).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "unixNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Exact Unix timestamp in nanoseconds (decimal string or integer; disables useRealClock)" },
-                    "unixMs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Unix timestamp in milliseconds (string or integer; disables useRealClock)" },
-                    "unixSecs": { "type": "number", "description": "Unix timestamp in seconds (disables useRealClock)" },
-                    "sec": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Exact timespec tv_sec (paired with nsec)" },
-                    "nsec": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Exact timespec tv_nsec (0..999999999)" },
-                    "advanceNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Fast-forward virtual clock by exact delta nanoseconds (string or integer)" },
-                    "clockStepNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Deterministic increment per guest clock read in nanoseconds (0 = frozen, 1 = +1ns, default 1000000)" },
-                    "bootNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Virtual boot timestamp in nanoseconds (controls sysinfo uptime & SystemClock.elapsedRealtimeNanos)" },
-                    "bootTimeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Alias of bootNs" },
-                    "realtimeOffsetNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Signed nanosecond offset for CLOCK_REALTIME relative to monotonic clock" },
-                    "useRealClock": { "type": "boolean", "description": "Toggle host real-time nanosecond clock" }
-                }
-            }
-        },
-        {
-            "name": "emu_get_time",
-            "description": "Non-destructively read the current nanosecond clock state of an emulator instance (unixNs, realtimeNs, unixSecs, subsecNanos, clockStepNs, bootNs, uptimeNs, realtimeOffsetNs, useRealClock).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" }
-                }
-            }
-        }
-    ]);
-    let extra_wave3 = json!([
-        {
-            "name": "tt_trace_slice",
-            "description": "Extract an on-demand binary trace slice [startInsn, endInsn) from a recorded Time-Travel .rtape file (by open ttId or direct path) without disturbing the interactive ttId cursor; supports fast/reg_delta/full levels, optional NEON/SIMD+NZCV tracking, per-thread output directories, PC allowRanges filtering, and direct .rtrace v1/v2 archive packing.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["startInsn", "endInsn"],
-                "properties": {
-                    "ttId": { "type": "integer", "description": "Open Time-Travel session ID (mutually exclusive with path; does not disturb ttId cursor)" },
-                    "path": { "type": "string", "description": "Direct path to a recorded .rtape file (mutually exclusive with ttId)" },
-                    "startInsn": { "type": "integer", "minimum": 0, "description": "Inclusive slice start instruction index" },
-                    "endInsn": { "type": "integer", "minimum": 0, "description": "Exclusive slice end instruction index (>= startInsn)" },
-                    "level": { "type": "string", "enum": ["fast", "reg_delta", "full"], "default": "full", "description": "Trace detail level (default 'full')" },
-                    "traceSimd": { "type": "boolean", "default": false, "description": "Capture NEON/SIMD (Q0..=Q31) and NZCV deltas in .ext (default false)" },
-                    "perThread": { "type": "boolean", "default": false, "description": "Emit per-thread traces (threads.json + tid_<tid>.idx/.ext) instead of a single merged stream (default false)" },
-                    "outDir": { "type": "string", "description": "Optional output directory (defaults to an auto-created directory under system temp dir)" },
-                    "outRtrace": { "type": "string", "description": "Optional destination .rtrace archive path (packs v1 for single-thread or v2 for perThread)" },
-                    "allowRanges": {
-                        "type": "array",
-                        "items": {
-                            "type": "array",
-                            "minItems": 2,
-                            "maxItems": 2
-                        },
-                        "description": "Optional PC filter ranges [[start, end], ...] (integers or '0x...' hex strings)"
+                    "code": {
+                        "type": "string",
+                        "description": "JS expression, statement block (use return), or async/await code"
+                    },
+                    "reset": {
+                        "type": "boolean",
+                        "description": "Reset JS session, emulators & S before running code"
+                    },
+                    "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Per-call emulator timeout in ms (default 30000, 0=unlimited)"
+                    },
+                    "maxOutputChars": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 200000,
+                        "description": "Max serialized result chars before truncating to $last (default 12000)"
                     }
                 }
             }
-        },
-        {
-            "name": "trace_threads",
-            "description": "List available threads in a per-thread trace directory (threads.json), a .rtrace v2/v1 archive, or a raw .idx trace file.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Path to a per-thread trace directory, .rtrace archive, or raw .idx file (required unless idxPath is provided)" },
-                    "idxPath": { "type": "string", "description": "Alias of path" }
-                }
-            }
-        },
-        {
-            "name": "emu_run_threads",
-            "description": "Drive the cooperative pthread scheduler on an emulator instance until all worker threads complete or timeoutMs elapses, returning { emuId, slices }.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["emuId"],
-                "properties": {
-                    "emuId": { "type": "integer" },
-                    "timeoutMs": { "type": "integer", "minimum": 0, "default": 5000, "description": "Maximum wall-clock scheduling budget in milliseconds (default 5000)" }
-                }
-            }
         }
-    ]);
-    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_tape.as_array()) {
-        arr.extend(more.iter().cloned());
-    }
-    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra.as_array()) {
-        arr.extend(more.iter().cloned());
-    }
-    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_clock.as_array()) {
-        arr.extend(more.iter().cloned());
-    }
-    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_wave3.as_array()) {
-        arr.extend(more.iter().cloned());
-    }
-    tools
+    ])
 }
 
 /// Streamable HTTP MCP 服务端句柄（基于 `tokio` + `axum`，`POST /mcp`）
@@ -3702,6 +1844,7 @@ pub fn start_mcp_http_server(
     base_dir: &Path,
     init_script: Option<&Path>,
 ) -> Result<McpHttpHandle> {
+    use anyhow::anyhow;
     use axum::body::Bytes;
     use axum::extract::State;
     use axum::http::{header, HeaderValue, StatusCode};
@@ -3831,218 +1974,258 @@ pub fn start_mcp_http_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BackendWithData;
-    use crate::{AndroidEmulator, CpuBackend, RecordConfig};
-    use unicorn_engine::unicorn_const::Prot;
 
-    fn make_unit_rtape(tape_path: &Path) {
-        let mut emu = AndroidEmulator::builder().build().expect("build emu");
-        let code_base = 0x4000_0000u64;
-        {
-            let mut mem = std::mem::replace(
-                &mut emu.cpu_mut().get_data_mut().mem,
-                crate::memory::MemoryManager::new(0, 0),
-            );
-            mem.map_labeled(
-                emu.cpu_mut(),
-                code_base,
-                0x1000,
-                Prot::READ | Prot::EXEC,
-                "[test:code]",
-                0,
-            )
-            .unwrap();
-            emu.cpu_mut().get_data_mut().mem = mem;
-        }
-        let code = crate::good64::assemble("mov x0, #42\nadd x0, x0, #1\nret", code_base).unwrap();
-        emu.cpu_mut().mem_write(code_base, &code).unwrap();
-        emu.start_time_travel_record(RecordConfig {
-            keyframe_interval: 16,
-            max_insns: 0,
-            capture_jni: false,
-        })
-        .unwrap();
-        assert_eq!(emu.call_address(code_base, &[]).unwrap(), 43);
-        emu.stop_time_travel_record(tape_path).unwrap();
-    }
-
-    fn call_mcp_tool(server: &mut McpServer, name: &str, args: Value) -> Result<Value> {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": name,
-                "arguments": args
-            }
-        });
-        let raw = server
-            .handle_message(&req.to_string())
-            .expect("response expected");
-        let resp: Value = serde_json::from_str(&raw)?;
-        if let Some(err) = resp.get("error") {
-            return Err(anyhow!("mcp error: {err}"));
-        }
-        let result = &resp["result"];
-        let text = result["content"][0]["text"]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing text content: {resp}"))?;
-        if result["isError"].as_bool() == Some(true) {
-            return Err(anyhow!("tool error: {text}"));
-        }
-        Ok(serde_json::from_str(text)?)
+    #[test]
+    fn test_code_mode_schema_compact_and_two_tools_only() {
+        let tools = tool_definitions();
+        let arr = tools.as_array().expect("tools array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], "search_api");
+        assert_eq!(arr[1]["name"], "execute");
+        let bytes = tools.to_string().len();
+        assert!(
+            (1000..=1900).contains(&bytes),
+            "expected compact schema ~1.2-1.8 KB, got {bytes} bytes"
+        );
     }
 
     #[test]
-    fn test_mcp_tt_open_cwd_and_slice_temp_guard() {
-        // 1. TempDirGuard drop vs disarm & unique creator
-        let d1 = create_unique_mcp_slice_dir().unwrap();
-        let d2 = create_unique_mcp_slice_dir().unwrap();
-        assert_ne!(d1, d2);
-        assert!(d1.is_dir());
-        assert!(d2.is_dir());
-        {
-            let _g1 = TempDirGuard::new(d1.clone());
-            let mut g2 = TempDirGuard::new(d2.clone());
-            g2.disarm();
+    fn test_api_index_covers_all_topics_and_queries() {
+        let idx = api_index();
+        assert!(
+            idx.blocks.len() >= 50,
+            "expected >=50 parsed TS blocks, got {}",
+            idx.blocks.len()
+        );
+        for &topic in VALID_TOPICS {
+            let rendered = idx.render_topic(topic);
+            assert!(
+                !rendered.trim().is_empty(),
+                "topic `{topic}` rendered empty"
+            );
+            if topic != "overview" && topic != "recipes" {
+                assert!(
+                    rendered.len() > 150,
+                    "topic `{topic}` unexpectedly tiny: {rendered}"
+                );
+            }
         }
-        assert!(!d1.exists(), "armed guard must remove temp dir on drop");
-        assert!(d2.is_dir(), "disarmed guard must preserve dir");
-        let _ = fs::remove_dir_all(&d2);
+        let q1 = idx.search("decompile rodata", None, 12);
+        assert!(q1.contains("foldRodata"), "expected foldRodata hit: {q1}");
+        let q2 = idx.search("jni hookfield", None, 12);
+        assert!(q2.contains("hookField"), "expected hookField hit: {q2}");
+        let q3 = idx.search("nonexistent_xyz_token_12345", None, 12);
+        assert!(q3.contains("(0 matches)"), "expected 0 matches: {q3}");
 
-        // 2. tt_open relative path resolution against --cwd & escape rejection
-        let base_dir = std::env::temp_dir().join(format!(
-            "runidbg_mcp_unit_cwd_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+        for block in &idx.blocks {
+            assert!(
+                VALID_TOPICS
+                    .iter()
+                    .any(|&t| ApiIndex::block_matches_topic(&block.name, t)),
+                "TS block `{}` is not mapped to any search_api topic",
+                block.name
+            );
+        }
+
+        // Verify all newly added JS APIs (4 parity groups + main per-thread/SIMD/traceSlice) are indexed
+        let asm_doc = idx.render_topic("asm");
+        assert!(asm_doc.contains("disasm("), "asm topic missing disasm: {asm_doc}");
+        assert!(asm_doc.contains("interface DisasmInstruction"), "asm topic missing DisasmInstruction");
+        let trace_doc = idx.render_topic("trace");
+        for sym in [
+            "dump(",
+            "searchVal(",
+            "searchAscii(",
+            "searchBytes(",
+            "calltree(",
+            "cryptoScan(",
+            "listThreads(",
+            "packThreadDir(",
+            "simdDeltas(",
+            "nzcvDelta(",
+            "setSimd(",
+            "openThread(",
+            "interface ThreadTraceSummary",
+        ] {
+            assert!(trace_doc.contains(sym), "trace topic missing `{sym}`");
+        }
+        let tt_doc = idx.render_topic("timetravel");
+        for sym in ["traceSlice(", "interface TimeTravelTraceSliceOptions", "interface ThreadTraceSummary"] {
+            assert!(tt_doc.contains(sym), "timetravel topic missing `{sym}`");
+        }
+        assert!(idx.search("disasm", None, 12).contains("Emu"));
+        assert!(idx.search("trace calltree", None, 12).contains("calltree("));
+        assert!(idx.search("trace cryptoscan", None, 12).contains("cryptoScan("));
+        assert!(idx.search("trace searchascii", None, 12).contains("searchAscii("));
+        assert!(idx.search("trace searchbytes", None, 12).contains("searchBytes("));
+        assert!(idx.search("trace searchval", None, 12).contains("searchVal("));
+        assert!(idx.search("trace dump", None, 12).contains("dump("));
+        assert!(idx.search("tt.traceSlice", None, 12).contains("traceSlice("));
+        assert!(idx.search("Trace.listThreads", None, 12).contains("listThreads("));
+        assert!(idx.search("tr.simdDeltas", None, 12).contains("simdDeltas("));
+        assert!(idx.search("tr.nzcvDelta", None, 12).contains("nzcvDelta("));
+        assert!(idx.search("runThreads", None, 12).contains("runThreads("));
+
+        // Dotted queries (including nested namespace paths like emu.mem.disasm / tr.cryptoScan)
+        let q_dot_emu = idx.search("Emu.disasm", None, 12);
+        assert!(q_dot_emu.contains("## Emu") && q_dot_emu.contains("disasm("), "{q_dot_emu}");
+        let q_dot_trace = idx.search("Trace.diff", None, 12);
+        assert!(q_dot_trace.contains("## Trace") && q_dot_trace.contains("diff("), "{q_dot_trace}");
+        let q_dot_mem = idx.search("mem.disasm", None, 12);
+        assert!(q_dot_mem.contains("MemNamespace") && q_dot_mem.contains("disasm("), "{q_dot_mem}");
+        let q_dot_emu_mem = idx.search("emu.mem.disasm", None, 12);
+        assert!(q_dot_emu_mem.contains("MemNamespace") && q_dot_emu_mem.contains("disasm("), "{q_dot_emu_mem}");
+        let q_dot_jni = idx.search("jni.hookField", None, 12);
+        assert!(q_dot_jni.contains("JniNamespace") && q_dot_jni.contains("hookField("), "{q_dot_jni}");
+        let q_dot_tr = idx.search("tr.cryptoScan", None, 12);
+        assert!(q_dot_tr.contains("TraceReaderHandle") && q_dot_tr.contains("cryptoScan("), "{q_dot_tr}");
+    }
+
+    #[test]
+    fn test_truncate_utf8_chars_safety() {
+        let s = "你好世界🌍abc";
+        let (p, full, trunc) = truncate_utf8_chars(s, 5);
+        assert!(trunc);
+        assert_eq!(full, 8);
+        assert_eq!(p, "你好世界🌍");
+
+        let (p2, full2, trunc2) = truncate_utf8_chars(s, 8);
+        assert!(!trunc2);
+        assert_eq!(full2, 8);
+        assert_eq!(p2, s);
+    }
+
+    #[test]
+    fn test_execute_core_semantics_and_edge_cases() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "runidbg_mcp_unit_{}",
+            std::process::id()
         ));
-        fs::create_dir_all(&base_dir).unwrap();
-        let _base_guard = TempDirGuard::new(base_dir.clone());
-        let canon_base = fs::canonicalize(&base_dir).unwrap();
-        let sub_dir = base_dir.join("tapes");
-        fs::create_dir_all(&sub_dir).unwrap();
-        let tape_path = sub_dir.join("unit.rtape");
-        make_unit_rtape(&tape_path);
+        let _ = fs::create_dir_all(&dir);
+        let _dir_guard = TempDirGuard(dir.clone());
+        let init_js = dir.join("init.js");
+        fs::write(&init_js, "S.initMarker = 'loaded'; console.log('init-log');").unwrap();
 
-        let mut server = McpServer::new(&base_dir, None).expect("McpServer::new");
+        let mut srv = McpServer::new(&dir, Some(&init_js)).expect("McpServer::new");
 
-        let opened = call_mcp_tool(
-            &mut server,
-            "tt_open",
-            json!({ "path": "tapes/unit.rtape" }),
-        )
-        .expect("tt_open relative to --cwd");
-        let tt_id = opened["ttId"].as_u64().expect("ttId");
-        let total_insns = opened["totalInsns"].as_u64().unwrap();
-        assert_eq!(
-            server.tt_paths.get(&tt_id).cloned(),
-            Some(fs::canonicalize(&tape_path).unwrap())
-        );
-
-        assert!(
-            call_mcp_tool(
-                &mut server,
-                "tt_open",
-                json!({ "path": "../definitely_outside.rtape" })
+        let call = |s: &mut McpServer, id: u64, name: &str, arguments: Value| -> (bool, String) {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string();
+            let raw = s.handle_message(&req).expect("resp");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            (
+                v["result"]["isError"].as_bool().unwrap(),
+                v["result"]["content"][0]["text"].as_str().unwrap().to_string(),
             )
-            .is_err()
-        );
+        };
 
-        // 3. tt_trace_slice temp-dir cleanup when outDir is omitted
-        let slice_root = std::env::temp_dir().join("runidbg_mcp_slices");
-        let before: std::collections::HashSet<_> = fs::read_dir(&slice_root)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|x| x.file_name()))
-            .collect();
+        // 1. Single expression with trailing `;`, object literal, persistent S & cwd
+        let (is_err, txt) = call(&mut srv, 1, "execute", json!({ "code": "{ a: 1, m: S.initMarker, hasCwd: typeof cwd === 'string' && cwd.length > 0 };" }));
+        assert!(!is_err, "{txt}");
+        let p: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(p["ok"], true);
+        assert_eq!(p["result"]["a"], 1);
+        assert_eq!(p["result"]["m"], "loaded");
+        assert_eq!(p["result"]["hasCwd"], true);
+        assert_eq!(p["logs"], json!([]));
 
-        // outDir omitted + outRtrace provided (single-thread)
-        let st_rtrace = canon_base.join("packed_st.rtrace");
-        let st_res = call_mcp_tool(
-            &mut server,
-            "tt_trace_slice",
+        // 2. Multi-statement + async/await + BigInt + Uint8Array + Error + Circular + DAG
+        let (is_err, txt) = call(
+            &mut srv,
+            2,
+            "execute",
             json!({
-                "ttId": tt_id,
-                "startInsn": 0,
-                "endInsn": total_insns,
-                "outRtrace": "packed_st.rtrace"
+                "code": r#"
+                    console.log("step-async");
+                    const v = await Promise.resolve(99n);
+                    const shared = { k: 7 };
+                    const cyc = { name: "node" };
+                    cyc.self = cyc;
+                    return {
+                        big: v,
+                        bytes: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+                        err: new TypeError("sample-err"),
+                        dag: [shared, shared],
+                        cyc
+                    };
+                "#
             }),
-        )
-        .expect("single-thread slice to outRtrace");
-        assert!(st_res["outDir"].is_null());
-        assert!(st_res["idxPath"].is_null());
-        assert!(st_res["extPath"].is_null());
-        assert_eq!(
-            st_res["rtracePath"].as_str(),
-            Some(st_rtrace.to_string_lossy().as_ref())
         );
-        assert!(st_rtrace.is_file());
+        assert!(!is_err, "{txt}");
+        let p: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(p["result"]["big"], "99");
+        assert_eq!(p["result"]["bytes"]["__type"], "bytes");
+        assert_eq!(p["result"]["bytes"]["hex"], "deadbeef");
+        assert_eq!(p["result"]["bytes"]["length"], 4);
+        assert_eq!(p["result"]["err"]["__type"], "error");
+        assert_eq!(p["result"]["err"]["name"], "TypeError");
+        assert_eq!(p["result"]["err"]["message"], "sample-err");
+        assert_eq!(p["result"]["dag"], json!([{ "k": 7 }, { "k": 7 }]));
+        assert_eq!(p["result"]["cyc"]["self"], "[Circular]");
+        assert_eq!(p["logs"], json!(["[log] step-async"]));
 
-        // outDir omitted + outRtrace provided (perThread: true)
-        let pt_rtrace = canon_base.join("packed_pt.rtrace");
-        let pt_res = call_mcp_tool(
-            &mut server,
-            "tt_trace_slice",
+        // 3. Truncation with multi-byte UTF-8 and $last preservation
+        let (is_err, txt) = call(
+            &mut srv,
+            3,
+            "execute",
             json!({
-                "ttId": tt_id,
-                "startInsn": 0,
-                "endInsn": total_insns,
-                "perThread": true,
-                "outRtrace": "packed_pt.rtrace"
+                "code": "Array.from({ length: 120 }, (_, i) => ({ idx: i, text: '你好世界🌍_' + i }))",
+                "maxOutputChars": 500
             }),
-        )
-        .expect("per-thread slice to outRtrace");
-        assert!(pt_res["outDir"].is_null());
-        assert!(pt_res["idxPath"].is_null());
-        assert!(pt_res["extPath"].is_null());
-        assert_eq!(
-            pt_res["rtracePath"].as_str(),
-            Some(pt_rtrace.to_string_lossy().as_ref())
         );
-        for t in pt_res["threads"].as_array().expect("threads") {
-            assert!(t["idxPath"].is_null());
-            assert!(t["extPath"].is_null());
-        }
-        assert!(pt_rtrace.is_file());
+        assert!(!is_err, "{txt}");
+        let p: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(p["ok"], true);
+        assert_eq!(p["truncated"], true);
+        assert!(p["fullChars"].as_u64().unwrap() > 500);
+        assert_eq!(p["preview"].as_str().unwrap().chars().count(), 500);
+        assert_eq!(p["lastSummary"]["type"], "array");
+        assert_eq!(p["lastSummary"]["length"], 120);
+        assert!(p["hint"].as_str().unwrap().contains("$last"));
 
-        // Error case with outDir omitted must clean up its temp dir
-        assert!(
-            call_mcp_tool(
-                &mut server,
-                "tt_trace_slice",
-                json!({
-                    "path": base_dir.join("missing.rtape").to_string_lossy(),
-                    "startInsn": 0,
-                    "endInsn": 1
-                })
-            )
-            .is_err()
+        let (is_err, txt) = call(&mut srv, 4, "execute", json!({ "code": "$last[119].idx" }));
+        assert!(!is_err, "{txt}");
+        let p: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(p["result"], 119);
+
+        // 4. Reset without code re-runs init_script and clears S/$last
+        let (is_err, _) = call(&mut srv, 5, "execute", json!({ "code": "S.temp = 123;" }));
+        assert!(!is_err);
+        let (is_err, txt) = call(&mut srv, 6, "execute", json!({ "reset": true }));
+        assert!(!is_err, "{txt}");
+        let p: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(p["ok"], true);
+        assert_eq!(p["reset"], true);
+        let (is_err, txt) = call(&mut srv, 7, "execute", json!({ "code": "({ init: S.initMarker, temp: S.temp ?? null, last: $last ?? null })" }));
+        assert!(!is_err, "{txt}");
+        let p: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(p["result"], json!({ "init": "loaded", "temp": null, "last": null }));
+
+        // 5. Async rejection preserves logs and returns structured error
+        let (is_err, txt) = call(
+            &mut srv,
+            8,
+            "execute",
+            json!({ "code": "console.warn('about-to-fail'); await Promise.reject(new Error('async-boom'));" }),
         );
+        assert!(is_err, "{txt}");
+        let p: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(p["ok"], false);
+        assert!(p["error"].as_str().unwrap().contains("async-boom"));
+        assert_eq!(p["logs"], json!(["[warn] about-to-fail"]));
 
-        let after: std::collections::HashSet<_> = fs::read_dir(&slice_root)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|x| x.file_name()))
-            .collect();
-        let leaked: Vec<_> = after.difference(&before).collect();
-        assert!(leaked.is_empty(), "temp slice dirs leaked: {leaked:?}");
-
-        // outDir omitted + outRtrace omitted: disarmed on success, dir preserved for caller
-        let keep_res = call_mcp_tool(
-            &mut server,
-            "tt_trace_slice",
-            json!({
-                "ttId": tt_id,
-                "startInsn": 0,
-                "endInsn": total_insns
-            }),
-        )
-        .expect("slice without outDir or outRtrace");
-        let kept_dir = PathBuf::from(keep_res["outDir"].as_str().expect("kept outDir"));
-        assert!(kept_dir.is_dir());
-        assert!(keep_res["idxPath"].is_string());
-        assert!(keep_res["rtracePath"].is_null());
-        let _ = fs::remove_dir_all(&kept_dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -623,59 +623,52 @@ fn test_mcp_trace_taint_query_diff() {
     let _ = record_sample(0x5566_7788, &idx_b, &ext_b);
 
     let mut server = McpServer::new(idx_a.parent().unwrap(), None).expect("mcp server");
-    let call_tool = |srv: &mut McpServer, id: u64, name: &str, args: Value| -> Value {
+    let exec_js = |srv: &mut McpServer, id: u64, code: String| -> Value {
         let msg = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
-            "params": { "name": name, "arguments": args }
+            "params": { "name": "execute", "arguments": { "code": code } }
         })
         .to_string();
         let raw = srv.handle_message(&msg).expect("resp");
         let v: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["result"]["isError"], false, "tool {name} error: {v}");
+        assert_eq!(v["result"]["isError"], false, "execute error: {v}");
         let txt = v["result"]["content"][0]["text"].as_str().unwrap();
-        serde_json::from_str(txt).unwrap()
+        let env: Value = serde_json::from_str(txt).unwrap();
+        assert_eq!(env["ok"], true, "execute envelope not ok: {env}");
+        env["result"].clone()
     };
 
-    // 1. trace_taint backward
-    let bwd = call_tool(
+    let idx_a_lit = serde_json::to_string(&idx_a.to_string_lossy()).unwrap();
+    let idx_b_lit = serde_json::to_string(&idx_b.to_string_lossy()).unwrap();
+
+    // 1. taintBackward via Code Mode `execute`
+    let bwd = exec_js(
         &mut server,
         1,
-        "trace_taint",
-        json!({
-            "idxPath": idx_a.to_string_lossy(),
-            "mode": "backward",
-            "addr": format!("0x{out_addr:x}"),
-            "len": 8
-        }),
+        format!(
+            "S.tr = Trace.open({idx_a_lit}); return S.tr.taintBackward({{ addr: 0x{out_addr:x}, len: 8 }});"
+        ),
     );
     assert_eq!(bwd["mode"], "backward");
     assert_eq!(bwd["taintedMemRanges"][0]["addr"], in_addr);
 
-    // 2. trace_query by written value (0x11223344 + 1 = 0x11223345)
-    let qry = call_tool(
+    // 2. query by written value (0x11223344 + 1 = 0x11223345) via Code Mode `execute`
+    let hits = exec_js(
         &mut server,
         2,
-        "trace_query",
-        json!({
-            "idxPath": idx_a.to_string_lossy(),
-            "value": "0x11223345",
-            "width": 4
-        }),
+        "const h = S.tr.query({ value: '0x11223345', width: 4 }); S.tr.close(); return h;".to_string(),
     );
-    assert!(qry["count"].as_u64().unwrap() >= 1);
-    assert_eq!(qry["hits"][0]["addr"], out_addr);
+    let hits_arr = hits.as_array().unwrap();
+    assert!(!hits_arr.is_empty());
+    assert_eq!(hits_arr[0]["addr"], out_addr);
 
-    // 3. trace_diff
-    let diff = call_tool(
+    // 3. Trace.diff via Code Mode `execute`
+    let diff = exec_js(
         &mut server,
         3,
-        "trace_diff",
-        json!({
-            "idxPathA": idx_a.to_string_lossy(),
-            "idxPathB": idx_b.to_string_lossy()
-        }),
+        format!("Trace.diff({idx_a_lit}, {idx_b_lit})"),
     );
     assert!(diff["firstDataDivergenceIdx"].is_number());
     assert!(!diff["diffs"].as_array().unwrap().is_empty());

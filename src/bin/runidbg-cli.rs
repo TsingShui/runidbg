@@ -247,7 +247,7 @@ fn print_usage() {
            runidbg-cli serve <script.js> [--listen 127.0.0.1:8080] [--workers 1|auto]         启动异步 HTTP/JSON-RPC 2.0 服务\n\
                      [--max-queue 1024] [--timeout-ms 30000] [--max-insns 0]\n\
                      [--allow-reload] [--allow-eval] [-- <args...>]\n\
-           runidbg-cli mcp [--script <init.js>] [--cwd <dir>] [--http 127.0.0.1:8090]         启动 MCP 服务端 (stdio / HTTP)\n\
+           runidbg-cli mcp [--script <init.js>] [--cwd <dir>] [--http 127.0.0.1:8090]         启动 Code Mode MCP 服务端 (search_api + execute, stdio / HTTP)\n\
            runidbg-cli debug <lib.so> <symbol|0xaddr> [--listen 127.0.0.1:1234] [--pkg PKG]   启动 GDB RSP 远程调试服务端（仅 Unicorn）\n\
            runidbg-cli debug --tape <file.rtape> [--checkpoint <idx|label>] [sym|0xaddr]      从 .rtape 磁带启动 GDB RSP（含二期 EVENT_LOG 时自动开启 rs/rc/watch 时间旅行调试）\n\
            runidbg-cli tape info <file.rtape>                                                 查看 .rtape 磁带检查点、时间轴事件与压缩统计\n\
@@ -429,6 +429,16 @@ fn mcp_command(args: &[String]) -> Result<()> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "用法: runidbg-cli mcp [--script <init.js>] [--cwd <dir>] [--http 127.0.0.1:8090]\n\
+                     启动 Code Mode MCP 服务端（仅暴露 `search_api` 与 `execute` 两个工具，支持 stdio 与 Streamable HTTP POST /mcp）。\n\
+                       --script <init.js>       启动及 reset 时预加载的 QuickJS 初始化脚本\n\
+                       --cwd <dir>              设置 MCP 工作目录（暴露为 JS 全局 `cwd`，并作为 `require()` 基准目录）\n\
+                       --http <host:port>       以 Streamable HTTP (POST /mcp) 模式监听，省略则使用 stdio"
+                );
+                return Ok(());
+            }
             "--script" if i + 1 < args.len() => {
                 init_script = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -454,7 +464,7 @@ fn mcp_command(args: &[String]) -> Result<()> {
                 init_script.as_deref(),
             )?;
             eprintln!(
-                "[runidbg-mcp] Streamable HTTP 已监听 http://{}/mcp",
+                "[runidbg-mcp] Code Mode (search_api + execute) Streamable HTTP 已监听 http://{}/mcp",
                 handle.local_addr()
             );
             handle.wait();

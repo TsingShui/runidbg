@@ -531,25 +531,29 @@ fn test_js_online_vm_watch_regfile_and_offline_vm_analyze_and_mcp() {
     assert_eq!(v["capEv0Step"], 4);
     assert_eq!(v["unmappedSurvived"], true);
 
-    // 2. 测试 MCP 工具 trace_vm_analyze（正常路径 + 负向校验）
+    // 2. 测试 MCP Code Mode `execute` 调用 Trace.open().vmAnalyze（正常路径 + 负向校验）
     let mut server = McpServer::new(&tmp, None).expect("mcp server");
+    let idx_lit = serde_json::to_string(&idx_path.to_string_lossy()).unwrap();
     let req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "trace_vm_analyze",
+            "name": "execute",
             "arguments": {
-                "idxPath": idx_path.to_string_lossy(),
-                "baseReg": "x25",
-                "layout": "6:6,12,17,22,27"
+                "code": format!(
+                    "const tr = Trace.open({idx_lit}); const rep = tr.vmAnalyze({{ baseReg: 'x25', layout: '6:6,12,17,22,27' }}); tr.close(); return rep;"
+                )
             }
         }
     });
     let resp_str = server.handle_message(&req.to_string()).expect("mcp response");
     let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
-    let payload: serde_json::Value =
+    assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp_str}");
+    let envelope: serde_json::Value =
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["ok"], true);
+    let payload = &envelope["result"];
     assert_eq!(payload["totalVmSteps"], 10);
     assert_eq!(payload["detectedBcReg"], "X23");
     assert_eq!(payload["handlers"].as_array().unwrap().len(), 4);
@@ -560,16 +564,20 @@ fn test_js_online_vm_watch_regfile_and_offline_vm_analyze_and_mcp() {
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "trace_vm_analyze",
+            "name": "execute",
             "arguments": {
-                "idxPath": idx_path.to_string_lossy(),
-                "bcDeref": true
+                "code": format!(
+                    "const tr = Trace.open({idx_lit}); try {{ return tr.vmAnalyze({{ bcDeref: true }}); }} finally {{ tr.close(); }}"
+                )
             }
         }
     });
     let bad_resp_str = server.handle_message(&bad_mcp.to_string()).expect("bad mcp response");
     let bad_resp: serde_json::Value = serde_json::from_str(&bad_resp_str).unwrap();
     assert_eq!(bad_resp["result"]["isError"], true);
+    let bad_env: serde_json::Value =
+        serde_json::from_str(bad_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_env["ok"], false);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

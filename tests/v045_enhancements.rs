@@ -1095,7 +1095,7 @@ int main(void) {{
         "RegDelta 单文件 trace 绝不可误报 missing_ext_warning"
     );
 
-    // 5. MCP `trace_mem` + `trace_diff(targetAddr)` + `trace_decompile(fromIdx/foldRodata)`
+    // 5. MCP Code Mode `execute`: `tr.reconstructMem` + `tr.missingExtWarning`
     #[cfg(all(feature = "js", feature = "mcp"))]
     {
         use runidbg_arm64_emu_tracer::script::mcp::McpServer;
@@ -1103,23 +1103,28 @@ int main(void) {{
         use std::path::Path;
 
         let mut srv = McpServer::new(Path::new("."), None).unwrap();
+        let idx_lit = serde_json::to_string(&res_rbw.idx_path.to_string_lossy()).unwrap();
         let req_mem = json!({
             "jsonrpc": "2.0",
             "id": 101,
             "method": "tools/call",
             "params": {
-                "name": "trace_mem",
+                "name": "execute",
                 "arguments": {
-                    "idxPath": res_rbw.idx_path.to_string_lossy(),
-                    "addr": format!("0x{:x}", res_rbw.out_buf),
-                    "len": 8
+                    "code": format!(
+                        "const tr = Trace.open({idx_lit}); const m = tr.reconstructMem('0x{:x}', 8); const warn = tr.missingExtWarning; tr.close(); return {{ knownBytes: m.knownBytes, missingExtWarning: warn, hex: m.hex }};",
+                        res_rbw.out_buf
+                    )
                 }
             }
         });
         let resp: serde_json::Value =
             serde_json::from_str(&srv.handle_message(&req_mem.to_string()).unwrap()).unwrap();
-        let payload: serde_json::Value =
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let envelope: serde_json::Value =
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["ok"], true);
+        let payload = &envelope["result"];
         assert_eq!(payload["knownBytes"], 8);
         assert_eq!(payload["missingExtWarning"], false);
         assert_eq!(payload["hex"], "8170605040302010");

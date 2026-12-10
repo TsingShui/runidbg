@@ -342,28 +342,30 @@ fn test_slice_decompile_js_and_mcp_end_to_end() {
     let js_res = session.eval_json_string(&js).unwrap();
     assert!(js_res.contains(&format!("0x{actual_out:x}")));
 
-    // 2. MCP `trace_decompile`
+    // 2. MCP Code Mode `execute` 调用 `Trace.open(...).taintToC(...)`
     let mut srv = McpServer::new(Path::new("."), None).unwrap();
+    let idx_lit = serde_json::to_string(&idx_path.to_string_lossy()).unwrap();
+    let ext_lit = serde_json::to_string(&ext_path.to_string_lossy()).unwrap();
     let req = json!({
         "jsonrpc": "2.0",
         "id": 42,
         "method": "tools/call",
         "params": {
-            "name": "trace_decompile",
+            "name": "execute",
             "arguments": {
-                "idxPath": idx_path.to_string_lossy(),
-                "extPath": ext_path.to_string_lossy(),
-                "addr": format!("0x{out_buf:x}"),
-                "len": 4,
-                "functionName": "mcp_slice_fn",
-                "emitSmt2": true
+                "code": format!(
+                    "const tr = Trace.open({idx_lit}, {ext_lit}); const rep = tr.taintToC({{ addr: '0x{out_buf:x}', len: 4, functionName: 'mcp_slice_fn', emitSmt2: true }}); tr.close(); return rep;"
+                )
             }
         }
     });
     let resp: serde_json::Value =
         serde_json::from_str(&srv.handle_message(&req.to_string()).unwrap()).unwrap();
-    let payload: serde_json::Value =
+    assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp}");
+    let envelope: serde_json::Value =
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["ok"], true);
+    let payload = &envelope["result"];
     assert_eq!(payload["verified"], true);
     assert!(payload["cCode"].as_str().unwrap().contains("mcp_slice_fn"));
     assert!(payload["smt2"].as_str().unwrap().contains("QF_BV"));
