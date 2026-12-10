@@ -119,15 +119,16 @@ Native 代码再怎么混淆，干实事就必须穿过**外部边界**（libc /
 - **十万级大 Trace**：`strings` 定性 → `search --ascii/--val` 看周期性命中步长与汇总容器 → 只精读 1 轮迭代。
 - **绕过 `.plt` 的 `blr x8` / 内联 `svc #0`**：当 `PLT=[]` 但仍有系统字符串时，直接过滤 `dump | grep -E "blr |svc "`，对照 `objdump -R` 还原 GOT 目标符号。
 
-### 7. `.rtape` 时间旅行、在线精准观测与真机混合抓包
-- **跨后端 `.rtape` 接力 + 反向调试**：初始化极慢时，先用 `dynarmic` / `hypervisor` 快进并 `saveTape("init.rtape", "after_init")`，再切回 `unicorn` 加载并录制时间旅行磁带；随后可用 `tt.seekBookmark` / `tt.findPrevWrite` 编程回溯，或用 `runidbg-cli debug --tape sign_tt.rtape` 挂 GDB RSP（支持 `rs` / `rc` / `watch` / `rwatch` / `awatch` / `monitor seek`）。
+### 7. `.rtape` v3 时间旅行、按需 `trace_slice`、多线程 Trace 与在线精准观测
+- **跨后端 `.rtape` v3 接力 + 块级录制/重放 + 按需 `trace_slice`**：初始化极慢时，先用 `dynarmic` / `hypervisor` 快进并 `saveTape("init.rtape", "after_init")`（扁平 `.rtape` v3 完整保留多线程 `ThreadManager` 状态与同步原语），再切回 `unicorn` 以 `UC_HOOK_BLOCK` 块级加速录制时间旅行磁带；随后可用 `tt.seekBookmark` / `tt.findPrevWrite` 编程回溯、用 `runidbg-cli tape slice sign_tt.rtape --start <s> --end <e> --level full --simd --out slice.rtrace`（或 JS `tt.traceSlice` / MCP `tt_trace_slice`）只对目标热点窗口按需提取比特级精准 Trace 切片，或用 `runidbg-cli debug --tape sign_tt.rtape` 挂 GDB RSP（支持 `rs` / `rc` / `watch` / `rwatch` / `awatch` / `monitor seek`）。
+- **每线程独立 Trace 与 `.rtrace` v2 归档**：针对多线程 `.so`，开启 `perThread: true`（`ThreadTracePool` + `SharedCodeCache`）为每个线程独立写出 `tid_<tid>.idx/.ext` 与 `threads.json`，打包为单文件 `.rtrace` v2 后直接用 `runidbg-cli threads` 列出线程并在任意离线命令传 `--tid <tid>`（`diff` 传 `--tid-a`/`--tid-b`）单独分析；需要分析 NEON/AES 向量或条件分支时开启 `traceSimd: true`（`--simd`）记录 `Q0..Q31` 与 `NZCV` 增量（关闭时零开销）。
 - **Rust 侧零开销过滤 & 窗口化录制**：
   - `emu.hook.mem(range, { write: true, value, size, pcRange, bigInt: true }, cb)` 在 Rust 侧过滤，命中才进 JS；
   - `emu.trace.start({ paused: true })` 配合 `emu.hook.attach` 内重入 `emu.trace.resume()/pause()`，只录目标函数窗口；
   - `good64` 现场汇编热修补（`emu.mem.patchAsm` / `nop` / `inlineJump`）跳过反调试或强制分支；
   - `emu.diag.enable()` + `emu.diag.generatePatchJs()` 自动生成缺环境补丁脚手架。
 - **真机进程内混合 Trace（`runidbg-zygisk`）**：遇到强依赖真机 Binder / TEE / Keystore / EGL / 深层 ART 回调、离线补环境成本过高的样本，直接用 `runidbg-zygisk` 在真机上通过 Unicorn 零拷贝运行目标 `.so` 并对系统调用/JNI 透传真机执行，流式导出 `.rtrace` 后无缝衔接上述全部离线分析流程。
-- **编程化全知查询与动静联动**：QuickJS `Trace.open()`（`findWrites`/`findMem`/`hleEvents`/`reconstructMem`/`taintForward`/`taintBackward`/`taintToC`/`vmAnalyze`）、`runidbg-cli ui` 嵌入式 Web 界面、`export-ida` / `export-bn` 覆盖率脚本、`runidbg-cli mcp`（41 个 AI 逆向工具）。
+- **编程化全知查询与动静联动**：QuickJS `Trace.open(path, { tid })`（`findWrites`/`findMem`/`hleEvents`/`reconstructMem`/`simdDeltas`/`nzcvDelta`/`taintForward`/`taintBackward`/`taintToC`/`vmAnalyze`）、`export-ida` / `export-bn` 覆盖率脚本、`runidbg-cli mcp`（46 个 AI 逆向工具）。
 
 ---
 
@@ -138,7 +139,8 @@ CLI=/path/to/runidbg-cli
 T=/path/to/target.rtrace
 E=/path/to/target.so
 
-# 1. 宏观测绘
+# 1. 宏观测绘 & 多线程枚举（离线命令均可加 --tid <tid> 选择线程）
+$CLI threads  $T --json
 $CLI funcs    $T --elf $E --top 30
 $CLI strings  $T --min-len 4 --limit 50
 $CLI calltree $T --elf $E --max-depth 4 --min-insns 1000
@@ -159,9 +161,9 @@ $CLI vm $T --seq-range <s0>..<s1> --dispatcher <pc> --bc-reg x23 --base-reg x25 
 # 5. 双跑差分 & 污点联动
 $CLI diff run_a.rtrace run_b.rtrace --target-addr 0x50006850 --len 32 --limit 50
 
-# 6. 局部精读 / 内存快照 / 可视化 / 时间旅行
-$CLI dump  $T --elf $E --skip <seq-15> --limit 40
-$CLI mem   $T --addr <hex> --len 64 --at <seq> --hexdump
-$CLI ui    $T --open
-$CLI debug --tape sign_tt.rtape --listen 127.0.0.1:1234
+# 6. 局部精读 / 内存快照 / TTD 按需切片 / GDB 时间旅行
+$CLI dump       $T --elf $E --skip <seq-15> --limit 40
+$CLI mem        $T --addr <hex> --len 64 --at <seq> --hexdump
+$CLI tape slice sign_tt.rtape --start 1000 --end 5000 --level full --simd --out slice.rtrace
+$CLI debug      --tape sign_tt.rtape --listen 127.0.0.1:1234
 ```

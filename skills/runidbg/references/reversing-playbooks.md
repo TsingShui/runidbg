@@ -79,3 +79,22 @@ Never start by manually reversing dozens of static VM handlers. Follow this exac
 Dynamic traces never hit 100% of dormant code paths. Use confirmed runtime findings as keys to sweep the entire binary offline in seconds:
 1. **Batch-decrypt `.rodata`**: once `dump` reveals a runtime string cipher (e.g., `ROR32(word ^ 0xdeadbeef, 23)`), run a 10-line Python sliding scan across `.rodata` to recover hundreds of invisible strings (OEM probes, dormant header names, embedded WASM/runtime markers).
 2. **Fingerprint `.text`**: scan `.text` opcodes for every call to the discovered VMP interpreter (`bl <vmp_entry>`), inline `SVC` wrapper (`bl <svc_stub>`), raw `svc #0` (`0xd4000001`), distributed VM jump (`br Xn`), and `.init_array` factory registrations to map the entire binary's dormant attack/telemetry surface without manual static reversing.
+
+---
+
+## Playbook 5: Multi-Million-Insn Runs & Multi-Threaded `.so` Slicing
+
+When full-run `level: "full"` tracing would produce multi-GB traces or when the target spawns worker pthreads:
+1. **Fast-forward init + block-accelerated TTD + on-demand `tape slice`**:
+   - Boot heavy `.init_array` / `JNI_OnLoad` on `dynarmic` or `hypervisor`, `saveTape("init.rtape", "after_init")` (flat `.rtape` v3 persists full `ThreadManager` & POSIX sync state), and relay to `unicorn` for `UC_HOOK_BLOCK` TTD recording (`sign_tt.rtape`).
+   - Find the exact target write with `tt.findPrevWrite(outAddr, len)` (or MCP `tt_reverse_watch`), then extract a bit-exact `full` (+ optional `--simd`) slice only around `[writer.insn - 5000, writer.insn + 100)`:
+     ```bash
+     runidbg-cli tape slice sign_tt.rtape --start 180000 --end 190000 --level full --simd --out hot.rtrace
+     ```
+2. **Isolate worker threads cleanly (`.rtrace` v2)**:
+   - Drive cooperative worker threads with `emu.runThreads(5000)` (or MCP `emu_run_threads`), capture with `perThread: true` (`dir: "./mt_trace"`), pack into `.rtrace` v2 (`runidbg-cli pack ./mt_trace --out mt.rtrace`), and inspect each thread independently:
+     ```bash
+     runidbg-cli threads mt.rtrace --json
+     runidbg-cli funcs   mt.rtrace --tid 4097 --elf ./libtarget.so
+     runidbg-cli taint   mt.rtrace --tid 4097 --mode backward --addr 0x50006470 --len 16
+     ```

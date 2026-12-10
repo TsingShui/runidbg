@@ -2,6 +2,46 @@
 
 All notable changes to `runidbg` and `runidbg-zygisk` are documented in this file.
 
+## [v0.6.3] - 2026-04-20
+
+### Multi-Layer Tracer & Time-Travel Performance (`src/tracer/*`, `src/timetravel/*`)
+- **Layer 1 — Unicorn Trace Hot-Path Optimization**:
+  - Added a 65,536-entry direct-mapped ARM64 opcode + sound GPR/SIMD/NZCV write-mask cache (`InsnCacheEntry`).
+  - Replaced heap-allocating register reads with zero-alloc `uc_reg_read` (single-destination fast path) and stack-buffered `uc_reg_read_batch` incremental sampling.
+  - Narrowed and merged `UC_HOOK_CODE` allow-ranges (`merge_allow_ranges_for_unicorn`) and switched memory hooks to the `MEM_READ_AFTER | MEM_WRITE` fast path.
+- **Layer 2A — `TraceLevel::Fast` via `UC_HOOK_BLOCK`**:
+  - Accelerated `TraceLevel::Fast` using `UC_HOOK_BLOCK`, a 16,384-slot direct-mapped block cache (`FastBlockEntry`), a contiguous 524,288-entry opcode slab, and a pending-block commit/truncation protocol for exact truncation on exceptions or early stops.
+- **Layer 2B — Per-Thread Tracing (`ThreadTracePool`) & `.rtrace` v2 Multi-Thread Archives**:
+  - Added `ThreadTracePool` with a pool-level `SharedCodeCache`, supporting both `InMemory` and `Directory` (`threads.json` + `tid_<tid>.idx/.ext`) modes with O(1) active tracer swap on thread switches.
+  - Added backward-compatible `.rtrace` v2 multi-thread archive format (`TraceArchive::pack_thread_dir`, JS `Trace.packThreadDir` / `Trace.listThreads` / `Trace.open(path, { tid })`, CLI `runidbg-cli threads`, `--tid` / `--tid-a` / `--tid-b`, `pack`/`unpack`).
+- **Layer 2C — TTD Block-Accelerated Recording/Replay & On-Demand `trace_slice`**:
+  - Upgraded Time-Travel recording and fast-forward replay to `UC_HOOK_BLOCK` block stepping.
+  - Added on-demand bit-exact `trace_slice` extraction over arbitrary `[startInsn, endInsn)` windows (single-thread and per-thread) across Rust (`TimeTravelPlayer::trace_slice_*`), QuickJS (`tt.traceSlice`), CLI (`runidbg-cli tape slice`), and MCP (`tt_trace_slice`).
+- **Optional NEON/SIMD (`Q0..Q31`) & `NZCV` Tracing + Offline `DecodedInsnCache`**:
+  - Added opt-in `traceSimd` (`emu.set_trace_simd` / `emu.trace.setSimd` / `--simd`) recording `ExtKind::SimdRegDelta` and `ExtKind::NzcvDelta` into `.ext` with zero overhead when disabled, plus JS `tr.simdDeltas()` / `tr.nzcvDelta()`.
+  - Added a 16,384-slot direct-mapped `DecodedInsnCache` in `TraceReader` / `analysis` accelerating offline `dump`, `funcs`, `taint`, and `vm` hot loops.
+
+### Cooperative Multi-Threading, POSIX Sync, Flat `.rtape` v3 & Hardware Watchdogs
+- **Always-On Cooperative `ThreadManager` (`src/os/task.rs`, `src/os/syscall.rs`, `src/loader/trampoline/hle_sync.rs`)**:
+  - Removed the legacy threading compatibility layer; `ThreadManager` is always enabled with per-thread 1 MiB stack, 64 KiB TLS, `errno`, logical TID, and `pthread_key` isolation (running non-null `pthread_key_create` destructors on worker exit), plus `emu.runThreads(timeoutMs)` / Rust `emu.run_threads` / MCP `emu_run_threads`.
+  - Implemented cooperative `SYS_futex` (`WAIT`, `WAIT_BITSET`, `WAKE`, `WAKE_BITSET`, `REQUEUE`, `CMP_REQUEUE`), `SYS_sched_yield`, and `SYS_nanosleep`.
+  - Implemented full POSIX synchronization HLEs: `pthread_mutexattr_*` (`NORMAL`/`RECURSIVE`/`ERRORCHECK`), `pthread_mutex_*`, `pthread_condattr_*`, `pthread_cond_*` (including `timedwait`/`timedwait_monotonic`), `pthread_rwlock_*`, `sem_*` (including `sem_timedwait`), and `pthread_barrier_*`.
+- **Flat `.rtape` v3 Format (`src/tape.rs`)**:
+  - Upgraded `.rtape` to flat `TAPE_VERSION = 3`, persisting full `ThreadManager` state (worker contexts, stacks, TLS, and sync primitives) alongside memory pages, HLE data symbols, and boot clock for cross-backend relay and TTD.
+- **Hardware Backend Watchdog Preemption (`src/backend/{kvm,hypervisor}_backend.rs`)**:
+  - Added reusable `KvmWatchdog` (Linux KVM) and `HvWatchdog` (macOS Hypervisor.framework) timeout preemption threads so guest infinite loops reliably honor `timeoutMs`.
+
+### Core Runtime, Clocks, MCP 46 Tools & Codebase Cleanup
+- **Nanosecond Virtual Clocks & Byte-Exact Stock C zlib 1.4 HLE**:
+  - Added exact nanosecond virtual clock APIs (`timeNs`, `clockStepNs`, `bootTimeNs`, `realtimeOffsetNs`, `emu.vfs.setTimeNanos`/`getTimeNanos`/`timeInfo`/`advanceTimeNanos`, MCP `emu_set_time`/`emu_get_time`) and statically linked byte-exact stock C zlib 1.4 (`src/loader/stock_zlib.rs`).
+  - Added built-in Android Bionic `_ctype_` data symbol (`STT_OBJECT`) and desktop single-instruction JNI stub recognition in offline `funcs`.
+- **MCP Server Expanded to 46 Tools (`src/script/mcp.rs`)**:
+  - Added `tt_trace_slice`, `trace_threads`, `emu_run_threads`, `emu_set_time`, and `emu_get_time`; added optional `tid` across offline `trace_*` tools (`tidA`/`tidB` on `trace_diff`) and `output`/`dir`/`perThread`/`traceSimd` on `emu_trace_call`.
+- **Architecture Modularization & Cleanup**:
+  - Removed the embedded browser UI and legacy desktop GUI/FFI layers; fixed Linux `libatomic` and Dynarmic `lib64` linking.
+  - Modularized `src/tracer/{engine,reader,decompile}/`, `src/loader/trampoline/`, `src/timetravel/`, and `src/script/bridge/`.
+  - Streamlined test suite to focused E2E tests (`cargo test` for fast checks; `cargo test -- --ignored` for heavy real-`.so` benchmarks).
+
 ## [v0.6.2] - 2026-12-08
 
 ### On-Device Frida Integration — Dual Mode (Scheme A & Scheme B, Closes #4)
@@ -26,7 +66,7 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - **Built-in libc Data Symbols & `STT_OBJECT` RW Fallback (No More Executable Trampoline Dereference)**:
   - Added a dedicated RW HLE data region (`HLE_DATA_BASE = 0x1020_0000`, `[emu:hle_data]`) pre-populated with Android-realistic `environ`/`__environ`/`_environ` (`char*[]` + `NULL`), `__sF` (3×152B `FILE` synced with `stdio_streams`), `stdin`/`stdout`/`stderr`, `__stack_chk_guard`, `optind`/`opterr`/`optopt`/`optarg`/`optreset`, `tzname`/`timezone`/`daylight`, and `__progname` — exposed to ELF relocations, `dlsym()`, and raw-byte `getenv()`.
   - Unimplemented `STT_OBJECT`/`STT_COMMON` relocations now allocate RW zeroed memory (sized by `max(st_size, addend + 64)`) with a `WARN` instead of filling executable `RET`/`SVC` trampoline addresses; cross-module reuse checks requested size growth and logs a `WARN`.
-  - Added backward-compatible `.rtape` trailing extension chunks `"HLED"` (`0x484C_4544`, persisting HLE data symbol metadata with full bounds & VMA page verification plus lazy re-init for legacy `.rtape` on `dlsym()`/`getenv()`) and `"BCLK"` (`0x4243_4C4B`, persisting `boot_clock_ns` for deterministic Time-Travel `sysinfo().uptime`).
+  - Added `.rtape` persistence for HLE data symbol metadata and `boot_clock_ns` for deterministic Time-Travel `sysinfo().uptime` (unified into the flat `.rtape` v3 format in `v0.6.3`).
 - **Anti-Tamper Syscalls & libc HLE (`faccessat` / `faccessat2` / `sysinfo` / `getppid` / `getenv`)**:
   - Implemented `SYS_faccessat` (48), `SYS_faccessat2` (439), `SYS_sysinfo` (179, LP64 AArch64 112B `struct sysinfo` with realistic relative `uptime` and `tt_bus`-recorded clock reads), plus libc HLE `faccessat`, `sysinfo`, `getppid`, `getenv`, and `syscall(48|439|173|179)`.
   - Fixed `VirtualFs::set_use_real_clock(true -> false)` and `restore_tape_state` boot-clock anchoring so `time(NULL) - sysinfo.uptime` always stays realistic.
@@ -45,7 +85,7 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
   - Upgraded JS `emu.jni.registeredNatives()` to include resolved `{ module, offset }` alongside `{ className, name, sig, fnPtr }`.
 
 ### AI Agent Skill Package (`skills/runidbg/`)
-- Added modular [`skills/runidbg/`](./skills/runidbg/SKILL.md) skill package compatible with `npx skills add tiwe0/runidbg`, Antigravity, Claude Code, Codex, and Cursor (`SKILL.md` + `references/{cli-reference,js-emulation,zygisk-ondevice,reversing-playbooks}.md`).
+- Added modular [`skills/runidbg/`](./skills/runidbg/SKILL.md) skill package compatible with `npx skills add TsingShui/runidbg`, Antigravity, Claude Code, Codex, and Cursor (`SKILL.md` + `references/{cli-reference,js-emulation,zygisk-ondevice,reversing-playbooks}.md`).
 
 ## [v0.6.0] - 2026-12-02
 

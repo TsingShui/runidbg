@@ -1,6 +1,6 @@
 # runidbg v0.6.3 Offline CLI & MCP Reference
 
-All offline subcommands read both raw `<trace.idx|.trace>` (+ sibling `.ext` / `.modules`) and single-file compressed `.rtrace` archives transparently. Most analysis subcommands support `--json` for scriptable / AI-agent pipelines.
+All offline subcommands transparently read raw `<trace.idx|.trace>` (+ sibling `.ext` / `.modules`), single-file compressed `.rtrace` v1/v2 archives, and per-thread trace directories (`threads.json` + `tid_<tid>.idx/.ext`). Pass `--tid <tid>` (`--tid-a`/`--tid-b` on `diff`) to select a specific thread. Most analysis subcommands support `--json` for scriptable / AI-agent pipelines.
 
 Global flags (must precede the subcommand):
 ```bash
@@ -9,11 +9,14 @@ runidbg-cli [--log-level trace|debug|info|warn|error] [--log-format compact|json
 
 ---
 
-## 1. Macro Triage & Structural Discovery
+## 1. Macro Triage, Thread Listing & Structural Discovery
 
 ```bash
+# List available threads in a per-thread directory, .rtrace v2/v1 archive, or raw .idx
+runidbg-cli threads ./mt_trace.rtrace [--json]
+
 # Batch-triage a directory of traces (insns, unique PCs, ext events, inline SVCs, crypto hits, absorbed hooks)
-runidbg-cli triage ./traces/ [--elf ./libtarget.so] [--top 20] [--json]
+runidbg-cli triage ./traces/ [--tid <tid>] [--elf ./libtarget.so] [--top 20] [--json]
 
 # Detect crypto windows (AES S-Box/T-Table, SHA-256, MD5, SM3, SM4, Simon-128, RC4 256B-State, CRC32/CRC32C tables)
 # Also infers function-bounded I/O buffers (±512 insns, including HLE memcpy)
@@ -105,38 +108,44 @@ runidbg-cli batch-diff run1.trace run2.trace run3.trace --pc libtarget.so+0x1637
 
 ---
 
-## 5. Archiving, Assembler, Coverage Export, UI & GDB
+## 5. Archiving, On-Demand TTD Slice, Assembler, Coverage Export & GDB
 
 ```bash
-# Pack raw .idx/.trace + .ext + .modules into single-file compressed .rtrace
+# Pack raw .idx/.trace + .ext + .modules into .rtrace v1, or pack a per-thread directory into .rtrace v2
 runidbg-cli pack run.trace --base 0x40000000 --note "sign call" --out run.rtrace
-runidbg-cli unpack run.rtrace --info
+runidbg-cli pack ./mt_trace_dir --out mt_trace.rtrace
+runidbg-cli unpack mt_trace.rtrace --info
+
+# Inspect .rtape v3 checkpoints/timeline & extract bit-exact on-demand trace slice [start, end)
+runidbg-cli tape info sign_tt.rtape
+runidbg-cli tape slice sign_tt.rtape \
+  --start 1000 --end 5000 --level full [--simd] [--per-thread] \
+  [--range 0x40000000..0x40200000] --out slice.rtrace [--json]
 
 # Built-in zero-dependency good64 ARM64 assembler + disassembler verification
 runidbg-cli asm "paciasp; ubfx x0, x1, #4, #8; autiasp; ret" --pc 0x40001000
 
 # Export executed basic-block coverage scripts for IDA Pro / Binary Ninja (prunes OLLVM BCF dead blocks)
-runidbg-cli export-ida run.rtrace --out ida_cov.py
-runidbg-cli export-bn  run.rtrace --out bn_cov.py
+runidbg-cli export-ida run.rtrace [--tid <tid>] --out ida_cov.py
+runidbg-cli export-bn  run.rtrace [--tid <tid>] --out bn_cov.py
 
-# Embedded interactive Web UI & GDB RSP server
-runidbg-cli ui run.rtrace --listen 127.0.0.1:8088 --open
+# GDB RSP remote debugging server (Unicorn; auto-enables rs/rc/watch time-travel on recorded .rtape)
 runidbg-cli debug --tape sign_tt.rtape --checkpoint after_init --listen 127.0.0.1:1234
 ```
 
 ---
 
-## 6. MCP Server (41 Tools for Direct AI Agent Control)
+## 6. MCP Server (46 Tools for Direct AI Agent Control)
 
 Start via stdio or Streamable HTTP:
 ```bash
 runidbg-cli mcp --cwd .
 runidbg-cli mcp --http 127.0.0.1:8090 --cwd .
 ```
-Tool groups:
-- **Lifecycle & Execution**: `emu_create`, `emu_load`, `emu_jni_onload`, `emu_exports`, `emu_call`, `emu_eval_js`
-- **DEX & JNI**: `emu_load_dex`, `emu_dex_class_info`, `emu_jni_set_field`, `emu_jni_call_native`
-- **Inspection & Assembler**: `emu_regs`, `emu_mem_read`, `emu_mem_scan`, `emu_disasm`, `emu_asm`
-- **Offline Trace Analysis**: `emu_trace_call`, `trace_inspect`, `trace_strings`, `trace_funcs`, `trace_calltree`, `trace_crypto_scan`, `trace_taint`, `trace_decompile`, `trace_mem`, `trace_query`, `trace_diff`, `trace_vm_analyze`, `emu_hook_capture`
-- **`.rtape` & Time-Travel**: `emu_save_tape`, `emu_load_tape`, `emu_seek_tape`, `tape_info`, `tt_record_start`, `tt_record_stop`, `tt_open`, `tt_seek`, `tt_reverse_watch`, `tt_mem_read`, `tt_close`
-- **Diagnostics**: `emu_diag_missing`, `emu_last_crash`
+Tool groups (46 tools total):
+- **Lifecycle, Execution, Clock & Threads (9)**: `emu_create`, `emu_load`, `emu_jni_onload`, `emu_exports`, `emu_call`, `emu_eval_js`, `emu_set_time`, `emu_get_time`, `emu_run_threads`
+- **DEX & JNI (4)**: `emu_load_dex`, `emu_dex_class_info`, `emu_jni_set_field`, `emu_jni_call_native`
+- **Inspection & Assembler (5)**: `emu_regs`, `emu_mem_read`, `emu_mem_scan`, `emu_disasm`, `emu_asm`
+- **Trace, Multi-Thread & Offline Analysis (14)**: `emu_trace_call` (supports `output`/`dir`/`perThread`/`traceSimd`), `trace_threads`, `trace_inspect`, `trace_strings`, `trace_funcs`, `trace_calltree`, `trace_crypto_scan`, `trace_taint`, `trace_decompile`, `trace_mem`, `trace_query`, `trace_diff` (supports `tidA`/`tidB`), `trace_vm_analyze`, `emu_hook_capture` — all offline `trace_*` tools accept optional `tid` for per-thread directories and `.rtrace` v2 archives
+- **`.rtape` v3 & Time-Travel (12)**: `emu_save_tape`, `emu_load_tape`, `emu_seek_tape`, `tape_info`, `tt_record_start`, `tt_record_stop`, `tt_open`, `tt_seek`, `tt_reverse_watch`, `tt_mem_read`, `tt_trace_slice` (on-demand bit-exact slice by `ttId` or `path` with `level`/`traceSimd`/`perThread`/`outDir`/`outRtrace`/`allowRanges`), `tt_close`
+- **Diagnostics (2)**: `emu_diag_missing`, `emu_last_crash`

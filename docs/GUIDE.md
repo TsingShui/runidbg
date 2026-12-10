@@ -1,6 +1,6 @@
 # runidbg 组件与工具完整使用指南
 
-本文档涵盖 `runidbg` 全部 CLI 子命令、多执行后端、QuickJS 脚本 API、`good64` 零依赖 ARM64 汇编器与重定位器、设备画像（`DeviceProfile`）、零拷贝 Trace / 多模块基址自动映射 / 离线字符串扫描（`strings`）与函数识别（`funcs`）/ HLE 统一流 / 离线污点切片 / 切片反编译伪 C / 全知查询 / 内存重建 / 双跑 Diff 污点联动 / VM 专项分析、`.rtape` 时间旅行调试、异步多核 RPC 服务、MCP 41 工具、GDB RSP 远程调试、`runidbg-zygisk` 真机混合 Trace 以及 Rust 库接口。
+本文档涵盖 `runidbg` 全部 CLI 子命令、多执行后端（含 KVM / Hypervisor Watchdog 抢占）、协作式多线程与 POSIX 同步原语、QuickJS 脚本 API、`good64` 零依赖 ARM64 汇编器与重定位器、设备画像（`DeviceProfile`）、多层优化零拷贝 Trace（Layer 1 / Layer 2A `UC_HOOK_BLOCK` / Layer 2B `ThreadTracePool` / 可选 SIMD+NZCV / `.rtrace` v2 多线程归档 / 离线 `DecodedInsnCache`）、多模块基址自动映射、离线字符串扫描（`strings`）与函数识别（`funcs`）、HLE 统一流、离线污点切片、切片反编译伪 C、全知查询、内存重建、双跑 Diff 污点联动、VM 专项分析、扁平 `.rtape` v3 时间旅行与按需 `trace_slice`（Layer 2C）、异步多核 RPC 服务、MCP 46 工具、GDB RSP 远程调试、`runidbg-zygisk` 真机混合 Trace 以及 Rust 库接口。
 
 ---
 
@@ -11,32 +11,38 @@
 runidbg-cli [--log-level <trace|debug|info|warn|error>] [--log-format <compact|json>] <subcommand> ...
 ```
 
+> 说明：全部离线分析子命令均支持直接读取单文件压缩 `.rtrace`（v1 单线程 / v2 多线程）归档与多线程 Trace 目录，通过 `--tid <tid>`（`diff` 为 `--tid-a` / `--tid-b`）选择指定线程，无需手动解包。
+
 | 子命令 | 用途 | 常用示例 |
 | --- | --- | --- |
 | `run` | 运行 QuickJS 仿真脚本（支持 `--freeze-layout` 隔离宿主分配） | `runidbg-cli run --freeze-layout probe.js -- "arg1"` |
 | `serve` | 启动异步 HTTP / JSON-RPC 2.0 服务 | `runidbg-cli serve script.js --listen 0.0.0.0:8080 --workers auto --max-queue 2048 --timeout-ms 15000 --max-insns 5000000 --allow-reload` |
-| `mcp` | 启动 MCP 服务端（stdio / Streamable HTTP，41 个工具） | `runidbg-cli mcp --cwd .` 或 `runidbg-cli mcp --http 127.0.0.1:8090 --cwd .` |
+| `mcp` | 启动 MCP 服务端（stdio / Streamable HTTP，**46 个工具**） | `runidbg-cli mcp --cwd .` 或 `runidbg-cli mcp --http 127.0.0.1:8090 --cwd .` |
 | `debug` | 启动 ARM64 GDB RSP 远程调试服务端（支持 `.so` 或 `--tape` 时间旅行反向调试） | `runidbg-cli debug --tape sign_tt.rtape --listen 127.0.0.1:1234` |
-| `tape` | 查看 `.rtape` 磁带检查点、时间轴事件与压缩统计 | `runidbg-cli tape info ./sign_tt.rtape` |
+| `tape info` | 查看 `.rtape` v3 磁带检查点、时间轴事件与压缩统计 | `runidbg-cli tape info ./sign_tt.rtape` |
+| `tape slice` | 从二期 `.rtape` 时间轴按需提取比特级精准 Trace 切片（支持 `--start`/`--end`、`--level`、`--simd`、`--per-thread`、`--range`、`--out <dir\|file.rtrace>`、`--json`） | `runidbg-cli tape slice ./sign_tt.rtape --start 1000 --end 5000 --level full --simd --out slice.rtrace` |
+| `threads` | 列出多线程 Trace 目录（`threads.json`）、`.rtrace` v2/v1 归档或裸 `.idx` 中的全部可用线程 TID（支持 `--json`） | `runidbg-cli threads ./trace_v2.rtrace --json` |
 | `asm` | 使用内置 `good64` 零依赖汇编器将 ARM64 汇编编译为机器码并反汇编校验 | `runidbg-cli asm "paciasp; ubfx x0, x1, #4, #8; ret" --pc 0x40001000` |
-| `ui` | 启动内置暗黑 Web UI（Trace 分析 + `函数`/`字符串`侧栏 + `机器码`开关 + `.rtape` 时间旅行驾驶舱） | `runidbg-cli ui ./trace.rtrace --open` |
 | `init-types` | 导出 TypeScript 类型声明 `runidbg.d.ts` | `runidbg-cli init-types examples/scripts` |
-| `dump` | 离线反汇编 Trace（自动读取 `.rtrace`/`.modules` 多模块基址表显示 `libxxx.so+0xoffset`，支持 `--opcode` 输出 32 位 ARM64 机器码与 `--elf` 符号解析） | `runidbg-cli dump trace.rtrace --opcode --skip 0 --limit 50` |
-| `strings` | 离线字符串扫描（流式扫描 `.ext` 访存写/读与被覆盖瞬态字符串，支持 ASCII / UTF-8 / `--utf16`、`--min-len`、`--filter`、`--seq-range`、`--sort`、`--limit`） | `runidbg-cli strings trace.rtrace --min-len 4 --utf16 --filter "http"` |
-| `funcs` | 离线函数识别与画像（BL/BLR/BLRAA/函数序言识别、`--elf <lib.so[@base]>` ELF 符号解析、JNI 1.6 vtable 与 HLE 自动归类、密码学标签联动与入参/返回值采样） | `runidbg-cli funcs trace.rtrace --elf ./libtarget.so --limit 30` |
-| `search` / `find` | 离线检索寄存器值 / 访存地址 / PC / ASCII / 字节序列（支持 `--seq-range` / `--only-writes` / `--only-reads` / `--no-hle`） | `runidbg-cli find trace.idx --addr 0x50006470 --len 8 --seq-range 1000..50000 --only-writes` |
-| `mem` | 离线重建任意 `--at <seq>` 时刻内存区间快照（支持 `--hexdump` / `--hex` / `--out file.bin`） | `runidbg-cli mem trace.idx --addr 0x50006170 --len 576 --at 1820000` |
-| `taint` | 离线字节级前向污点传播与反向因果切片（跨 HLE `memcpy`/熵源标注，支持 `--from-seq` / `--stop-at-pc` / `--stop-mem`） | `runidbg-cli taint trace.idx --mode backward --addr 0x50006470 --len 8 --from-seq 1922597` |
-| `decompile` | `decompile` v2：动态污点切片 → 单路径符号提升（支持 `1..=64`B 多输出联合反编译 + 跨输出 CSE、`LOAD16/32/64_LE`、`UMULH`/`SMULH`/`UBFIZ`/`SBFIZ`/`REV16`、NEON 128-bit 通道与 ARMv8-CE 硬件 AES `AESE`/`AESD`/`AESMC`/`AESIMC`）→ 代数/MBA/字节重装化简 + `--fold-rodata` → 自校验精简伪 C & `QF_BV`/`QF_UFBV` SMT-LIB2 | `runidbg-cli decompile trace.rtrace --addr 0x50006470 --len 16 --from-seq 1922597 --fold-rodata --fn round_fn --smt2` |
-| `pack` | 将 `.idx` + 伴生 `.ext` 裁剪尾部零填充并 Deflate 压缩为带双层 CRC32 的单文件 `.rtrace` 归档（支持 `--base` / `--note` / `--level 0..9` / `--no-ext`；所有离线命令、UI、JS 与 MCP 均透明免解包直读 `.rtrace`） | `runidbg-cli pack trace.idx --base 0x40000000 --note "sign v2" --out trace.rtrace` |
-| `unpack` | 查看 `.rtrace` 归档头/元信息（`--info`）或安全校验 CRC32 解包还原为 `.idx` / `.ext`（支持 `--out-dir` / `--stem` / `--force`） | `runidbg-cli unpack trace.rtrace --info` 或 `runidbg-cli unpack trace.rtrace --out-dir ./out` |
-| `diff` | 双跑 Trace 差分（首次控制流/数据流分歧，或加 `--target-addr` 自动对差异字节段做反向污点联动溯源） | `runidbg-cli diff a.idx b.idx --target-addr 0x50006850 --len 32` |
-| `vm` | OLLVM / 自定义字节码 VM 专项分析（自动识别调度循环、跳转表、opmap 步长与寄存器堆差分，支持 `--seq-range`） | `runidbg-cli vm trace.idx --seq-range 1821500..1824500 --base-reg x25 --layout 6:6,12,17,22,27` |
-| `stats` | 离线热点统计（唯一 PC、Top-N 热点指令与 `BL` 目标；缺失伴生 `.ext` 时自动输出 `WARN`） | `runidbg-cli stats trace.idx --base 0x40000000 --top 20` |
-| `calltree` | 离线时间轴调用树构建与热点函数耗时统计 | `runidbg-cli calltree trace.idx --base 0x40000000 --max-depth 5 --min-insns 1000` |
-| `crypto-scan` | 离线密码学原语自动扫描（AES ARMv8-CE/S-Box / Simon-128 / TEA / RC4 / MD5 / SHA / SM3 / SM4 / ChaCha）+ 算法窗口候选 I/O 地址提取 | `runidbg-cli crypto-scan trace.idx --base 0x40000000` |
-| `export-ida` | 导出 IDA Pro 执行覆盖率高亮脚本 | `runidbg-cli export-ida trace.idx --base 0x40000000 --out ida_cov.py` |
-| `export-bn` | 导出 Binary Ninja 执行覆盖率高亮脚本 | `runidbg-cli export-bn trace.idx --base 0x40000000 --out bn_cov.py` |
+| `dump` | 离线反汇编 Trace（自动读取 `.rtrace`/`.modules` 多模块基址表显示 `libxxx.so+0xoffset`，支持 `--tid`、`--opcode`、`--seq-range`、`--elf` 与内联 `SVC #0` 解码） | `runidbg-cli dump trace.rtrace --tid 1000 --opcode --seq-range 0..50` |
+| `regs` | 重建任意 `--at <seq>` 时刻的完整执行前 `X0..X30` / `SP` / `PC` 寄存器快照（支持 `--tid` / `--elf` / `--json`） | `runidbg-cli regs trace.rtrace --at 1024 --json` |
+| `strings` | 离线字符串扫描（流式扫描 `.ext` 访存写/读与被覆盖瞬态字符串，支持 `--tid`、`--final-only`、`--dedup-addr`、`--utf16`、`--min-len`、`--filter`、`--seq-range`、`--sort`、`--limit`、`--json`） | `runidbg-cli strings trace.rtrace --min-len 4 --final-only --utf16 --filter "http"` |
+| `funcs` | 离线函数识别与画像（BL/BLR/BLRAA/函数序言识别、`--elf <lib.so[@base]>` ELF 符号解析、JNI 1.6 vtable 与 HLE 自动归类、密码学标签联动与入参/返回值采样，支持 `--tid`） | `runidbg-cli funcs trace.rtrace --elf ./libtarget.so --limit 30` |
+| `search` / `find` | 离线检索寄存器值 / 访存地址 / PC / ASCII / 字节序列（支持 `--tid` / `--seq-range` / `--only-writes` / `--only-reads` / `--no-hle`） | `runidbg-cli find trace.rtrace --addr 0x50006470 --len 8 --seq-range 1000..50000 --only-writes` |
+| `mem` | 离线重建任意 `--at <seq>` 时刻内存区间快照（支持 `--tid` / `--hexdump` / `--hex` / `--out file.bin`） | `runidbg-cli mem trace.rtrace --addr 0x50006170 --len 576 --at 1820000` |
+| `taint` | 离线字节级前向污点传播与反向因果切片（跨 HLE `memcpy`/熵源标注，支持 `--tid` / `--from-seq` / `--stop-at-pc` / `--stop-mem` / `--json`） | `runidbg-cli taint trace.rtrace --mode backward --addr 0x50006470 --len 8 --from-seq 1922597` |
+| `decompile` | `decompile` v2：动态污点切片 → 单路径符号提升（`1..=64`B 多输出联合反编译 + CSE、Known-Bits 传播、字节打包展开、`LOAD16/32/64_LE`、NEON 128-bit & ARMv8-CE 硬件 AES）→ 代数/MBA 化简 + `--fold-rodata` / `--elf` / `--verify-trace` → 自校验精简伪 C & `QF_BV`/`QF_UFBV` SMT-LIB2（支持 `--tid`） | `runidbg-cli decompile trace.rtrace --addr 0x50006470 --len 16 --from-seq 1922597 --fold-rodata --verify-trace ref.rtrace --fn round_fn --smt2` |
+| `pack` | 将单个 `.idx`（+ 伴生 `.ext`）或多线程目录（`threads.json` + `tid_<tid>.idx/.ext`）裁剪尾部零填充并 Deflate 压缩为带双层 CRC32 的单文件 `.rtrace` v1/v2 归档（支持 `--base` / `--note` / `--level 0..9` / `--no-ext`） | `runidbg-cli pack ./mt_trace_dir --out trace_v2.rtrace` |
+| `unpack` | 查看 `.rtrace` v1/v2 归档头/线程 TOC/元信息（`--info`）或校验 CRC32 解包还原为 `.idx` / `.ext` 或多线程目录（支持 `--out-dir` / `--stem` / `--force`） | `runidbg-cli unpack trace_v2.rtrace --info` 或 `runidbg-cli unpack trace_v2.rtrace --out-dir ./out` |
+| `diff` | 双跑 Trace 差分（首次控制流/数据流分歧，或加 `--target-addr` 自动对差异字节段做反向污点联动溯源；支持 `--tid-a` / `--tid-b`） | `runidbg-cli diff a.rtrace b.rtrace --tid-a 1000 --tid-b 1000 --target-addr 0x50006850 --len 32` |
+| `batch-diff` | 多样本跨 ASLR 协议字节差分（按函数入口 `--input` 或匹配 `RET` `--output` 对齐，自动分类 `CONST`/`MONO`/`ENUM`/`DYN`，支持 `--tid` / `--json`） | `runidbg-cli batch-diff ./traces/ --pc libtarget.so+0x100628 --buf x0:x1 --input --json` |
+| `triage` | 批量目录分诊（汇总指令数、唯一 PC、内联 `SVC #0`、密码学与吸收 Hook 标签，支持 `--tid` / `--json`） | `runidbg-cli triage ./traces/ --top 20 --json` |
+| `vm` | OLLVM / 自定义字节码 VM 专项分析（支持 `--tid`、`--merge-by-bcmem` 合并分布式分发器、自动推断 `--base-reg`/`--layout`、VM-Exit 汇总与 `--seq-range` / `--json`） | `runidbg-cli vm trace.rtrace --seq-range 1821500..1824500 --merge-by-bcmem --base-reg x25 --layout 6:6,12,17,22,27` |
+| `stats` | 离线热点统计（唯一 PC、Top-N 热点指令与 `BL` 目标；支持 `--tid` / `--json`） | `runidbg-cli stats trace.rtrace --base 0x40000000 --top 20` |
+| `calltree` | 离线时间轴调用树构建与热点函数耗时统计（支持 `--tid` / `--json`） | `runidbg-cli calltree trace.rtrace --base 0x40000000 --max-depth 5 --min-insns 1000` |
+| `crypto-scan` | 离线密码学原语自动扫描（AES ARMv8-CE/S-Box / Simon-128 / TEA / RC4 / MD5 / SHA / SM3 / SM4 / ChaCha / CRC32 表）+ 算法窗口候选 I/O 地址提取（支持 `--tid` / `--json`） | `runidbg-cli crypto-scan trace.rtrace --base 0x40000000` |
+| `export-ida` | 导出 IDA Pro 执行覆盖率高亮脚本（支持 `--tid`） | `runidbg-cli export-ida trace.rtrace --base 0x40000000 --out ida_cov.py` |
+| `export-bn` | 导出 Binary Ninja 执行覆盖率高亮脚本（支持 `--tid`） | `runidbg-cli export-bn trace.rtrace --base 0x40000000 --out bn_cov.py` |
 
 ---
 
@@ -89,7 +95,7 @@ const r1 = mod.call("sign", ptr1, len1);
 emu.restore(snapId);
 const r2 = mod.call("sign", ptr2, len2);
 
-// 持久化 .rtape 磁带与跨后端接力（Dynarmic/Hypervisor 初始化 -> Unicorn 时间旅行）
+// 持久化扁平 .rtape v3 磁带与跨后端接力（完整保留 ThreadManager 线程上下文与同步原语）
 emu.saveTape("./init.rtape", "after_init");
 const uc = Emu.loadTape("./init.rtape", { backend: "unicorn", checkpoint: "after_init" });
 uc.record.start({ keyframeInterval: 100000, captureJni: true });
@@ -97,12 +103,32 @@ uc.module("libtarget.so").call("sign", ptr1, len1);
 uc.record.bookmark("done");
 uc.record.stop("./sign_tt.rtape");
 
+// Layer 2C: 块级加速重放、反向观察点与按需比特级 traceSlice
 const tt = Emu.openTimeTravel("./sign_tt.rtape");
 tt.verifyDeterminism();
 tt.seekBookmark("done");
 const writer = tt.findPrevWrite(ptr1, 8);
+const slice = tt.traceSlice({
+  startInsn: 1000,
+  endInsn: 5000,
+  level: "full",
+  traceSimd: true,
+  perThread: false,
+  outRtrace: "./slice.rtrace",
+});
 tt.close();
+
+// 协作式多线程调度：驱动由 pthread_create 启动的后台/分离工作线程收尾
+const slices = emu.runThreads(5000);
 ```
+
+### 2.2.1 协作式多线程调度与 POSIX 同步原语
+
+`AndroidEmulator` 内置常驻 `ThreadManager`（覆盖全 4 个执行后端），无需任何额外开关即可透明支持多线程 `.so`：
+- **每线程隔离**：为每个 `pthread_create` 工作线程分配独立 1 MiB 栈（`0x7100_0000+`）、64 KiB TLS（`0x6010_0000+`）、独立 `errno`、独立逻辑 TID（主线程 `1000`，工作线程自 `0x1001` 递增）与独立 `pthread_key` 槽表（线程退出时按 POSIX `PTHREAD_DESTRUCTOR_ITERATIONS = 4` 自动调用非空析构器）。
+- **协作式系统调用**：完整实现 `SYS_futex`（`FUTEX_WAIT` / `FUTEX_WAIT_BITSET` / `FUTEX_WAKE` / `FUTEX_WAKE_BITSET` / `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE`，支持相对与绝对超时）、`SYS_sched_yield` 与 `SYS_nanosleep`。
+- **完整 POSIX 同步 HLE**：覆盖 `pthread_mutexattr_*`（`NORMAL` / `RECURSIVE` / `ERRORCHECK`）、`pthread_mutex_*`、`pthread_condattr_*`、`pthread_cond_*`（含 `timedwait` / `timedwait_monotonic`）、`pthread_rwlock_*`、`sem_*`（含 `sem_timedwait`）、`pthread_barrier_*`、`pthread_once` 与 `pthread_key_*`。
+- **扁平 `.rtape` v3 持久化**：保存与恢复 `.rtape` v3 磁带时完整序列化所有工作线程上下文、阻塞状态与同步原语状态，实现多线程跨后端接力与时间旅行。
 
 ### 2.3 JNI 桥接与 Hook
 ```javascript
@@ -196,18 +222,56 @@ if (crash) console.error(crash.formatted);
 
 ---
 
-## 3. 高性能二进制 Trace、离线污点切片与全知查询
+## 3. 高性能多层优化 Tracer、每线程追踪、SIMD/NZCV 与离线分析
 
 | 级别 | 记录内容 | 实测吞吐 | 适用场景 |
 | --- | --- | ---: | --- |
-| `fast` | PC + 32-bit opcode（32B/条，无 `.ext`） | ~17 M insns/s | 覆盖率统计、IDA/BN 高亮、控制流路径对比 |
-| `reg_delta` | 指令 + 变更寄存器增量（32B/条，无内存 `.ext`） | ~5 M insns/s | 轻量算法逆向、寄存器值溯源 |
-| `full` | `reg_delta` + `.ext`（访存 R/W + HLE `memcpy`/`memmove`/`memset`/`bzero`/`malloc`/`calloc`/`realloc`/`free` + `rand`/`getrandom`/`gettimeofday`/`clock_gettime`/`time` 熵源与时钟源） | ~4.7 M insns/s | 离线污点与反向因果切片、切片反编译、全知值/地址查询、内存重建、VM 离线分析 |
+| `fast` | `UC_HOOK_BLOCK` 基本块批量录制 PC + 32-bit opcode（32B/条，无 `.ext`） | ~17 M insns/s+ | 覆盖率统计、IDA/BN 高亮、控制流路径对比 |
+| `reg_delta` | 指令 + 变更寄存器增量（32B/条，无内存 `.ext`；可选开启 `traceSimd` 记录 `Q0..Q31` + `NZCV`） | ~5 M insns/s+ | 轻量算法逆向、寄存器值溯源 |
+| `full` | `reg_delta` + `.ext`（访存 R/W + 可选 `SimdRegDelta`/`NzcvDelta` + HLE `memcpy`/`memmove`/`memset`/`bzero`/`malloc`/`calloc`/`realloc`/`free` + `rand`/`getrandom`/`gettimeofday`/`clock_gettime`/`time` 熵源与时钟源） | ~4.7 M insns/s+ | 离线污点与反向因果切片、切片反编译、全知值/地址查询、内存重建、VM 离线分析 |
 
-- 默认容量为 `262144` 条指令（`.ext` 双倍容量）；容量耗尽时会在 `emu.trace.stop()` 打印截断警告并返回 `stats.truncated === true` 与 `droppedInsns`/`droppedExt`。录制时自动把已加载的多模块基址表写入伴生 `.modules` 或 `.rtrace` `meta["modules"]`，离线命令无需再手传 `--base` 即可自动渲染 `libxxx.so+0xoffset`。若 `full` 级 `.idx` 丢失伴生 `.ext`，所有离线 CLI / JS / MCP 命令均会给出显式告警。
-- QuickJS 离线 `Trace.open()` API：
+### 3.1 Tracer 与 TTD 多层性能架构
+
+- **Layer 1（指令级热路径优化）**：
+  - 65,536 槽直接映射 ARM64 指令缓存（`InsnCacheEntry`），缓存每条指令的 32-bit opcode 与静态 sound GPR / NEON-SIMD / `NZCV` 写掩码；
+  - 单目标指令走单次零分配 `uc_reg_read`，2–4 目标指令走栈上小批量 `uc_reg_read_batch`，仅外部跳板/未知指令回退全量 32-reg `uc_reg_read_batch`；
+  - 将允许追踪区间经 `merge_allow_ranges_for_unicorn` 合并收窄后再注册 `UC_HOOK_CODE`，避免无关代码区触发钩子；
+  - 访存追踪采用 `MEM_READ_AFTER | MEM_WRITE` 快路径直接获取读回值，省去额外 `uc_mem_read`。
+- **Layer 2A（`TraceLevel::Fast` 块级加速）**：
+  - 改用 `UC_HOOK_BLOCK` + 16,384 槽直接映射基本块缓存（`FastBlockEntry`）+ 524,288 槽连续 opcode Slab（2 MiB 上限）+ pending-block 提交/截断协议，单次基本块回调完成整块录制，异常/中途停止时精确截断至实际执行指令数。
+- **Layer 2B（`ThreadTracePool` 每线程独立追踪）**：
+  - 启用 `perThread: true` 时，每个线程维护独立 `BinaryTracer`（独立寄存器基线、`prev_regs`、`.idx`/`.ext` 缓冲）并共享池级 `SharedCodeCache`；
+  - 支持 `InMemory`（纯内存）与 `Directory`（落盘目录：`threads.json` 清单 + `tid_<tid>.idx`/`.ext`）两种模式；
+  - 协作式线程切换时通过 `std::mem::replace` 完成 O(1) 活跃 Tracer 交换，热路径零分支开销。
+- **Layer 2C（TTD 块级录制/重放与按需 `trace_slice`）**：
+  - 时间旅行录制器与重放器默认采用 `UC_HOOK_BLOCK` 块级快进，大幅降低长录制与长距离 `seek` 开销；
+  - 无需全量开启昂贵的 `full` 追踪，录制完成后可在任意窗口 `[startInsn, endInsn)` 按需比特级精准提取 `trace_slice`（支持单线程与每线程、支持 `fast`/`reg_delta`/`full`、`traceSimd`、PC 区间过滤与直出 `.rtrace` v1/v2）。
+- **可选 NEON/SIMD (`Q0..Q31`) & `NZCV` 追踪与离线解码缓存**：
+  - 开启 `traceSimd: true`（或运行时 `emu.trace.setSimd(true)` / Rust `emu.set_trace_simd(true)`）后，变更的 128-bit `Q0..Q31` 与 `PSTATE.NZCV` 作为 `ExtKind::SimdRegDelta` / `ExtKind::NzcvDelta` 写入 `.ext`；关闭时零额外开销。
+  - 离线 `TraceReader` / `analysis` 内置 16,384 槽直接映射 `DecodedInsnCache`（`(pc, opcode) -> bad64::Instruction`），显著加速 `dump` / `funcs` / `taint` / `vm` 热循环。
+- **向后兼容 `.rtrace` v2 多线程归档**：
+  - `TraceArchive::pack_thread_dir` / `Trace.packThreadDir` / `runidbg-cli pack <thread-dir>` 将多线程目录打包为带线程 TOC 的单文件 `.rtrace` v2 归档；全部离线命令、JS 与 MCP 均透明支持 v1 单线程与 v2 多线程 `.rtrace`（通过 `--tid` / `{ tid }` 选择线程）。
+
+- 默认容量为 `262144` 条指令（`.ext` 双倍容量；每线程目录模式默认 1M 预映射上限并在 finalize 时精确截断）；容量耗尽时会在 `emu.trace.stop()` 打印截断警告并返回 `stats.truncated === true` 与 `droppedInsns`/`droppedExt`。录制时自动把已加载的多模块基址表写入伴生 `.modules` 或 `.rtrace` `meta["modules"]`，离线命令无需再手传 `--base` 即可自动渲染 `libxxx.so+0xoffset`。若 `full` 级 `.idx` 丢失伴生 `.ext`，所有离线 CLI / JS / MCP 命令均会给出显式告警。
+- QuickJS 每线程录制与离线 `Trace.open()` API：
 ```javascript
-const tr = Trace.open("trace_full.rtrace"); // 支持 .rtrace 与 .idx，自动加载多模块表与 .ext
+// 开启每线程独立目录录制 + 可选 NEON/SIMD + NZCV 追踪
+emu.trace.start({
+  dir: "./mt_trace",
+  level: "full",
+  perThread: true,
+  traceSimd: true,
+});
+emu.call(mod.base + 0x12340, ...);
+emu.runThreads(5000);
+const st = emu.trace.stop();
+Trace.packThreadDir("./mt_trace", "./mt_trace.rtrace", { baseAddr: mod.base });
+
+// 列出归档或目录中的全部线程并按 tid 打开
+const threads = Trace.listThreads("./mt_trace.rtrace");
+const tr = Trace.open("./mt_trace.rtrace", { tid: threads[0].tid }); // 同时支持 .rtrace v1/v2、多线程目录与 .idx
+const simd0 = tr.simdDeltas(128);
+const nzcv0 = tr.nzcvDelta(128);
 const strs  = tr.scanStrings({ minLen: 4, utf16: true, limit: 200 });
 const funcs = tr.identifyFunctions({ elfPaths: ["./libtarget.so"], limit: 30 });
 const wHits = tr.findWrites(0xdeadbeefn, { width: 4 }); // 每条命中含无损 BigInt value64
@@ -220,8 +284,8 @@ const fwd   = tr.taintForward({ addr: 0x50001000, len: 16 });
 const vmRep = tr.vmAnalyze({ minIdx: 1821500, maxIdx: 1824500, baseReg: "x25", layout: { op: [6, 6], fields: [12, 17, 22, 27] } });
 tr.close();
 
-const diff      = Trace.diff("run_a.idx", "run_b.idx", 100);
-const diffTaint = Trace.diffTaint("run_a.idx", "run_b.idx", 0x50006850, 32);
+const diff      = Trace.diff("run_a.rtrace", "run_b.rtrace", 100);
+const diffTaint = Trace.diffTaint("run_a.rtrace", "run_b.rtrace", 0x50006850, 32);
 ```
 
 ---
@@ -242,18 +306,18 @@ const diffTaint = Trace.diffTaint("run_a.idx", "run_b.idx", 0x50006850, 32);
 
 ---
 
-## 5. MCP 服务端（41 个 AI 逆向工具）
+## 5. MCP 服务端（46 个 AI 逆向工具）
 
-支持 **stdio**（`runidbg-cli mcp --cwd .`）与 **Streamable HTTP**（`runidbg-cli mcp --http 127.0.0.1:8090 --cwd .`）：
+支持 **stdio**（`runidbg-cli mcp --cwd .`）与 **Streamable HTTP**（`runidbg-cli mcp --http 127.0.0.1:8090 --cwd .`），共提供 **46 个工具**：
 
-| 类别 | 工具名 | 说明 |
+| 类别 | 工具名（合计 46） | 说明 |
 | --- | --- | --- |
-| 生命周期与执行 | `emu_create` / `emu_load` / `emu_jni_onload` / `emu_exports` / `emu_call` / `emu_eval_js` | 创建实例（支持 `backend`/`freezeLayout`）、加载 `.so`、查导出、调函数与执行 JS |
-| DEX 与 JNI | `emu_load_dex` / `emu_dex_class_info` / `emu_jni_set_field` / `emu_jni_call_native` | 加载 DEX 元数据索引、查询类/字段/方法、读写 JNI 字段与直接调用原生方法 |
-| 状态、汇编与反汇编 | `emu_regs` / `emu_mem_read` / `emu_mem_scan` / `emu_disasm` / `emu_asm` | 读寄存器、读/扫内存、`bad64` 反汇编、`good64` 现场汇编与内存 Patch |
-| Trace / 字符串 / 函数 / 污点 / 伪 C / 内存 / Diff / VM / Hook | `emu_trace_call` / `trace_inspect` / `trace_strings` / `trace_funcs` / `trace_calltree` / `trace_crypto_scan` / `trace_taint` / `trace_decompile` / `trace_mem` / `trace_query` / `trace_diff` / `trace_vm_analyze` / `emu_hook_capture` | 函数级 Trace、反汇编（含 `showOpcode` 与自动模块偏移）、离线字符串扫描、函数/JNI/HLE 识别、调用树、密码学扫描（含 I/O 窗口）、离线污点切片、动态切片反编译伪 C/SMT2、任意时刻内存重建、全知查询、双跑差分（含 `targetAddr` 污点联动）、VM 自动分析与一次性 Hook 抓取 |
-| `.rtape` 磁带与时间旅行 | `emu_save_tape` / `emu_load_tape` / `emu_seek_tape` / `tape_info` / `tt_record_start` / `tt_record_stop` / `tt_open` / `tt_seek` / `tt_reverse_watch` / `tt_mem_read` / `tt_close` | 跨后端磁带接力、二期时间旅行录制、任意指令跳转与反向内存写/读/访问观察点 |
-| 诊断 | `emu_diag_missing` / `emu_last_crash` | 获取 `EnvDiag` 缺失环境报告与最新崩溃现场 |
+| 生命周期、执行、时钟与多线程（9） | `emu_create` / `emu_load` / `emu_jni_onload` / `emu_exports` / `emu_call` / `emu_eval_js` / `emu_set_time` / `emu_get_time` / `emu_run_threads` | 创建实例（支持 `backend`/`freezeLayout`/纳秒时钟）、加载 `.so`、查导出、调函数、执行 JS、纳秒级虚拟时钟控制，以及驱动协作式工作线程调度（`emu_run_threads`） |
+| DEX 与 JNI（4） | `emu_load_dex` / `emu_dex_class_info` / `emu_jni_set_field` / `emu_jni_call_native` | 加载 DEX 元数据索引、查询类/字段/方法、读写 JNI 字段与直接调用原生方法 |
+| 状态、汇编与反汇编（5） | `emu_regs` / `emu_mem_read` / `emu_mem_scan` / `emu_disasm` / `emu_asm` | 读寄存器、读/扫内存、`bad64` 反汇编、`good64` 现场汇编与内存 Patch |
+| Trace / 多线程 / 字符串 / 函数 / 污点 / 伪 C / 内存 / Diff / VM / Hook（14） | `emu_trace_call` / `trace_threads` / `trace_inspect` / `trace_strings` / `trace_funcs` / `trace_calltree` / `trace_crypto_scan` / `trace_taint` / `trace_decompile` / `trace_mem` / `trace_query` / `trace_diff` / `trace_vm_analyze` / `emu_hook_capture` | 函数级 Trace（`emu_trace_call` 支持 `output`/`dir`/`perThread`/`traceSimd`）、列举多线程目录与 `.rtrace` v2 线程（`trace_threads`）、离线分析全系支持可选 `tid` 参数（`trace_diff` 支持 `tidA`/`tidB`）与 SIMD/NZCV 归属展示 |
+| `.rtape` 磁带与时间旅行（12） | `emu_save_tape` / `emu_load_tape` / `emu_seek_tape` / `tape_info` / `tt_record_start` / `tt_record_stop` / `tt_open` / `tt_seek` / `tt_reverse_watch` / `tt_mem_read` / `tt_trace_slice` / `tt_close` | 跨后端 `.rtape` v3 接力、二期时间旅行录制、任意指令跳转、反向内存观察点，以及按需提取比特级 Trace 切片（`tt_trace_slice`，支持 `ttId`/`path`、`level`、`traceSimd`、`perThread`、`outDir`/`outRtrace`、`allowRanges`） |
+| 诊断（2） | `emu_diag_missing` / `emu_last_crash` | 获取 `EnvDiag` 缺失环境报告与最新崩溃现场 |
 
 客户端配置示例（Claude Desktop / Cursor / Codex stdio 模式）：
 
@@ -307,11 +371,18 @@ let ret = emu.call_symbol(&module, "target_func", &[0, 0])?;
 let reader = TraceReader::open("trace.idx", Some(std::path::Path::new("trace.ext")))?;
 let bwd = reader.taint_backward(&TaintSeed::Mem { addr: 0x5000_6470, len: 8 }, &TaintOptions::default());
 let vm  = reader.analyze_vm(&VmAnalysisOptions::default());
+
+// 每线程追踪、SIMD/NZCV 开关、协作式工作线程收尾与 .rtrace v2 打包：
+// emu.set_trace_simd(true);
+// emu.enable_per_thread_tracer(ThreadTraceMode::directory("./mt_trace"), TraceLevel::Full, TraceFilter::default())?;
+// emu.run_threads(5_000)?;
+// TraceArchive::pack_thread_dir(Path::new("./mt_trace"), Path::new("./mt_trace.rtrace"), &Default::default())?;
+// TTD 按需精准切片：player.trace_slice_in_memory_with_options(...) / player.trace_slice_per_thread_to_dir(...)
 ```
 
 ---
 
-## 8. 源码构建、Feature 开关与多后端选型
+## 8. 源码构建、Feature 开关、多后端选型与测试
 
 ### 8.1 原生构建依赖
 
@@ -331,22 +402,34 @@ let vm  = reader.analyze_vm(&VmAnalysisOptions::default());
 | --- | :---: | --- |
 | `js` | ✅ | QuickJS 脚本引擎（`rquickjs`） |
 | `rpc` | ✅ | 异步多核 HTTP / JSON-RPC 2.0 服务（`tokio`、`axum`、`async-channel`、`serde_json`） |
-| `mcp` | ✅ | MCP stdio / Streamable HTTP 服务端（41 个 AI 逆向工具） |
+| `mcp` | ✅ | MCP stdio / Streamable HTTP 服务端（46 个 AI 逆向工具） |
 | `apk` | ✅ | APK 一键解析与内存加载（`zip`） |
-| `ui` | ✅ | 内置暗黑 Web UI（Trace / 时间旅行驾驶舱 / RPC / EnvDiag） |
 | `dynarmic` | ✅ | 跨平台 Dynarmic ARM64 JIT 加速后端（**仅仿真模式**，构建需 `cmake` + `ninja`） |
-| `kvm` | ✅（Linux） | Linux ARM64 `/dev/kvm` 硬件虚拟化后端（**仅仿真模式**，仅在 Linux 编译） |
-| `hypervisor` | ✅（macOS） | macOS Apple Silicon `Hypervisor.framework` 后端（**仅仿真模式**，仅在 macOS 编译） |
+| `kvm` | ✅（Linux） | Linux ARM64 `/dev/kvm` 硬件虚拟化后端（**仅仿真模式**，仅在 Linux 编译；内置 `KvmWatchdog` 超时抢占） |
+| `hypervisor` | ✅（macOS） | macOS Apple Silicon `Hypervisor.framework` 后端（**仅仿真模式**，仅在 macOS 编译；内置 `HvWatchdog` 超时抢占） |
 
-- **纯 Unicorn 最小核心构建**（零 JS / HTTP / ZIP / Dynarmic 依赖，仍保留 Unicorn 仿真、DeviceProfile、Tracer、EnvDiag 与 GDB Stub）：
+- **纯 Unicorn 最小核心构建**（零 JS / HTTP / ZIP / Dynarmic 依赖，仍保留 Unicorn 仿真、DeviceProfile、ThreadManager、Tracer、EnvDiag 与 GDB Stub）：
   ```bash
   cargo build --no-default-features
   ```
 
-### 8.3 多后端选型建议
+### 8.3 多后端选型建议与 Watchdog 超时抢占
 
 - **逆向分析 / 指令 Trace / GDB 调试 / 原生指令与内存 Hook** → 必须选择 **`unicorn`**（其余后端仅限仿真模式，调用上述接口会立即返回明确错误）。
 - **高吞吐算法计算 / 批量离线签名 / 多核 RPC 生产服务** → 优先选择 **`dynarmic`**（无签名限制、支持单进程无限多 Worker 并发）或硬件虚拟化 **`hypervisor`**（macOS Apple Silicon，需 `com.apple.security.hypervisor` 签名，单进程限 1 VM）/ **`kvm`**（Linux ARM64 `/dev/kvm`，支持单进程多 VM）。
+- **硬件后端 Watchdog 超时抢占**：Linux KVM（`KvmWatchdog`）与 macOS Hypervisor.framework（`HvWatchdog`）均内置独立 Watchdog 监控线程，在 `emu.setLimits({ timeoutMs })` 到期时主动抢占正在运行的 vCPU，防止 guest 死循环导致宿主机线程永久卡死。
+
+### 8.4 运行测试
+
+- **默认快速回归测试**（端到端功能与一致性套件）：
+  ```bash
+  cargo test
+  cargo test -p runidbg-zygisk
+  ```
+- **重型真实 `.so` 性能基准测试**（如大规模 ZSTD / MMKV / 商业混淆 `.so` Trace 吞吐与 TTD 基准）：
+  ```bash
+  cargo test -- --ignored
+  ```
 
 ---
 
@@ -384,7 +467,7 @@ let vm  = reader.analyze_vm(&VmAnalysisOptions::default());
 | --- | --- | --- |
 | **运行性能与内存** | 原生 Rust + 四执行引擎，冷启动快 **22.6×**、纯算最高 **480×**、单实例内存仅 **1/5.6** | JVM + JNI/JNA 跨边界开销，冷启动 ~1.7 s，单实例 ~122 MB |
 | **Trace 与离线分析** | 零拷贝 mmap 双流（含 HLE 事件）、纯 Rust 字节级污点/因果切片、SIMD 扫描、Trace Diff、VM 助手、`.rtape` 时间旅行反向调试 | 热路径实时 Capstone 文本落盘（~0.15M/s），进阶分析需二次开发 |
-| **脚本与工程化** | 零编译 QuickJS + `runidbg.d.ts`、原生内置多核 RPC / `/metrics` / Web UI / 41 工具 MCP / `EnvDiag` | 需维护 Maven/JDK 工程并编译运行，服务端池化与 AI 集成需自行封装 |
+| **脚本与工程化** | 零编译 QuickJS + `runidbg.d.ts`、常驻协作式多线程与完整 POSIX 同步原语、原生内置多核 RPC / `/metrics` / 46 工具 MCP / `EnvDiag` | 需维护 Maven/JDK 工程并编译运行，服务端池化与 AI 集成需自行封装 |
 | **平台与架构** | **目前专注 Android ARM64（`aarch64`）**，暂不支持 ARM32 与 iOS | 支持 **Android ARM32 / ARM64 以及 iOS（Mach-O / ObjC）** |
 | **社区成熟度** | 项目较新，已验证 Cronet / Conscrypt / MMKV / SQLite / WebP / Zstd / MSSDK，长尾系统库持续完善中 | 多年社区沉淀，公开案例、教程与边缘系统类桩极其丰富 |
 
@@ -395,38 +478,38 @@ let vm  = reader.analyze_vm(&VmAnalysisOptions::default());
 ```mermaid
 flowchart TB
     subgraph Entry["接入与协议层"]
-        CLI["runidbg-cli · run / serve / mcp / debug / tape / strings / funcs / pack / unpack / mem / taint / decompile / diff / vm / ui"]
+        CLI["runidbg-cli · run / serve / mcp / debug / tape / threads / strings / funcs / pack / unpack / mem / taint / decompile / diff / batch-diff / triage / vm"]
         RPC["Async RPC (tokio + axum) · Batch / Metrics / Hot Reload"]
-        MCP["MCP Server (stdio / HTTP) · 41 Tools"]
+        MCP["MCP Server (stdio / HTTP) · 46 Tools"]
         GDB["GDB RSP Stub (Unicorn) · rs / rc / Reverse Watch"]
     end
 
     subgraph ScriptLayer["QuickJS 脚本与多核调度层"]
         Pool["MPMC Worker Pool (--workers auto)"]
         Session["JsSession + bootstrap.js + runidbg.d.ts"]
-        Bridge["Native Bridge · JNI Hook / Native Hook"]
+        Bridge["Native Bridge (bridge/) · JNI Hook / Native Hook / Trace / TTD"]
     end
 
     subgraph Facade["高层门面与分析引擎"]
-        Emu["AndroidEmulator · 超时/指令预算 · 统一 SVC 循环"]
-        Snap[".rtape Time-Travel · 稀疏脏页 · 跨后端接力"]
-        Tracer["BinaryTracer + Taint + Diff + VM Analyzer"]
+        Emu["AndroidEmulator · 协作式多线程调度 · 超时/指令预算 · 统一 SVC 循环"]
+        Snap[".rtape v3 Time-Travel · 块级录制/重放 · trace_slice · 跨后端接力"]
+        Tracer["BinaryTracer (Layer 1/2A/2B) + ThreadTracePool + Taint + Decompile v2 + Diff + VM"]
         Diag["EnvDiag · 缺环境自动诊断"]
     end
 
     subgraph Runtime["Android ARM64 运行时底座"]
         Loader["DynamicLinker + APK + DexIndex"]
-        HLE["TrampolineTable (110+ HLE)"]
+        HLE["TrampolineTable (loader/trampoline/ · 110+ HLE + POSIX Sync + Stock zlib 1.4)"]
         JNI["JniVm (JNI 1.6)"]
-        OS["DeviceProfile + VirtualFs (Dual RNG) + Net + Syscall"]
+        OS["DeviceProfile + ThreadManager + VirtualFs (ns Clock / Dual RNG) + Net + Syscall (futex)"]
         Mem["MemoryManager (Coalescing Free-List) + mem_match (SIMD)"]
     end
 
     subgraph Backends["统一多执行后端层 (CpuBackend)"]
         UC["Unicorn 2.1 (全功能)"]
         DYN["Dynarmic JIT"]
-        KVM["Linux ARM64 KVM"]
-        HVF["macOS Hypervisor"]
+        KVM["Linux ARM64 KVM (+Watchdog)"]
+        HVF["macOS Hypervisor (+Watchdog)"]
     end
 
     CLI --> RPC & MCP & GDB & Session
@@ -443,21 +526,32 @@ flowchart TB
 
 ```text
 src/
-├── emulator.rs                 # AndroidEmulator 门面与统一外部 SVC 陷阱循环
-├── backend/                    # CpuBackend / Dynarmic / KVM / Hypervisor.framework
-├── loader/                     # ELF 动态链接器、APK/DEX 加载与 HLE Trampoline
-├── os/                         # DeviceProfile、SVC 系统调用、VFS（隔离双流 RNG）、Socket/Net
+├── emulator.rs                 # AndroidEmulator 门面、协作式多线程调度与统一外部 SVC 陷阱循环
+├── backend/                    # CpuBackend / Dynarmic / KVM (+KvmWatchdog) / Hypervisor (+HvWatchdog)
+├── loader/
+│   ├── elf.rs / linker.rs      # ELF64 自动修复、动态链接与重定位
+│   ├── apk.rs / dex.rs         # APK 内存直载与轻量 DEX 元数据索引
+│   ├── stock_zlib.rs           # 逐字节精确 stock C zlib 1.4 静态链接实现
+│   └── trampoline/             # 模块化 HLE 跳板（builtin/dispatch/table/hle_libc/hle_sync/hle_sys/hle_dl_vfs/zlib）
+├── os/                         # DeviceProfile、ThreadManager (task.rs)、SVC/futex (syscall.rs)、VFS、Socket/Net
 ├── jni/                        # JNI 1.6 环境、对象表、LocalFrame、va_list 与 Hook
 ├── memory.rs                   # VMA 虚拟内存与 Coalescing Free-List 堆分配器
 ├── mem_match.rs                # 零依赖 SIMD 通配符扫描器与 4KB 页块影子内存
 ├── good64/                     # 纯 Rust ARM64 汇编器与 BTI-safe 指令重定位器（Inline Hook 底座）
-├── snapshot.rs / tape.rs       # 内存快照与 .rtape 多检查点稀疏脏页格式
-├── timetravel.rs               # 时间旅行引擎（EventLogBus / 关键帧缓存 / 反向观察点）
-├── tracer/                     # mmap 双流 Tracer、全知查询/Diff、字节级污点切片、VM 分析器
+├── snapshot.rs / tape.rs       # 内存快照与扁平 .rtape v3 格式（完整持久化 ThreadManager & 4KB 脏页）
+├── timetravel/                 # 模块化时间旅行引擎（event_bus / recorder / player / slice / jni_handlers / types）
+├── tracer/
+│   ├── engine/                 # Layer 1 写掩码缓存 + Layer 2A UC_HOOK_BLOCK Fast + hooks/sink_switch/tracer
+│   ├── thread_pool.rs          # Layer 2B ThreadTracePool 每线程独立追踪 + 池级 SharedCodeCache
+│   ├── archive.rs              # 单文件 .rtrace v1/v2（多线程）归档压缩与校验
+│   ├── reader/                 # TraceReader + 16,384 槽 DecodedInsnCache / query / diff / batch_diff / crypto_export
+│   ├── decompile/              # Decompile v2（bv_ir / lifter / codegen / driver / types）
+│   └── record.rs / analysis.rs / taint.rs / vm.rs
 ├── debug/gdbstub.rs            # ARM64 GDB RSP 远程调试服务端
 ├── diag.rs / crash.rs          # EnvDiag 缺环境自动诊断与 Guest 崩溃现场反汇编报告
-├── ui/                         # 内置暗黑 Web UI（Trace / 时间旅行 / RPC / EnvDiag）
-├── script/                     # QuickJS 桥接、Hook、runidbg.d.ts、多核 RPC 与 41 工具 MCP
+├── script/
+│   ├── bridge/                 # 模块化 QuickJS 桥接（emu_core / hooks_mem_asm / jni_dex / vfs_device / trace_tape_tt / offline_analysis）
+│   └── hooks.rs / jni_bridge.rs / rpc.rs / mcp.rs (46 Tools) / runidbg.d.ts
 └── bin/runidbg-cli.rs          # 统一命令行入口
 crates/runidbg-zygisk/          # Android Zygisk API v4 进程内 1:1 零拷贝混合 Trace 模块
 ├── src/config.rs               # 零依赖 RFC 8259 JSON 配置解析器与 Hook 规则匹配
@@ -465,7 +559,7 @@ crates/runidbg-zygisk/          # Android Zygisk API v4 进程内 1:1 零拷贝�
 ├── src/trampoline.rs           # 纯 Rust ARM64 global_asm! Hook 跳板与原生逃逸调用桥
 ├── src/inline_hook.rs          # 基于 good64 的 BTI/PAC Inline Hook、回退重定位与 RELRO 指针替换
 ├── src/hybrid.rs               # 线程本地重入池、独立模拟栈/SCS、自动 IFUNC/dladdr HLE 与直出 .rtrace
-├── src/android/                # SVC #0 透传 + Stealth /proc 过滤、ELF64 依赖闭包、GOT/JNI Hook、Zygisk v4 + Companion
+├── src/android/                # SVC #0 透传 + Stealth /proc 过滤、ELF64 依赖闭包、GOT/JNI Hook、Zygisk v4 + Companion + Agent
 └── module/                     # Magisk / KernelSU / APatch 模块元数据与 config.example.json
 ```
 
@@ -476,7 +570,7 @@ crates/runidbg-zygisk/          # Android Zygisk API v4 进程内 1:1 零拷贝�
 针对强环境校验（Binder / Keystore / TEE / 设备指纹 / 复杂 JNI 回调）难以离线补环境的 `.so`，`runidbg-zygisk` 提供 **Magisk / KernelSU / APatch Zygisk API v4** 进程内 1:1 零拷贝混合 Trace 模块（约 **1.3 MB** Zip，支持 Android 15 16KB 页对齐与 Scudo/MTE/PAC/BTI/ShadowCallStack）：
 
 1. **构建或下载模块**：
-   - 从 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 下载 `runidbg-zygisk-<tag>.zip`，或本地安装 Android NDK + `rustup target add aarch64-linux-android` 后执行 `./scripts/build-zygisk.sh`；
+   - 从 [GitHub Releases](https://github.com/TsingShui/runidbg/releases/latest) 下载 `runidbg-zygisk-<tag>.zip`，或本地安装 Android NDK + `rustup target add aarch64-linux-android` 后执行 `./scripts/build-zygisk.sh`；
 2. **刷入并编辑配置**（`/data/adb/runidbg/config.json`，仅 Root Companion 可读）：
    ```json
    {
