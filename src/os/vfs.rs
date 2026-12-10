@@ -77,15 +77,15 @@ pub(crate) struct VfsTapeState {
     /// libc `rand()`/`random()`/`srand()`/`srandom()` 独立用户态 PRNG 状态（与 OS 熵源 `rng_state` 严格隔离）
     pub libc_rand_state: u64,
     pub mono_clock_ns: u64,
-    /// 可选虚拟开机时间戳（纳秒，由 `.rtape` 尾部块 `"BCLK"` 持久化；旧版磁带解码为 `None`）
-    pub boot_clock_ns: Option<u64>,
-    /// 可选每次虚拟时钟读取步进纳秒（由 `.rtape` 尾部块 `"NCLK"` 持久化；默认 `1_000_000`）
-    pub clock_step_ns: Option<u64>,
-    /// 可选 `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移（由 `.rtape` 尾部块 `"NCLK"` 持久化；默认 `0`）
-    pub realtime_offset_ns: Option<i64>,
-    /// 是否由用户显式设置过 `boot_clock_ns`（由 `.rtape` 尾部块 `"XCLK"` 持久化；默认 `false`）
+    /// 虚拟开机时间戳（纳秒）
+    pub boot_clock_ns: u64,
+    /// 每次虚拟时钟读取步进纳秒
+    pub clock_step_ns: u64,
+    /// `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移
+    pub realtime_offset_ns: i64,
+    /// 是否由用户显式设置过 `boot_clock_ns`
     pub boot_clock_explicit: bool,
-    /// `use_real_clock == true` 期间通过 `sleep`/`advance_clock_nanos` 累积的快进偏移（由 `"XCLK"` 持久化）
+    /// `use_real_clock == true` 期间通过 `sleep`/`advance_clock_nanos` 累积的快进偏移
     pub real_clock_advance_ns: u64,
     pub use_real_clock: bool,
     pub net: crate::os::net::NetTapeState,
@@ -363,9 +363,9 @@ impl VirtualFs {
             rng_state: self.rng_state,
             libc_rand_state: self.libc_rand_state,
             mono_clock_ns: self.mono_clock_ns,
-            boot_clock_ns: Some(self.boot_clock_ns),
-            clock_step_ns: Some(self.clock_step_ns),
-            realtime_offset_ns: Some(self.realtime_offset_ns),
+            boot_clock_ns: self.boot_clock_ns,
+            clock_step_ns: self.clock_step_ns,
+            realtime_offset_ns: self.realtime_offset_ns,
             boot_clock_explicit: self.boot_clock_explicit,
             real_clock_advance_ns: self.real_clock_advance_ns,
             use_real_clock: self.use_real_clock,
@@ -416,8 +416,8 @@ impl VirtualFs {
             state.libc_rand_state
         };
         self.mono_clock_ns = state.mono_clock_ns;
-        self.clock_step_ns = state.clock_step_ns.unwrap_or(1_000_000);
-        self.realtime_offset_ns = state.realtime_offset_ns.unwrap_or(0);
+        self.clock_step_ns = state.clock_step_ns;
+        self.realtime_offset_ns = state.realtime_offset_ns;
         self.real_clock_advance_ns = if self.is_tt_replaying() {
             0
         } else {
@@ -433,9 +433,7 @@ impl VirtualFs {
             self.boot_clock_ns = boot_anchor_ns.saturating_sub(3600 * 1_000_000_000);
             self.boot_clock_explicit = false;
         } else {
-            self.boot_clock_ns = state
-                .boot_clock_ns
-                .unwrap_or_else(|| state.mono_clock_ns.saturating_sub(3600 * 1_000_000_000));
+            self.boot_clock_ns = state.boot_clock_ns;
         }
         self.net.restore_tape_state(state.net);
         self.popen_outputs = state.popen_outputs.into_iter().collect();

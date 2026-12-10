@@ -4983,30 +4983,6 @@ pub(super) fn register_native_bridge<'js>(
     {
         let host = Rc::clone(host);
         native.set(
-            "emuSetThreadDispatcher",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, enabled: bool| -> rquickjs::Result<()> {
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-                        throw_err(
-                            &ctx,
-                            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用",
-                        )
-                    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    entry.emu.set_thread_dispatcher(enabled);
-                    Ok(())
-                },
-            )?,
-        )?;
-    }
-
-    {
-        let host = Rc::clone(host);
-        native.set(
             "emuRunThreads",
             Function::new(
                 ctx.clone(),

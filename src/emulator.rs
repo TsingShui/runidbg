@@ -155,7 +155,6 @@ pub struct AndroidEmulatorBuilder {
     heap_size: u64,
     sysroot_dirs: Vec<PathBuf>,
     enable_hle_accel: bool,
-    enable_thread_dispatcher: bool,
     jni_handler: Box<dyn JniHandler>,
     device_profile: Option<DeviceProfile>,
     initial_time_ns: Option<u64>,
@@ -183,7 +182,6 @@ impl AndroidEmulatorBuilder {
             heap_size: DEFAULT_HEAP_SIZE,
             sysroot_dirs: Vec::new(),
             enable_hle_accel: true,
-            enable_thread_dispatcher: true,
             jni_handler: Box::new(DefaultJniHandler),
             device_profile: None,
             initial_time_ns: None,
@@ -225,12 +223,6 @@ impl AndroidEmulatorBuilder {
     /// 是否启用高频 libc 热点函数原生 Rust HLE 加速（默认开启）
     pub fn hle_accel(mut self, enabled: bool) -> Self {
         self.enable_hle_accel = enabled;
-        self
-    }
-
-    /// 是否启用协作式多线程调度器（默认开启，支持 `pthread_create`/`pthread_mutex_*`/`pthread_cond_*`）
-    pub fn enable_thread_dispatcher(mut self, enabled: bool) -> Self {
-        self.enable_thread_dispatcher = enabled;
         self
     }
 
@@ -406,7 +398,6 @@ impl AndroidEmulatorBuilder {
         mem.init_heap(&mut engine)?;
         let cpu = CpuContext::init(&mut engine, &mut mem)?;
         trampolines.errno_addr = cpu.errno_addr;
-        trampolines.threads.enabled = self.enable_thread_dispatcher;
         trampolines.init(&mut engine, &mut mem)?;
         trampolines.threads.ensure_main_thread(
             cpu.stack_base,
@@ -721,16 +712,6 @@ impl AndroidEmulator {
         self.engine.get_data().vfs.breadcrumbs()
     }
 
-    /// 开关协作式多线程调度器
-    pub fn set_thread_dispatcher(&mut self, enabled: bool) {
-        self.engine.get_data_mut().trampolines.threads.enabled = enabled;
-    }
-
-    /// 查询协作式多线程调度器是否已启用
-    pub fn thread_dispatcher_enabled(&self) -> bool {
-        self.engine.get_data().trampolines.threads.enabled
-    }
-
     /// 查询当前活跃（未结束）的托管线程数（含主线程）
     pub fn active_thread_count(&self) -> usize {
         self.engine
@@ -742,9 +723,7 @@ impl AndroidEmulator {
 
     /// 显式驱动就绪的协作式工作线程运行直至全部阻塞/结束或超时，返回累计执行的时间片数
     pub fn run_threads(&mut self, timeout_ms: u64) -> EmuResult<u64> {
-        if !self.thread_dispatcher_enabled()
-            || self.engine.get_data().trampolines.threads.in_scheduler_loop
-        {
+        if self.engine.get_data().trampolines.threads.in_scheduler_loop {
             return Ok(0);
         }
         let has_work = {
@@ -1754,8 +1733,8 @@ impl AndroidEmulator {
             heap: data.mem.heap_ref().clone(),
             brk_cursor: data.mem.brk_cursor(),
             mmap_cursor: data.mem.mmap_cursor(),
-            host_scratch: Some(data.mem.host_scratch_ref().clone()),
-            freeze_layout: Some(data.mem.is_layout_frozen()),
+            host_scratch: data.mem.host_scratch_ref().clone(),
+            freeze_layout: data.mem.is_layout_frozen(),
             nonzero_pages,
             linker: self.linker.export_tape_state(),
             trampolines: data.trampolines.export_tape_state(),

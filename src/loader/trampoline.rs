@@ -920,11 +920,7 @@ pub struct TrampolineTable {
     data_symbols: HashMap<String, (u64, u64)>,
     next_data_addr: u64,
     data_mapped_end: u64,
-    pthread_keys: HashMap<u32, u64>,
     next_pthread_key: u32,
-    next_pthread_tid: u64,
-    pending_threads: HashMap<u64, (u64, u64)>,
-    pthread_exit_stack: Vec<(u64, u64)>,
     sigactions: HashMap<i32, [u8; 32]>,
     sigmask: u64,
     mmap_backings: HashMap<u64, MmapFileBacking>,
@@ -963,10 +959,6 @@ impl Default for TrampolineTable {
     }
 }
 
-/// 协作式 `pthread_create` 跳板地址（执行 `start_routine(arg)` 并把返回值写入 `*retval_slot`）
-/// 入口约定：X0 = arg, X1 = start_routine, X2 = retval_slot, X30 = caller LR
-/// 偏移 +16 (`str x0, [x19]`) 同时作为 `pthread_exit(retval)` 的退栈恢复点
-const PTHREAD_CREATE_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0x140;
 /// `pthread_once` 回调执行跳板地址（位于 64KB 跳板区末尾，不占用符号槽位）
 /// 指令序列：
 /// ```asm
@@ -988,11 +980,7 @@ impl TrampolineTable {
             data_symbols: HashMap::new(),
             next_data_addr: HLE_DATA_BASE,
             data_mapped_end: HLE_DATA_BASE,
-            pthread_keys: HashMap::new(),
             next_pthread_key: 1,
-            next_pthread_tid: 0x1001,
-            pending_threads: HashMap::new(),
-            pthread_exit_stack: Vec::new(),
             sigactions: HashMap::new(),
             sigmask: 0,
             mmap_backings: HashMap::new(),
@@ -1029,11 +1017,7 @@ impl TrampolineTable {
     /// 捕获与 Guest 堆地址强绑定的 HLE 运行时句柄/状态快照（供 `EmuSnapshot` 恢复，避免回滚后出现悬空 Guest 堆指针）
     pub(crate) fn capture_snapshot(&self) -> TrampolineSnapshot {
         TrampolineSnapshot {
-            pthread_keys: self.pthread_keys.clone(),
             next_pthread_key: self.next_pthread_key,
-            next_pthread_tid: self.next_pthread_tid,
-            pending_threads: self.pending_threads.clone(),
-            pthread_exit_stack: self.pthread_exit_stack.clone(),
             sigactions: self.sigactions.clone(),
             sigmask: self.sigmask,
             mmap_backings: self.mmap_backings.clone(),
@@ -1053,11 +1037,7 @@ impl TrampolineTable {
 
     /// 恢复 HLE 运行时句柄/状态快照，并清理不可克隆的宿主机流与瞬态 Guest 指针缓存
     pub(crate) fn restore_snapshot(&mut self, snap: &TrampolineSnapshot) {
-        self.pthread_keys = snap.pthread_keys.clone();
         self.next_pthread_key = snap.next_pthread_key;
-        self.next_pthread_tid = snap.next_pthread_tid;
-        self.pending_threads = snap.pending_threads.clone();
-        self.pthread_exit_stack = snap.pthread_exit_stack.clone();
         self.sigactions = snap.sigactions.clone();
         self.sigmask = snap.sigmask;
         self.mmap_backings = snap.mmap_backings.clone();
@@ -1153,20 +1133,6 @@ impl TrampolineTable {
             "[emu:hle_trampoline]",
             0,
         )?;
-        let pthread_create_insns: [u32; 9] = [
-            0xA9BE_7BFD, // stp x29, x30, [sp, #-32]!
-            0xF900_0BF3, // str x19, [sp, #16]
-            0xAA02_03F3, // mov x19, x2 (retval_slot)
-            0xD63F_0020, // blr x1 (start_routine(x0=arg))
-            0xF900_0260, // str x0, [x19]  <-- pthread_exit resume point (+16)
-            0xD280_0000, // mov x0, #0
-            0xF940_0BF3, // ldr x19, [sp, #16]
-            0xA8C2_7BFD, // ldp x29, x30, [sp], #32
-            ARM64_RET_INSN,
-        ];
-        for (i, insn) in pthread_create_insns.iter().enumerate() {
-            mem.write_u32(uc, PTHREAD_CREATE_STUB_ADDR + (i as u64) * 4, *insn)?;
-        }
         let stub_insns: [u32; 5] = [
             0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
             0xD63F_0020, // blr x1
@@ -1589,15 +1555,15 @@ impl TrampolineTable {
         }
         TrampolineTapeState {
             slot_names,
-            pthread_keys: self.pthread_keys.iter().map(|(&k, &v)| (k, v)).collect(),
-            next_pthread_key: self.next_pthread_key,
-            next_pthread_tid: self.next_pthread_tid,
-            pending_threads: self
-                .pending_threads
+            pthread_keys: self
+                .threads
+                .pthread_keys
                 .iter()
-                .map(|(&tid, &(f, a))| (tid, f, a))
+                .filter_map(|(&(tid, k), &v)| {
+                    (tid == crate::os::MAIN_THREAD_TID).then_some((k, v))
+                })
                 .collect(),
-            pthread_exit_stack: self.pthread_exit_stack.clone(),
+            next_pthread_key: self.next_pthread_key,
             sigactions: self.sigactions.iter().map(|(&k, &v)| (k, v)).collect(),
             sigmask: self.sigmask,
             mmap_backings: self
@@ -1677,15 +1643,7 @@ impl TrampolineTable {
             }
             mem.write_u32(uc, addr, slot_insn)?;
         }
-        self.pthread_keys = state.pthread_keys.into_iter().collect();
         self.next_pthread_key = state.next_pthread_key;
-        self.next_pthread_tid = state.next_pthread_tid;
-        self.pending_threads = state
-            .pending_threads
-            .into_iter()
-            .map(|(tid, f, a)| (tid, (f, a)))
-            .collect();
-        self.pthread_exit_stack = state.pthread_exit_stack;
         self.sigactions = state.sigactions.into_iter().collect();
         self.sigmask = state.sigmask;
         self.mmap_backings = state.mmap_backings.into_iter().collect();
@@ -1720,7 +1678,6 @@ impl TrampolineTable {
             self.next_data_addr = hd.next_data_addr;
             self.data_mapped_end = hd.data_mapped_end;
         } else {
-            // 兼容旧版未含 [emu:hle_data] 的 .rtape：清空旧元数据，后续按需延迟重建映射
             self.data_symbols.clear();
             self.next_data_addr = HLE_DATA_BASE;
             self.data_mapped_end = HLE_DATA_BASE;
@@ -1728,6 +1685,11 @@ impl TrampolineTable {
         self.initialized = true;
         self.strtok_state_ptr = 0;
         self.threads.reset_for_tape_restore();
+        for (k, v) in state.pthread_keys {
+            self.threads
+                .pthread_keys
+                .insert((crate::os::MAIN_THREAD_TID, k), v);
+        }
         Ok(())
     }
 }
@@ -1735,11 +1697,7 @@ impl TrampolineTable {
 /// HLE 跳板表内存快照（供 `EmuSnapshot` 轻量回滚，保护 Guest 堆地址关联表不发生 UAF/错位）
 #[derive(Debug, Clone)]
 pub(crate) struct TrampolineSnapshot {
-    pthread_keys: HashMap<u32, u64>,
     next_pthread_key: u32,
-    next_pthread_tid: u64,
-    pending_threads: HashMap<u64, (u64, u64)>,
-    pthread_exit_stack: Vec<(u64, u64)>,
     sigactions: HashMap<i32, [u8; 32]>,
     sigmask: u64,
     mmap_backings: HashMap<u64, MmapFileBacking>,
@@ -1756,7 +1714,7 @@ pub(crate) struct TrampolineSnapshot {
     threads: crate::os::ThreadManager,
 }
 
-/// HLE 数据符号区可序列化状态（供 `.rtape` 尾部扩展块 `"HLED"` 持久化，向后兼容旧磁带）
+/// HLE 数据符号区可序列化状态（供 `.rtape` 持久化）
 #[derive(Debug, Clone)]
 pub(crate) struct HleDataTapeState {
     pub data_symbols: Vec<(String, u64, u64)>,
@@ -1770,9 +1728,6 @@ pub(crate) struct TrampolineTapeState {
     pub slot_names: Vec<String>,
     pub pthread_keys: Vec<(u32, u64)>,
     pub next_pthread_key: u32,
-    pub next_pthread_tid: u64,
-    pub pending_threads: Vec<(u64, u64, u64)>,
-    pub pthread_exit_stack: Vec<(u64, u64)>,
     pub sigactions: Vec<(i32, [u8; 32])>,
     pub sigmask: u64,
     pub mmap_backings: Vec<(u64, MmapFileBacking)>,
@@ -3823,8 +3778,7 @@ where
                         let abs_time = (flags & 1) != 0;
                         let yield_wake = {
                             let (table, _, vfs) = get_state(uc.get_data_mut());
-                            if table.threads.enabled
-                                && table.threads.in_scheduler_loop
+                            if table.threads.in_scheduler_loop
                                 && table.threads.current_tid != crate::os::MAIN_THREAD_TID
                                 && table.threads.has_other_live_threads(table.threads.current_tid)
                             {
@@ -4464,7 +4418,10 @@ where
                 let (table, _, _) = get_state(uc.get_data_mut());
                 let k = table.next_pthread_key;
                 table.next_pthread_key += 1;
-                table.pthread_keys.insert(k, 0);
+                table
+                    .threads
+                    .pthread_keys
+                    .insert((crate::os::MAIN_THREAD_TID, k), 0);
                 k
             };
             if x0 != 0 {
@@ -4475,26 +4432,18 @@ where
         HleBuiltin::PthreadSetSpecific => {
             let (table, _, _) = get_state(uc.get_data_mut());
             let cur_tid = table.threads.current_tid;
-            if cur_tid == crate::os::MAIN_THREAD_TID {
-                table.pthread_keys.insert(x0 as u32, x1);
-            } else {
-                table.threads.worker_pthread_keys.insert((cur_tid, x0 as u32), x1);
-            }
+            table.threads.pthread_keys.insert((cur_tid, x0 as u32), x1);
             0
         }
         HleBuiltin::PthreadGetSpecific => {
             let (table, _, _) = get_state(uc.get_data_mut());
             let cur_tid = table.threads.current_tid;
-            if cur_tid == crate::os::MAIN_THREAD_TID {
-                table.pthread_keys.get(&(x0 as u32)).copied().unwrap_or(0)
-            } else {
-                table
-                    .threads
-                    .worker_pthread_keys
-                    .get(&(cur_tid, x0 as u32))
-                    .copied()
-                    .unwrap_or(0)
-            }
+            table
+                .threads
+                .pthread_keys
+                .get(&(cur_tid, x0 as u32))
+                .copied()
+                .unwrap_or(0)
         }
         HleBuiltin::Socket => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
@@ -5894,21 +5843,10 @@ where
         HleBuiltin::PthreadCreate => {
             // int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg)
             let tid_ptr = x0;
-            let start_routine = x2;
-            let arg = x3;
-            let tid = {
-                let (table, _, _) = get_state(uc.get_data_mut());
-                if table.threads.enabled {
-                    table.threads.register_worker(start_routine, arg)
-                } else {
-                    let tid = table.next_pthread_tid;
-                    table.next_pthread_tid += 1;
-                    if start_routine != 0 {
-                        table.pending_threads.insert(tid, (start_routine, arg));
-                    }
-                    tid
-                }
-            };
+            let tid = get_state(uc.get_data_mut())
+                .0
+                .threads
+                .register_worker(x2, x3);
             if tid_ptr != 0 {
                 let _ = uc.mem_write(tid_ptr, &tid.to_le_bytes());
             }
@@ -5916,100 +5854,32 @@ where
         }
         HleBuiltin::PthreadJoin => {
             // int pthread_join(pthread_t thread, void **retval)
-            let cur_sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
-            enum JoinAction {
-                Yield,
-                InlineStub {
-                    start_routine: u64,
-                    arg: u64,
-                    retval_slot: u64,
-                },
-                ImmediateRet(Option<u64>),
-            }
-            let action = {
+            let yield_wait = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                while let Some(&(frame_sp, _)) = table.pthread_exit_stack.last() {
-                    if frame_sp < cur_sp {
-                        table.pthread_exit_stack.pop();
-                    } else {
-                        break;
-                    }
-                }
-                let dummy_slot = table.errno_addr + 8;
-                let retval_slot = if x1 != 0 { x1 } else { dummy_slot };
-                if table.threads.enabled && table.threads.in_scheduler_loop {
-                    match table.threads.thread(x0).map(|t| (t.state, t.entry_pc, t.arg_x0)) {
-                        Some((crate::os::ThreadBlockState::Finished(val), _, _)) => {
-                            if let Some(t) = table.threads.thread_mut(x0) {
-                                t.joined = true;
-                            }
-                            JoinAction::ImmediateRet(Some(val))
+                match table.threads.thread(x0).map(|t| t.state) {
+                    Some(crate::os::ThreadBlockState::Finished(val)) => {
+                        if let Some(t) = table.threads.thread_mut(x0) {
+                            t.joined = true;
                         }
-                        Some(_) => {
-                            table.threads.pending_yield =
-                                Some(crate::os::ThreadYieldRequest::BlockJoin {
-                                    target_tid: x0,
-                                    retval_ptr: x1,
-                                });
-                            JoinAction::Yield
-                        }
-                        None => JoinAction::ImmediateRet(None),
+                        Ok(Some(val))
                     }
-                } else if table.threads.enabled {
-                    // 非调度循环内（如 .init_array 期间）回退到内联跳板同步执行
-                    match table.threads.thread(x0).map(|t| (t.state, t.entry_pc, t.arg_x0)) {
-                        Some((crate::os::ThreadBlockState::Finished(val), _, _)) => {
-                            if let Some(t) = table.threads.thread_mut(x0) {
-                                t.joined = true;
-                            }
-                            JoinAction::ImmediateRet(Some(val))
-                        }
-                        Some((_, start_routine, arg)) if start_routine != 0 => {
-                            table
-                                .pthread_exit_stack
-                                .push((cur_sp.wrapping_sub(32), retval_slot));
-                            if let Some(t) = table.threads.thread_mut(x0) {
-                                t.state = crate::os::ThreadBlockState::Finished(0);
-                                t.joined = true;
-                            }
-                            JoinAction::InlineStub {
-                                start_routine,
-                                arg,
-                                retval_slot,
-                            }
-                        }
-                        _ => JoinAction::ImmediateRet(None),
+                    Some(_) if table.threads.in_scheduler_loop => {
+                        table.threads.pending_yield =
+                            Some(crate::os::ThreadYieldRequest::BlockJoin {
+                                target_tid: x0,
+                                retval_ptr: x1,
+                            });
+                        Err(())
                     }
-                } else if let Some((start_routine, arg)) = table.pending_threads.remove(&x0) {
-                    table
-                        .pthread_exit_stack
-                        .push((cur_sp.wrapping_sub(32), retval_slot));
-                    JoinAction::InlineStub {
-                        start_routine,
-                        arg,
-                        retval_slot,
-                    }
-                } else {
-                    JoinAction::ImmediateRet(None)
+                    _ => Ok(None),
                 }
             };
-            match action {
-                JoinAction::Yield => {
+            match yield_wait {
+                Err(()) => {
                     let _ = CpuBackend::stop(uc);
                     return;
                 }
-                JoinAction::InlineStub {
-                    start_routine,
-                    arg,
-                    retval_slot,
-                } => {
-                    let _ = uc.reg_write(RegisterARM64::X0, arg);
-                    let _ = uc.reg_write(RegisterARM64::X1, start_routine);
-                    let _ = uc.reg_write(RegisterARM64::X2, retval_slot);
-                    let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR);
-                    return;
-                }
-                JoinAction::ImmediateRet(val_opt) => {
+                Ok(val_opt) => {
                     if x1 != 0 {
                         let _ = uc.mem_write(x1, &val_opt.unwrap_or(0).to_le_bytes());
                     }
@@ -6018,21 +5888,14 @@ where
             }
         }
         HleBuiltin::PthreadDetach => {
-            let (table, _, _) = get_state(uc.get_data_mut());
-            if table.threads.enabled {
-                table.threads.detach(x0);
-            } else {
-                table.pending_threads.remove(&x0);
-            }
+            get_state(uc.get_data_mut()).0.threads.detach(x0);
             0
         }
         HleBuiltin::PthreadExit => {
             // void pthread_exit(void *retval)
-            let cur_sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
             let exit_worker = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                if table.threads.enabled
-                    && table.threads.in_scheduler_loop
+                if table.threads.in_scheduler_loop
                     && table.threads.current_tid != crate::os::MAIN_THREAD_TID
                 {
                     table.threads.pending_yield =
@@ -6046,25 +5909,6 @@ where
                 let _ = CpuBackend::stop(uc);
                 return;
             }
-            let frame = {
-                let (table, _, _) = get_state(uc.get_data_mut());
-                if let Some(&(frame_sp, _)) = table.pthread_exit_stack.last() {
-                    if cur_sp <= frame_sp {
-                        table.pthread_exit_stack.pop()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((frame_sp, retval_slot)) = frame {
-                let _ = uc.reg_write(RegisterARM64::SP, frame_sp);
-                let _ = uc.reg_write(RegisterARM64::X19, retval_slot);
-                let _ = uc.reg_write(RegisterARM64::X0, x0);
-                let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR + 16);
-                return;
-            }
             get_state(uc.get_data_mut()).2.stop_requested = true;
             let _ = uc.reg_write(RegisterARM64::X0, x0);
             let _ = CpuBackend::stop(uc);
@@ -6073,10 +5917,7 @@ where
         HleBuiltin::SchedYield => {
             let should_yield = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                if table.threads.enabled
-                    && table.threads.in_scheduler_loop
-                    && table.threads.has_ready_threads()
-                {
+                if table.threads.in_scheduler_loop && table.threads.has_ready_threads() {
                     table.threads.pending_yield =
                         Some(crate::os::ThreadYieldRequest::YieldNow {
                             resume_ret: 0,
@@ -6103,36 +5944,26 @@ where
         }
         HleBuiltin::PthreadMutexTrylock => {
             let (table, _, _) = get_state(uc.get_data_mut());
-            if !table.threads.enabled {
+            let tid = table.threads.current_tid;
+            if table.threads.mutex_try_acquire(x0, tid) {
                 0
             } else {
-                let tid = table.threads.current_tid;
-                if table.threads.mutex_try_acquire(x0, tid) {
-                    0
-                } else {
-                    crate::os::PTHREAD_EBUSY
-                }
+                crate::os::PTHREAD_EBUSY
             }
         }
         HleBuiltin::PthreadMutexLock => {
             let should_yield = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                if !table.threads.enabled {
-                    false
+                let tid = table.threads.current_tid;
+                if !table.threads.mutex_try_acquire(x0, tid) && table.threads.in_scheduler_loop {
+                    table.threads.pending_yield =
+                        Some(crate::os::ThreadYieldRequest::BlockMutex {
+                            mutex: x0,
+                            resume_ret: 0,
+                        });
+                    true
                 } else {
-                    let tid = table.threads.current_tid;
-                    if table.threads.mutex_try_acquire(x0, tid) {
-                        false
-                    } else if table.threads.in_scheduler_loop {
-                        table.threads.pending_yield =
-                            Some(crate::os::ThreadYieldRequest::BlockMutex {
-                                mutex: x0,
-                                resume_ret: 0,
-                            });
-                        true
-                    } else {
-                        false
-                    }
+                    false
                 }
             };
             if should_yield {
@@ -6143,10 +5974,8 @@ where
         }
         HleBuiltin::PthreadMutexUnlock => {
             let (table, _, _) = get_state(uc.get_data_mut());
-            if table.threads.enabled {
-                let tid = table.threads.current_tid;
-                table.threads.mutex_unlock(x0, tid);
-            }
+            let tid = table.threads.current_tid;
+            table.threads.mutex_unlock(x0, tid);
             0
         }
         HleBuiltin::PthreadCondattrInit => {
@@ -6191,8 +6020,7 @@ where
             let should_yield = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 let cur_tid = table.threads.current_tid;
-                if table.threads.enabled
-                    && table.threads.in_scheduler_loop
+                if table.threads.in_scheduler_loop
                     && table.threads.has_other_live_threads(cur_tid)
                 {
                     table.threads.mutex_unlock(x1, cur_tid);
@@ -6247,8 +6075,7 @@ where
                         let cur_tid = table.threads.current_tid;
                         if now_ns >= deadline_ns {
                             TimedWaitOutcome::TimedOut
-                        } else if table.threads.enabled
-                            && table.threads.in_scheduler_loop
+                        } else if table.threads.in_scheduler_loop
                             && table.threads.has_other_live_threads(cur_tid)
                         {
                             table.threads.mutex_unlock(x1, cur_tid);
@@ -7277,8 +7104,7 @@ where
     let wake_ns_opt = {
         let (table, _, vfs) = get_state(uc.get_data_mut());
         let cur_tid = table.threads.current_tid;
-        if table.threads.enabled
-            && table.threads.in_scheduler_loop
+        if table.threads.in_scheduler_loop
             && cur_tid != crate::os::MAIN_THREAD_TID
             && table.threads.has_other_live_threads(cur_tid)
         {

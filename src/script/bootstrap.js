@@ -671,9 +671,6 @@
             limits && limits.maxInstructions !== undefined ? Number(limits.maxInstructions) : 0;
           __native.emuSetLimits(emuId, timeoutMs, maxInsns);
         },
-        setThreadDispatcher(enabled) {
-          __native.emuSetThreadDispatcher(emuId, Boolean(enabled));
-        },
         runThreads(timeoutMs = 5000) {
           return __native.emuRunThreads(emuId, Number(timeoutMs));
         },
@@ -1791,9 +1788,6 @@
       const requestedBackend =
         safeOpts.backend !== undefined && safeOpts.backend !== null ? String(safeOpts.backend) : "unicorn";
       const emuId = __native.emuCreate(packageName, searchPaths, hleAccel, heapSize, requestedBackend);
-      if (safeOpts.threadDispatcher !== undefined) {
-        __native.emuSetThreadDispatcher(emuId, Boolean(safeOpts.threadDispatcher));
-      }
       return buildEmuHandle(emuId, safeOpts, null, parsedClock);
     },
     loadTape(path, opts = {}) {

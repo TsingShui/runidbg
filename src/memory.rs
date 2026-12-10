@@ -921,8 +921,8 @@ impl MemoryManager {
         target_heap: BumpAllocator,
         brk_cursor: u64,
         mmap_cursor: u64,
-        target_host_scratch: Option<BumpAllocator>,
-        target_freeze_layout: Option<bool>,
+        target_host_scratch: BumpAllocator,
+        target_freeze_layout: bool,
     ) -> EmuResult<()> {
         const MIN_GUEST_VA: u64 = 0x1_0000;
         const MAX_GUEST_VA: u64 = 0x0001_0000_0000_0000;
@@ -1066,19 +1066,8 @@ impl MemoryManager {
             scratch_mapped_end += PAGE_SIZE;
         }
         self.host_scratch_mapped_end = scratch_mapped_end;
-        if let Some(hs) = target_host_scratch {
-            self.host_scratch = hs;
-        } else {
-            // 兼容旧版未含 SCRT 尾部块的磁带：若已存在 [host-scratch] 页，将游标推进到映射上界以防 UAF 覆写
-            let mut hs = BumpAllocator::new(HOST_SCRATCH_BASE, HOST_SCRATCH_SIZE);
-            if scratch_mapped_end > HOST_SCRATCH_BASE {
-                let _ = hs.alloc(scratch_mapped_end - HOST_SCRATCH_BASE, 16);
-            }
-            self.host_scratch = hs;
-        }
-        if let Some(fl) = target_freeze_layout {
-            self.freeze_layout = fl;
-        }
+        self.host_scratch = target_host_scratch;
+        self.freeze_layout = target_freeze_layout;
         self.heap_alloc_log.clear();
         self.active_heap_allocs.clear();
         self.next_alloc_seq = 1;

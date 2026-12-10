@@ -44,7 +44,7 @@ use crate::os::vfs::{OpenFile, OpenFileKind, VfsTapeState};
 
 /// 磁带文件魔数与版本号
 pub const TAPE_MAGIC: &[u8; 8] = b"RTAPE001";
-pub const TAPE_VERSION: u32 = 2;
+pub const TAPE_VERSION: u32 = 3;
 const TAPE_FLAG_ZLIB: u32 = 1 << 0;
 
 const CHUNK_BASE_CHECKPOINT: u32 = 1;
@@ -237,8 +237,8 @@ pub(crate) struct TapeFullState {
     pub heap: BumpAllocator,
     pub brk_cursor: u64,
     pub mmap_cursor: u64,
-    pub host_scratch: Option<BumpAllocator>,
-    pub freeze_layout: Option<bool>,
+    pub host_scratch: BumpAllocator,
+    pub freeze_layout: bool,
     /// 仅存非零 4KB 页（空页稀疏省略）
     pub nonzero_pages: BTreeMap<u64, [u8; 4096]>,
     pub linker: LinkerTapeState,
@@ -264,8 +264,8 @@ struct TapeCheckpointChunk {
     heap: BumpAllocator,
     brk_cursor: u64,
     mmap_cursor: u64,
-    host_scratch: Option<BumpAllocator>,
-    freeze_layout: Option<bool>,
+    host_scratch: BumpAllocator,
+    freeze_layout: bool,
     linker: LinkerTapeState,
     trampolines: TrampolineTapeState,
     jni: JniTapeState,
@@ -1146,6 +1146,22 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     }
     w.u64(c.brk_cursor);
     w.u64(c.mmap_cursor);
+    w.bool(c.freeze_layout);
+    let hs = c.host_scratch.export_raw();
+    w.u64(hs.base);
+    w.u64(hs.size);
+    w.u64(hs.cursor);
+    w.u64(hs.in_use);
+    w.len_u32(hs.free_blocks.len())?;
+    for (k, v) in hs.free_blocks {
+        w.u64(k);
+        w.u64(v);
+    }
+    w.len_u32(hs.allocated.len())?;
+    for (k, v) in hs.allocated {
+        w.u64(k);
+        w.u64(v);
+    }
 
     // 4. Pages (Base or Delta)
     w.len_u32(c.removed_pages.len())?;
@@ -1221,18 +1237,6 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.u64(v);
     }
     w.u32(c.trampolines.next_pthread_key);
-    w.u64(c.trampolines.next_pthread_tid);
-    w.len_u32(c.trampolines.pending_threads.len())?;
-    for &(tid, f, a) in &c.trampolines.pending_threads {
-        w.u64(tid);
-        w.u64(f);
-        w.u64(a);
-    }
-    w.len_u32(c.trampolines.pthread_exit_stack.len())?;
-    for &(a, b) in &c.trampolines.pthread_exit_stack {
-        w.u64(a);
-        w.u64(b);
-    }
     w.len_u32(c.trampolines.sigactions.len())?;
     for &(sig, ref act) in &c.trampolines.sigactions {
         w.i32(sig);
@@ -1317,6 +1321,17 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     }
     w.u64(c.trampolines.lcg48_state);
     w.u64(c.trampolines.errno_addr);
+    w.bool(c.trampolines.hle_data.is_some());
+    if let Some(ref hd) = c.trampolines.hle_data {
+        w.u64(hd.next_data_addr);
+        w.u64(hd.data_mapped_end);
+        w.len_u32(hd.data_symbols.len())?;
+        for (name, addr, sz) in &hd.data_symbols {
+            w.str(name)?;
+            w.u64(*addr);
+            w.u64(*sz);
+        }
+    }
 
     // 7. JNI
     w.str(&c.jni.package_name)?;
@@ -1405,7 +1420,13 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     }
     w.i32(c.vfs.next_fd);
     w.u64(c.vfs.rng_state);
+    w.u64(c.vfs.libc_rand_state);
     w.u64(c.vfs.mono_clock_ns);
+    w.u64(c.vfs.boot_clock_ns);
+    w.u64(c.vfs.clock_step_ns);
+    w.i64(c.vfs.realtime_offset_ns);
+    w.bool(c.vfs.boot_clock_explicit);
+    w.u64(c.vfs.real_clock_advance_ns);
     w.bool(c.vfs.use_real_clock);
     encode_net_state(&mut w, &c.vfs.net)?;
     w.len_u32(c.vfs.popen_outputs.len())?;
@@ -1417,67 +1438,6 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     for &(k, v) in &c.vfs.auxv_overrides {
         w.u64(k);
         w.u64(v);
-    }
-
-    // 9. 可选尾部扩展块（魔数 "SCRT" = 0x5343_5254，完全向后兼容旧版 .rtape）：
-    //    持久化 [host-scratch] 隔离分配器元数据与 freeze_layout 标志，防止倒带/恢复后 UAF 或 UnmappedMemory
-    if let Some(ref hs) = c.host_scratch {
-        w.u32(0x5343_5254);
-        w.bool(c.freeze_layout.unwrap_or(false));
-        let raw = hs.export_raw();
-        w.u64(raw.base);
-        w.u64(raw.size);
-        w.u64(raw.cursor);
-        w.u64(raw.in_use);
-        w.len_u32(raw.free_blocks.len())?;
-        for (k, v) in raw.free_blocks {
-            w.u64(k);
-            w.u64(v);
-        }
-        w.len_u32(raw.allocated.len())?;
-        for (k, v) in raw.allocated {
-            w.u64(k);
-            w.u64(v);
-        }
-    }
-    // 10. 可选尾部扩展块（魔数 "RNG2" = 0x524E_4732，完全向后兼容旧版 .rtape）：
-    //     持久化独立 libc `rand()`/`srand()` PRNG 状态，与 OS 熵源 `rng_state` 严格分离
-    w.u32(0x524E_4732);
-    w.u64(c.vfs.libc_rand_state);
-    // 11. 可选尾部扩展块（魔数 "HLED" = 0x484C_4544，完全向后兼容旧版 .rtape）：
-    //     持久化 HLE 数据符号区元数据（`data_symbols`、`next_data_addr`、`data_mapped_end`），防止倒带/恢复后地址重叠或未映射崩溃
-    if let Some(ref hd) = c.trampolines.hle_data {
-        w.u32(0x484C_4544);
-        w.u64(hd.next_data_addr);
-        w.u64(hd.data_mapped_end);
-        w.len_u32(hd.data_symbols.len())?;
-        for (name, addr, sz) in &hd.data_symbols {
-            w.str(name)?;
-            w.u64(*addr);
-            w.u64(*sz);
-        }
-    }
-    // 12. 可选尾部扩展块（魔数 "BCLK" = 0x4243_4C4B，完全向后兼容旧版 .rtape）：
-    //     持久化虚拟开机时间戳 `boot_clock_ns`，确保 TT 关键帧/微快照跨 `sleep` 恢复后 `sysinfo().uptime` 严格一致
-    if let Some(boot_ns) = c.vfs.boot_clock_ns {
-        w.u32(0x4243_4C4B);
-        w.u64(boot_ns);
-    }
-    // 13. 可选尾部扩展块（魔数 "NCLK" = 0x4E43_4C4B，仅在非默认值时写入以保证默认磁带对旧解码器向前兼容）：
-    //     持久化纳秒步进 `clock_step_ns` 与 `CLOCK_REALTIME` 偏移 `realtime_offset_ns`
-    let step_val = c.vfs.clock_step_ns.unwrap_or(1_000_000);
-    let rt_off_val = c.vfs.realtime_offset_ns.unwrap_or(0);
-    if step_val != 1_000_000 || rt_off_val != 0 {
-        w.u32(0x4E43_4C4B);
-        w.u64(step_val);
-        w.i64(rt_off_val);
-    }
-    // 14. 可选尾部扩展块（魔数 "XCLK" = 0x5843_4C4B，仅在显式 boot_clock 或实钟累积快进非零时写入）：
-    //     持久化 `boot_clock_explicit` 标志与 `real_clock_advance_ns`
-    if c.vfs.boot_clock_explicit || c.vfs.real_clock_advance_ns != 0 {
-        w.u32(0x5843_4C4B);
-        w.u8(u8::from(c.vfs.boot_clock_explicit));
-        w.u64(c.vfs.real_clock_advance_ns);
     }
     Ok(())
 }
@@ -1603,6 +1563,41 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     });
     let brk_cursor = r.u64()?;
     let mmap_cursor = r.u64()?;
+    let freeze_layout = r.bool()?;
+    let s_base = r.u64()?;
+    let s_size = r.u64()?;
+    let s_cursor = r.u64()?;
+    let s_in_use = r.u64()?;
+    let s_end = s_base
+        .checked_add(s_size)
+        .ok_or_else(|| EmuError::Backend("host_scratch base+size 溢出".into()))?;
+    if s_base != crate::memory::HOST_SCRATCH_BASE
+        || s_size != crate::memory::HOST_SCRATCH_SIZE
+        || s_cursor < s_base
+        || s_cursor > s_end
+    {
+        return Err(EmuError::Backend(format!(
+            "host_scratch 元数据越界: base=0x{s_base:x}, size=0x{s_size:x}, cursor=0x{s_cursor:x}"
+        )));
+    }
+    let (sf_len, sf_cap) = r.read_count(16)?;
+    let mut s_free = Vec::with_capacity(sf_cap);
+    for _ in 0..sf_len {
+        s_free.push((r.u64()?, r.u64()?));
+    }
+    let (sa_len, sa_cap) = r.read_count(16)?;
+    let mut s_alloc = Vec::with_capacity(sa_cap);
+    for _ in 0..sa_len {
+        s_alloc.push((r.u64()?, r.u64()?));
+    }
+    let host_scratch = BumpAllocator::from_raw(crate::memory::BumpAllocatorRaw {
+        base: s_base,
+        size: s_size,
+        cursor: s_cursor,
+        free_blocks: s_free,
+        allocated: s_alloc,
+        in_use: s_in_use,
+    });
 
     // 4. Pages
     let (removed_len, removed_cap) = r.read_count(8)?;
@@ -1722,17 +1717,6 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         pthread_keys.push((r.u32()?, r.u64()?));
     }
     let next_pthread_key = r.u32()?;
-    let next_pthread_tid = r.u64()?;
-    let (pt_len, pt_cap) = r.read_count(24)?;
-    let mut pending_threads = Vec::with_capacity(pt_cap);
-    for _ in 0..pt_len {
-        pending_threads.push((r.u64()?, r.u64()?, r.u64()?));
-    }
-    let (pe_len, pe_cap) = r.read_count(16)?;
-    let mut pthread_exit_stack = Vec::with_capacity(pe_cap);
-    for _ in 0..pe_len {
-        pthread_exit_stack.push((r.u64()?, r.u64()?));
-    }
     let (sig_len, sig_cap) = r.read_count(36)?;
     let mut sigactions = Vec::with_capacity(sig_cap);
     for _ in 0..sig_len {
@@ -1870,13 +1854,49 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     }
     let lcg48_state = r.u64()?;
     let errno_addr = r.u64()?;
-    let mut trampolines = TrampolineTapeState {
+    let has_hle_data = r.bool()?;
+    let hle_data = if has_hle_data {
+        let next_data_addr = r.u64()?;
+        let data_mapped_end = r.u64()?;
+        let hle_base = crate::loader::trampoline::HLE_DATA_BASE;
+        let hle_limit = hle_base + crate::loader::trampoline::HLE_DATA_SIZE;
+        if next_data_addr < hle_base
+            || next_data_addr > data_mapped_end
+            || data_mapped_end > hle_limit
+            || (data_mapped_end & (PAGE_SIZE - 1)) != 0
+        {
+            return Err(EmuError::Backend(format!(
+                "HLE 数据区元数据越界或未对齐: next=0x{next_data_addr:x}, mapped_end=0x{data_mapped_end:x}"
+            )));
+        }
+        let (ds_len, ds_cap) = r.read_count(20)?;
+        let mut data_symbols = Vec::with_capacity(ds_cap);
+        for _ in 0..ds_len {
+            let name = r.str()?;
+            let addr = r.u64()?;
+            let sz = r.u64()?;
+            if sz == 0
+                || addr < hle_base
+                || addr.checked_add(sz).is_none_or(|end| end > next_data_addr)
+            {
+                return Err(EmuError::Backend(format!(
+                    "HLE 数据符号地址或尺寸越界: {name} @ 0x{addr:x} (sz={sz}, next=0x{next_data_addr:x})"
+                )));
+            }
+            data_symbols.push((name, addr, sz));
+        }
+        Some(crate::loader::trampoline::HleDataTapeState {
+            data_symbols,
+            next_data_addr,
+            data_mapped_end,
+        })
+    } else {
+        None
+    };
+    let trampolines = TrampolineTapeState {
         slot_names,
         pthread_keys,
         next_pthread_key,
-        next_pthread_tid,
-        pending_threads,
-        pthread_exit_stack,
         sigactions,
         sigmask,
         mmap_backings,
@@ -1889,7 +1909,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         loaded_modules,
         lcg48_state,
         errno_addr,
-        hle_data: None,
+        hle_data,
     };
 
     // 7. JNI
@@ -2009,7 +2029,14 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     }
     let next_fd = r.i32()?;
     let rng_state = r.u64()?;
+    let raw_libc_rand = r.u64()?;
+    let libc_rand_state = if raw_libc_rand == 0 { 1 } else { raw_libc_rand };
     let mono_clock_ns = r.u64()?;
+    let boot_clock_ns = r.u64()?;
+    let clock_step_ns = r.u64()?;
+    let realtime_offset_ns = r.i64()?;
+    let boot_clock_explicit = r.bool()?;
+    let real_clock_advance_ns = r.u64()?;
     let use_real_clock = r.bool()?;
     let net = decode_net_state(r)?;
     let (po_len, po_cap) = r.read_count(8)?;
@@ -2022,7 +2049,13 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     for _ in 0..av_len {
         auxv_overrides.push((r.u64()?, r.u64()?));
     }
-    let mut vfs = VfsTapeState {
+    if r.remaining() != 0 {
+        return Err(EmuError::Backend(format!(
+            "checkpoint payload 存在未消费的尾部字节: {} bytes",
+            r.remaining()
+        )));
+    }
+    let vfs = VfsTapeState {
         package_name: vfs_pkg,
         pid,
         ppid,
@@ -2036,133 +2069,18 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         fds,
         next_fd,
         rng_state,
-        libc_rand_state: 1,
+        libc_rand_state,
         mono_clock_ns,
-        boot_clock_ns: None,
-        clock_step_ns: None,
-        realtime_offset_ns: None,
-        boot_clock_explicit: false,
-        real_clock_advance_ns: 0,
+        boot_clock_ns,
+        clock_step_ns,
+        realtime_offset_ns,
+        boot_clock_explicit,
+        real_clock_advance_ns,
         use_real_clock,
         net,
         popen_outputs,
         auxv_overrides,
     };
-
-    let mut host_scratch = None;
-    let mut freeze_layout = None;
-    let mut seen_scrt = false;
-    let mut seen_rng2 = false;
-    let mut seen_hled = false;
-    let mut seen_bclk = false;
-    let mut seen_nclk = false;
-    let mut seen_xclk = false;
-    while r.remaining() > 0 {
-        let tag = r.u32()?;
-        match tag {
-            0x5343_5254 if !seen_scrt => {
-                seen_scrt = true;
-                let fl = r.bool()?;
-                let s_base = r.u64()?;
-                let s_size = r.u64()?;
-                let s_cursor = r.u64()?;
-                let s_in_use = r.u64()?;
-                let s_end = s_base.checked_add(s_size).ok_or_else(|| {
-                    EmuError::Backend("SCRT 尾部块 host_scratch base+size 溢出".into())
-                })?;
-                if s_base != crate::memory::HOST_SCRATCH_BASE
-                    || s_size != crate::memory::HOST_SCRATCH_SIZE
-                    || s_cursor < s_base
-                    || s_cursor > s_end
-                {
-                    return Err(EmuError::Backend(format!(
-                        "SCRT 尾部块 host_scratch 元数据越界: base=0x{s_base:x}, size=0x{s_size:x}, cursor=0x{s_cursor:x}"
-                    )));
-                }
-                let (sf_len, sf_cap) = r.read_count(16)?;
-                let mut s_free = Vec::with_capacity(sf_cap);
-                for _ in 0..sf_len {
-                    s_free.push((r.u64()?, r.u64()?));
-                }
-                let (sa_len, sa_cap) = r.read_count(16)?;
-                let mut s_alloc = Vec::with_capacity(sa_cap);
-                for _ in 0..sa_len {
-                    s_alloc.push((r.u64()?, r.u64()?));
-                }
-                host_scratch = Some(BumpAllocator::from_raw(crate::memory::BumpAllocatorRaw {
-                    base: s_base,
-                    size: s_size,
-                    cursor: s_cursor,
-                    free_blocks: s_free,
-                    allocated: s_alloc,
-                    in_use: s_in_use,
-                }));
-                freeze_layout = Some(fl);
-            }
-            0x524E_4732 if !seen_rng2 => {
-                seen_rng2 = true;
-                let lr = r.u64()?;
-                vfs.libc_rand_state = if lr == 0 { 1 } else { lr };
-            }
-            0x484C_4544 if !seen_hled => {
-                seen_hled = true;
-                let next_data_addr = r.u64()?;
-                let data_mapped_end = r.u64()?;
-                let hle_base = crate::loader::trampoline::HLE_DATA_BASE;
-                let hle_limit = hle_base + crate::loader::trampoline::HLE_DATA_SIZE;
-                if next_data_addr < hle_base
-                    || next_data_addr > data_mapped_end
-                    || data_mapped_end > hle_limit
-                    || (data_mapped_end & (PAGE_SIZE - 1)) != 0
-                {
-                    return Err(EmuError::Backend(format!(
-                        "HLED 尾部块 HLE 数据区元数据越界或未对齐: next=0x{next_data_addr:x}, mapped_end=0x{data_mapped_end:x}"
-                    )));
-                }
-                let (ds_len, ds_cap) = r.read_count(20)?;
-                let mut data_symbols = Vec::with_capacity(ds_cap);
-                for _ in 0..ds_len {
-                    let name = r.str()?;
-                    let addr = r.u64()?;
-                    let sz = r.u64()?;
-                    if sz == 0
-                        || addr < hle_base
-                        || addr.checked_add(sz).is_none_or(|end| end > next_data_addr)
-                    {
-                        return Err(EmuError::Backend(format!(
-                            "HLED 尾部块数据符号地址或尺寸越界: {name} @ 0x{addr:x} (sz={sz}, next=0x{next_data_addr:x})"
-                        )));
-                    }
-                    data_symbols.push((name, addr, sz));
-                }
-                trampolines.hle_data = Some(crate::loader::trampoline::HleDataTapeState {
-                    data_symbols,
-                    next_data_addr,
-                    data_mapped_end,
-                });
-            }
-            0x4243_4C4B if !seen_bclk => {
-                seen_bclk = true;
-                vfs.boot_clock_ns = Some(r.u64()?);
-            }
-            0x4E43_4C4B if !seen_nclk => {
-                seen_nclk = true;
-                vfs.clock_step_ns = Some(r.u64()?);
-                vfs.realtime_offset_ns = Some(r.i64()?);
-            }
-            0x5843_4C4B if !seen_xclk => {
-                seen_xclk = true;
-                let flags = r.u8()?;
-                vfs.boot_clock_explicit = (flags & 1) != 0;
-                vfs.real_clock_advance_ns = r.u64()?;
-            }
-            other => {
-                return Err(EmuError::Backend(format!(
-                    "无效或重复的 checkpoint 尾部扩展块魔数: 0x{other:08x}"
-                )));
-            }
-        }
-    }
 
     Ok(TapeCheckpointChunk {
         meta,
