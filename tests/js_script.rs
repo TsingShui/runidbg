@@ -1247,3 +1247,454 @@ fn js_builtin_jdk_and_android_models() {
     JsRunner::run_source_with_args(script, &[]).expect("built-in JDK/Android models test failed");
 }
 
+#[test]
+fn js_disasm_static_and_mem() {
+    let script = r#"
+        // 1. Emu.disasm with Uint8Array (default pc = 0 and custom pc / BigInt / hex string)
+        const bytes = Emu.asm("mov x0, #0x42; add x0, x0, #1; ret", 0x40001000);
+        const d0 = Emu.disasm(bytes);
+        if (d0.length !== 3) throw new Error("expected 3 insns, got " + d0.length);
+        if (d0[0].addr !== 0 || d0[0].addrHex !== "0x0000000000000000") {
+            throw new Error("unexpected default pc: " + JSON.stringify(d0[0]));
+        }
+        if (!d0[0].word.startsWith("0x") || d0[0].word.length !== 10) {
+            throw new Error("unexpected word format: " + d0[0].word);
+        }
+        if (!d0[0].asm.toLowerCase().includes("mov") || !d0[2].asm.toLowerCase().includes("ret")) {
+            throw new Error("unexpected disasm mnemonics: " + JSON.stringify(d0));
+        }
+
+        const dPc = Emu.disasm(bytes, 0x40001000n);
+        if (dPc[0].addr !== 0x40001000 || dPc[0].addrHex !== "0x0000000040001000") {
+            throw new Error("unexpected custom pc[0]: " + JSON.stringify(dPc[0]));
+        }
+        if (dPc[1].addr !== 0x40001004 || dPc[2].addrHex !== "0x0000000040001008") {
+            throw new Error("unexpected custom pc step: " + JSON.stringify(dPc));
+        }
+        // Subarray with non-zero byteOffset must only disassemble the slice
+        const dSub = Emu.disasm(bytes.subarray(4, 12), 0x40001004);
+        if (dSub.length !== 2 || dSub[0].asm !== dPc[1].asm || dSub[1].asm !== dPc[2].asm) {
+            throw new Error("subarray disasm mismatch: " + JSON.stringify(dSub));
+        }
+
+        // 2. Emu.disasm with hex string (whitespace + undecodable .word fallback + trailing partial bytes)
+        const hexWithWs = hex(bytes).replace(/(..)/g, "$1 ").trim() + "\n ff ff ff ff aa";
+        const dHex = Emu.disasm(hexWithWs, "0x1000");
+        if (dHex.length !== 4) {
+            throw new Error("expected 4 full words (ignoring trailing 1 byte), got " + dHex.length);
+        }
+        if (dHex[0].asm !== d0[0].asm || dHex[2].asm !== d0[2].asm) {
+            throw new Error("hex disasm mismatch with Uint8Array disasm");
+        }
+        if (dHex[3].word !== "0xffffffff" || dHex[3].asm !== ".word 0xffffffff" || dHex[3].addr !== 0x100c) {
+            throw new Error("fallback .word mismatch: " + JSON.stringify(dHex[3]));
+        }
+
+        // Validation errors on bad hex / bad input type
+        for (const bad of ["abc", "zzzz", 12345, null]) {
+            let threw = false;
+            try {
+                Emu.disasm(bad);
+            } catch (_) {
+                threw = true;
+            }
+            if (!threw) throw new Error("expected Emu.disasm to throw for " + String(bad));
+        }
+
+        // 3. emu.mem.disasm(addr, count?) + clamping (1..=256) + reentrant ctx.mem.disasm
+        const emu = Emu.create({ packageName: "com.test.disasm", hleAccel: true });
+        const codeBase = 0xdead1100;
+        const nWritten = emu.mem.patchAsm(codeBase, "mov x0, #0x42; add x0, x0, #1; ret");
+        if (nWritten !== 12) throw new Error("unexpected patchAsm bytes: " + nWritten);
+        emu.mem.writeU32(codeBase + 12, 0xffffffff);
+
+        const memDefault = emu.mem.disasm(codeBase);
+        if (memDefault.length !== 16) {
+            throw new Error("expected default count 16, got " + memDefault.length);
+        }
+        if (memDefault[0].addr !== codeBase || !memDefault[0].asm.toLowerCase().includes("mov")) {
+            throw new Error("unexpected mem.disasm[0]: " + JSON.stringify(memDefault[0]));
+        }
+        if (memDefault[3].asm !== ".word 0xffffffff") {
+            throw new Error("unexpected mem.disasm[3]: " + JSON.stringify(memDefault[3]));
+        }
+
+        // Clamp lower bound (0 -> 1) and upper bound (500 -> 256)
+        const memMin = emu.mem.disasm(codeBase, 0);
+        if (memMin.length !== 1) throw new Error("expected clamp min=1, got " + memMin.length);
+        const bigBuf = emu.mem.alloc(2048);
+        const memMax = emu.mem.disasm(bigBuf, 500);
+        if (memMax.length !== 256) throw new Error("expected clamp max=256, got " + memMax.length);
+
+        // Reentrant ctx.mem.disasm inside hook.code
+        let hookDisasm = null;
+        const hk = emu.hook.code(codeBase, (ctx, pc) => {
+            hookDisasm = ctx.mem.disasm(pc, 2);
+        }, { once: true });
+        const rv = emu.call(codeBase);
+        hk.detach();
+        if (rv !== 0x43) throw new Error("expected 0x43, got " + rv);
+        if (!hookDisasm || hookDisasm.length !== 2 || hookDisasm[0].addr !== codeBase) {
+            throw new Error("reentrant ctx.mem.disasm failed: " + JSON.stringify(hookDisasm));
+        }
+
+        let badCountThrew = false;
+        try {
+            emu.mem.disasm(codeBase, 1.5);
+        } catch (_) {
+            badCountThrew = true;
+        }
+        if (!badCountThrew) throw new Error("expected mem.disasm to reject non-integer count");
+    "#;
+
+    JsRunner::run_source_with_args(script, &[]).expect("JS disasm API test failed");
+}
+
+#[test]
+fn js_trace_dump_search_calltree_and_crypto_scan() {
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir().join(format!("runidbg_js_trace_parity_{pid}"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let idx_path = tmp_dir.join("parity.idx");
+    let rtrace_path = tmp_dir.join("parity.rtrace");
+
+    let script = r##"
+        const idxPath = args[0];
+        const rtracePath = args[1];
+
+        const emu = Emu.create({ packageName: "com.test.traceparity", hleAccel: true });
+        const codeBase = 0xdead1100;
+        const calleeAddr = codeBase + 0x100;
+
+        // Heap buffers for ASCII search, byte-pattern search, and crypto input/output detection
+        const asciiBuf = emu.mem.alloc(64);
+        const binBuf = emu.mem.alloc(64);
+        const cryptoIn = emu.mem.alloc(64);
+        const cryptoOut = emu.mem.alloc(64);
+        emu.mem.writeBytes(cryptoIn, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+
+        // Callee: execute several instructions so calltree sees a real child frame
+        emu.mem.patchAsm(calleeAddr, [
+            "mov x9, #1",
+            "add x9, x9, #2",
+            "add x9, x9, #3",
+            "add x9, x9, #4",
+            "mov x0, x9",
+            "ret",
+        ].join("\n"));
+
+        // Entry(x0=asciiBuf, x1=binBuf, x2=cryptoIn, x3=cryptoOut):
+        //  1) save lr/fp, call callee via BL
+        //  2) load 0x1337 into x10 (for searchVal)
+        //  3) store "RUNIDBG!" (8B) into [x0] (for searchAscii)
+        //  4) store 0xefbeadde (LE bytes: de ad be ef) into [x1] (for searchBytes)
+        //  5) read [x2], load MD5 IV constants into w11..w14, store result into [x3] (for cryptoScan)
+        //  6) restore lr/fp and return
+        emu.mem.patchAsm(codeBase, [
+            "stp x29, x30, [sp, #-16]!",
+            "mov x19, x0",
+            "mov x20, x1",
+            "mov x21, x2",
+            "mov x22, x3",
+            "bl #0xec",
+            "mov x10, #0x1337",
+            // "RUNIDBG!" LE u64: 'R'(52) 'U'(55) 'N'(4e) 'I'(49) 'D'(44) 'B'(42) 'G'(47) '!'(21)
+            "movz x11, #0x5552",
+            "movk x11, #0x494e, lsl #16",
+            "movk x11, #0x4244, lsl #32",
+            "movk x11, #0x2147, lsl #48",
+            "str x11, [x19]",
+            // 0xefbeadde LE -> bytes de ad be ef
+            "movz w12, #0xadde",
+            "movk w12, #0xefbe, lsl #16",
+            "str w12, [x20]",
+            // Crypto window: read input, materialize MD5 IV constants, write output
+            "ldr x15, [x21]",
+            "movz w11, #0x2301",
+            "movk w11, #0x6745, lsl #16",
+            "movz w12, #0xab89",
+            "movk w12, #0xefcd, lsl #16",
+            "movz w13, #0xdcfe",
+            "movk w13, #0x98ba, lsl #16",
+            "movz w14, #0x5476",
+            "movk w14, #0x1032, lsl #16",
+            "eor w11, w11, w15",
+            "str w11, [x22]",
+            "str w12, [x22, #4]",
+            "ldp x29, x30, [sp], #16",
+            "mov x0, x10",
+            "ret",
+        ].join("\n"));
+
+        emu.trace.start({
+            output: idxPath,
+            level: "full",
+            start: codeBase,
+            end: codeBase + 0x200,
+            capacity: 4096,
+        });
+        const ret = emu.call(codeBase, asciiBuf, binBuf, cryptoIn, cryptoOut);
+        const stats = emu.trace.stop();
+        if (ret !== 0x1337) throw new Error("unexpected entry retval: " + ret);
+        if (stats.records < 20 || stats.extRecords < 4) {
+            throw new Error("unexpected trace stats: " + JSON.stringify(stats));
+        }
+
+        const tr = Trace.open(idxPath);
+        if (tr.missingExtWarning) throw new Error("expected ext file to be present");
+
+        // --- 1. tr.dump ---
+        const dAll = tr.dump();
+        if (dAll.totalRecords !== stats.records || dAll.totalExtRecords !== stats.extRecords) {
+            throw new Error("dump totals mismatch: " + JSON.stringify(dAll));
+        }
+        if (dAll.missingExtWarning !== false || dAll.returned !== dAll.lines.length) {
+            throw new Error("dump metadata mismatch");
+        }
+        if (dAll.simdDeltas !== undefined || dAll.nzcv !== undefined) {
+            throw new Error("expected no simdDeltas/nzcv when traceSimd is off");
+        }
+        const dOpts = tr.dump({ skip: 1, limit: 8, base: codeBase, showOpcode: true });
+        if (dOpts.returned < 8) throw new Error("expected >= 8 lines from dump");
+        if (!dOpts.lines[0].startsWith("#000001 [+0x4]")) {
+            throw new Error("dump skip/base line mismatch: " + dOpts.lines[0]);
+        }
+        // showOpcode adds raw 8-hex opcode in brackets/column
+        const dNoOp = tr.dump({ skip: 1, limit: 1, base: codeBase, showOpcode: false });
+        if (dOpts.lines[0] === dNoOp.lines[0]) {
+            throw new Error("expected showOpcode: true to alter formatted line");
+        }
+        const joinedAll = dAll.lines.join("\n");
+        if (!joinedAll.includes("[MEM ")) {
+            throw new Error("expected full trace dump to include [MEM ...] lines:\n" + joinedAll);
+        }
+
+        // --- 2. tr.searchVal ---
+        const sv = tr.searchVal(0x1337, { base: codeBase, showOpcode: true });
+        if (sv.totalRecords !== stats.records || sv.returned < 1 || sv.lines.length !== sv.returned) {
+            throw new Error("searchVal(0x1337) failed: " + JSON.stringify(sv));
+        }
+        if (!sv.lines[0].includes("0x0000000000001337") || !sv.lines[0].includes("[+0x")) {
+            throw new Error("unexpected searchVal line: " + sv.lines[0]);
+        }
+        const svPaged = tr.searchVal("0x1337", { skip: 0, limit: 1 });
+        if (svPaged.returned !== 1) throw new Error("searchVal limit=1 failed");
+
+        // --- 3. tr.searchAscii ---
+        const sa = tr.searchAscii("RUNIDBG!", { base: codeBase });
+        if (sa.returned < 1 || sa.lines.length !== sa.returned || sa.hits.length !== sa.returned) {
+            throw new Error("searchAscii failed: " + JSON.stringify(sa));
+        }
+        const ah = sa.hits[0];
+        if (
+            ah.addr !== asciiBuf ||
+            ah.len !== 8 ||
+            !ah.pcHex.startsWith("0x") ||
+            !ah.addrHex.startsWith("0x") ||
+            typeof ah.seq !== "number" ||
+            typeof ah.pc !== "number" ||
+            !ah.location ||
+            !ah.location.startsWith("+0x")
+        ) {
+            throw new Error("unexpected searchAscii hit shape: " + JSON.stringify(ah));
+        }
+        if (!sa.lines[0].includes('("RUNIDBG!")')) {
+            throw new Error("unexpected searchAscii line: " + sa.lines[0]);
+        }
+        const saZero = tr.searchAscii("RUNIDBG!", { limit: 0 });
+        if (saZero.returned !== 0 || saZero.hits.length !== 0 || saZero.lines.length !== 0) {
+            throw new Error("searchAscii limit=0 should return empty: " + JSON.stringify(saZero));
+        }
+        const saNoBase = tr.searchAscii("RUNIDBG!");
+        if (saNoBase.returned < 1 || saNoBase.hits[0].location !== null) {
+            throw new Error("searchAscii without base should have null location: " + JSON.stringify(saNoBase.hits[0]));
+        }
+
+        // --- 4. tr.searchBytes (hex string with whitespace, Uint8Array, subarray, and error) ---
+        const sbHex = tr.searchBytes("de ad be ef", { base: codeBase });
+        const sbArr = tr.searchBytes(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), { base: codeBase });
+        const padded = new Uint8Array([0x00, 0xde, 0xad, 0xbe, 0xef, 0x00]);
+        const sbSub = tr.searchBytes(padded.subarray(1, 5), { base: codeBase });
+        if (sbHex.returned < 1 || sbArr.returned !== sbHex.returned || sbSub.returned !== sbHex.returned) {
+            throw new Error("searchBytes hex vs Uint8Array/subarray mismatch: " + JSON.stringify({ sbHex, sbArr, sbSub }));
+        }
+        let badPatThrew = false;
+        try {
+            tr.searchBytes("zz");
+        } catch (_) {
+            badPatThrew = true;
+        }
+        if (!badPatThrew) throw new Error("expected searchBytes to reject invalid hex");
+        const bh = sbHex.hits[0];
+        if (
+            bh.addr !== binBuf ||
+            bh.len !== 4 ||
+            bh.addrHex !== sbArr.hits[0].addrHex ||
+            !bh.location ||
+            !bh.location.startsWith("+0x")
+        ) {
+            throw new Error("unexpected searchBytes hit: " + JSON.stringify(bh));
+        }
+
+        // --- 5. tr.calltree ---
+        const ct = tr.calltree({ base: codeBase, maxDepth: 4, minInsns: 1, limit: 50 });
+        if (ct.totalRecords !== stats.records || ct.totalNodes < 2 || ct.returned < 2) {
+            throw new Error("unexpected calltree summary: " + JSON.stringify(ct));
+        }
+        const root = ct.nodes[0];
+        const child = ct.nodes.find((n) => n.depth === 1 && n.targetPc === calleeAddr);
+        if (
+            root.depth !== 0 ||
+            root.callerOffset !== null ||
+            root.targetOffset !== "+0x0" ||
+            root.insnCount !== stats.records
+        ) {
+            throw new Error("unexpected calltree root: " + JSON.stringify(root));
+        }
+        if (
+            !child ||
+            child.targetHex !== "0x00000000dead1200" ||
+            child.targetOffset !== "+0x100" ||
+            !child.callerOffset ||
+            !child.callerOffset.startsWith("+0x") ||
+            child.insnCount < 5 ||
+            child.percent <= 0
+        ) {
+            throw new Error("unexpected calltree child: " + JSON.stringify(child));
+        }
+        const ctDepth0 = tr.calltree({ maxDepth: 0, minInsns: 1 });
+        if (ctDepth0.returned !== 1 || ctDepth0.nodes[0].depth !== 0) {
+            throw new Error("calltree maxDepth=0 filter failed: " + JSON.stringify(ctDepth0));
+        }
+        // Default minInsns = 1000 keeps root (depth 0) while filtering small children
+        const ctDefault = tr.calltree();
+        if (ctDefault.returned !== 1 || ctDefault.nodes[0].depth !== 0 || ctDefault.totalNodes < 2) {
+            throw new Error("calltree default minInsns=1000 failed: " + JSON.stringify(ctDefault));
+        }
+
+        // --- 6. tr.cryptoScan ---
+        const cs = tr.cryptoScan({ base: codeBase });
+        if (
+            cs.totalRecords !== stats.records ||
+            cs.totalExtRecords !== stats.extRecords ||
+            cs.missingExtWarning !== false ||
+            cs.hitGroupCount < 1 ||
+            cs.groups.length !== cs.hitGroupCount
+        ) {
+            throw new Error("unexpected cryptoScan summary: " + JSON.stringify(cs));
+        }
+        const md5 = cs.groups.find((g) => g.algorithm === "MD5");
+        if (!md5) {
+            throw new Error("expected MD5 crypto hit group, got: " + JSON.stringify(cs.groups));
+        }
+        if (
+            md5.hitCount < 4 ||
+            !md5.firstPcHex.startsWith("0x") ||
+            !md5.firstPcOffset ||
+            !md5.firstPcOffset.startsWith("+0x") ||
+            !md5.distinctConstants.includes("0x67452301") ||
+            !md5.distinctConstants.includes("0xefcdab89") ||
+            !Array.isArray(md5.inputAddrs) ||
+            !Array.isArray(md5.outputAddrs) ||
+            md5.inputAddrs.length < 1 ||
+            md5.outputAddrs.length < 1 ||
+            !md5.inputAddrs[0].addrHex.startsWith("0x") ||
+            typeof md5.inputAddrs[0].len !== "number"
+        ) {
+            throw new Error("unexpected MD5 group shape: " + JSON.stringify(md5));
+        }
+
+        tr.close();
+        let closedThrew = false;
+        try {
+            tr.dump();
+        } catch (_) {
+            closedThrew = true;
+        }
+        if (!closedThrew) throw new Error("expected closed TraceReaderHandle.dump() to throw");
+
+        // --- 7. Verify .rtrace archive inherits baseAddr automatically ---
+        Trace.pack(idxPath, rtracePath, { baseAddr: codeBase });
+        const trArch = Trace.open(rtracePath);
+        const archDump = trArch.dump({ limit: 2 });
+        if (!archDump.lines[0].includes("[+0x0]")) {
+            throw new Error("expected .rtrace dump to inherit baseAddr: " + archDump.lines[0]);
+        }
+        const archCt = trArch.calltree({ minInsns: 1 });
+        if (archCt.nodes[0].targetOffset !== "+0x0") {
+            throw new Error("expected .rtrace calltree to inherit baseAddr: " + JSON.stringify(archCt.nodes[0]));
+        }
+        const archCs = trArch.cryptoScan();
+        const archMd5 = archCs.groups.find((g) => g.algorithm === "MD5");
+        if (!archMd5 || !archMd5.firstPcOffset || !archMd5.firstPcOffset.startsWith("+0x")) {
+            throw new Error("expected .rtrace cryptoScan to inherit baseAddr: " + JSON.stringify(archMd5));
+        }
+        trArch.close();
+
+        // --- 8. Verify tr.dump() attaches simdDeltas and nzcv when traceSimd is enabled ---
+        const simdIdxPath = idxPath + ".simd.idx";
+        const simdCode = codeBase + 0x200;
+        // ldr q0, [x0] (0x3DC00000); subs x0, x0, x0 (0xEB000000); ret (0xD65F03C0)
+        emu.mem.writeU32(simdCode, 0x3DC00000);
+        emu.mem.writeU32(simdCode + 4, 0xEB000000);
+        emu.mem.writeU32(simdCode + 8, 0xD65F03C0);
+        const simdBuf = emu.mem.alloc(16);
+        emu.mem.writeBytes(simdBuf, new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]));
+        emu.trace.start({
+            output: simdIdxPath,
+            level: "full",
+            traceSimd: true,
+            start: simdCode,
+            end: simdCode + 0x20,
+            capacity: 256,
+        });
+        emu.call(simdCode, simdBuf);
+        emu.trace.stop();
+        const trSimd = Trace.open(simdIdxPath);
+        const simdDump = trSimd.dump({ limit: 16 });
+        if (!Array.isArray(simdDump.simdDeltas) || simdDump.simdDeltas.length < 1) {
+            throw new Error("expected dump.simdDeltas when traceSimd: true: " + JSON.stringify(simdDump));
+        }
+        if (simdDump.simdDeltas[0].reg !== "q0" || !simdDump.simdDeltas[0].valueHex.startsWith("0x")) {
+            throw new Error("unexpected dump.simdDeltas[0]: " + JSON.stringify(simdDump.simdDeltas[0]));
+        }
+        if (!Array.isArray(simdDump.nzcv) || simdDump.nzcv.length < 1 || !simdDump.nzcv[0].flags.includes("Z")) {
+            throw new Error("unexpected dump.nzcv: " + JSON.stringify(simdDump.nzcv));
+        }
+        trSimd.close();
+    "##;
+
+    JsRunner::run_source_with_args(
+        script,
+        &[
+            idx_path.to_string_lossy().to_string(),
+            rtrace_path.to_string_lossy().to_string(),
+        ],
+    )
+    .expect("JS trace dump/search/calltree/cryptoScan test failed");
+
+    // Verify new TypeScript declarations are present in RUNIDBG_DTS
+    let dts_path = write_type_definitions(&tmp_dir).unwrap();
+    let dts = std::fs::read_to_string(&dts_path).unwrap();
+    for needle in [
+        "interface DisasmInstruction",
+        "function disasm(",
+        "disasm(addr:",
+        "interface TraceDumpOptions",
+        "interface TraceDumpResult",
+        "interface TraceSearchBytesResult",
+        "interface TraceCalltreeResult",
+        "interface TraceCryptoScanResult",
+        "searchVal(",
+        "searchAscii(",
+        "searchBytes(",
+        "calltree(",
+        "cryptoScan(",
+    ] {
+        assert!(dts.contains(needle), "runidbg.d.ts missing expected declaration: {needle}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+

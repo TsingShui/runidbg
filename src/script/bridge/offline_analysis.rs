@@ -2,13 +2,62 @@ use std::rc::Rc;
 
 use rquickjs::{Array, BigInt, Ctx, Function, Object, TypedArray, Value};
 
-use crate::tracer::{TraceArchive, TraceReader};
+use crate::tracer::{
+    decode_instruction_with_options, format_ascii_hint, MemPatternHit, TraceArchive, TraceReader,
+};
 
 use super::super::SharedHost;
 use super::helpers::{
-    archive_info_to_js, default_thread_dir_rtrace_path, js_addr_to_u64_strict, parse_pack_options,
+    archive_info_to_js, default_thread_dir_rtrace_path, js_addr_to_u64_strict,
+    js_bytes_or_hex_to_vec, opt_addr_u64, opt_bool_strict, opt_nonneg_usize, parse_pack_options,
     register_trace_reader, require_nonneg_int, throw_err,
 };
+
+fn trace_lines_result_to_js<'js>(
+    ctx: &Ctx<'js>,
+    reader: &TraceReader,
+    lines: Vec<String>,
+) -> rquickjs::Result<Object<'js>> {
+    let out = Object::new(ctx.clone())?;
+    out.set("totalRecords", reader.len() as f64)?;
+    out.set("totalExtRecords", reader.ext_len() as f64)?;
+    out.set("missingExtWarning", reader.missing_ext_warning())?;
+    out.set("returned", lines.len() as f64)?;
+    let arr = Array::new(ctx.clone())?;
+    for (i, line) in lines.into_iter().enumerate() {
+        arr.set(i, line)?;
+    }
+    out.set("lines", arr)?;
+    Ok(out)
+}
+
+fn trace_mem_hits_to_js<'js>(
+    ctx: &Ctx<'js>,
+    reader: &TraceReader,
+    base_addr: u64,
+    lines: Vec<String>,
+    hits: Vec<MemPatternHit>,
+) -> rquickjs::Result<Object<'js>> {
+    let out = trace_lines_result_to_js(ctx, reader, lines)?;
+    let hits_arr = Array::new(ctx.clone())?;
+    for (i, hit) in hits.into_iter().enumerate() {
+        let ho = Object::new(ctx.clone())?;
+        ho.set("seq", hit.seq_low32 as f64)?;
+        ho.set("pc", hit.pc as f64)?;
+        ho.set("pcHex", format!("0x{:016x}", hit.pc))?;
+        if let Some(loc) = reader.format_addr_tag(hit.pc, base_addr) {
+            ho.set("location", loc)?;
+        } else {
+            ho.set("location", Value::new_null(ctx.clone()))?;
+        }
+        ho.set("addr", hit.addr as f64)?;
+        ho.set("addrHex", format!("0x{:016x}", hit.addr))?;
+        ho.set("len", hit.matched_len as f64)?;
+        hits_arr.set(i, ho)?;
+    }
+    out.set("hits", hits_arr)?;
+    Ok(out)
+}
 
 pub(super) fn register_offline_analysis<'js>(
     ctx: &Ctx<'js>,
@@ -962,6 +1011,447 @@ pub(super) fn register_offline_analysis<'js>(
                         ext_arr.set(i, o)?;
                     }
                     out.set("externalCalls", ext_arr)?;
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
+    // traceDump(traceId, opts) -> { totalRecords, totalExtRecords, missingExtWarning, returned, lines, simdDeltas?, nzcv? }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceDump",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                    let skip = opt_nonneg_usize(&ctx, &opts, "skip", 0)?;
+                    let limit = opt_nonneg_usize(&ctx, &opts, "limit", 50)?;
+                    let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
+                    let show_opcode = opt_bool_strict(&ctx, &opts, "showOpcode", false)?;
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                    if base_addr == 0 {
+                        base_addr = reader.archive_base_addr().unwrap_or(0);
+                    }
+                    let fmt_rel = |pc: u64| -> String {
+                        reader
+                            .format_addr_tag(pc, base_addr)
+                            .map(|t| format!(" [{t}]"))
+                            .unwrap_or_default()
+                    };
+
+                    let mut lines = Vec::new();
+                    let mut simd_entries: Vec<(usize, u8, u128)> = Vec::new();
+                    let mut nzcv_entries: Vec<(usize, u32)> = Vec::new();
+                    let end = reader.len().min(skip.saturating_add(limit));
+                    for idx in skip..end {
+                        if let Some(rec) = reader.get(idx) {
+                            let pc = rec.pc;
+                            let op = rec.opcode;
+                            let deltas = reader.reg_deltas_for(idx);
+                            let primary = deltas.first().copied();
+                            lines.push(format!(
+                                "#{idx:06}{} {}",
+                                fmt_rel(pc),
+                                decode_instruction_with_options(pc, op, primary, show_opcode)
+                            ));
+                            for &(reg_id, reg_val) in deltas.iter().skip(1) {
+                                let name = if reg_id == 31 {
+                                    "SP".to_string()
+                                } else {
+                                    format!("X{reg_id}")
+                                };
+                                let hint = format_ascii_hint(reg_val, 8).unwrap_or_default();
+                                lines.push(format!("    [REG] {name} <- 0x{reg_val:016x}{hint}"));
+                            }
+                            if reader.has_ext() {
+                                for (reg_id, val) in reader.simd_deltas_for(&rec) {
+                                    simd_entries.push((idx, reg_id, val));
+                                }
+                                if let Some(nzcv) = reader.nzcv_delta_for(&rec) {
+                                    nzcv_entries.push((idx, nzcv));
+                                }
+                                for line in reader.mem_and_hle_lines_for(idx) {
+                                    lines.push(line);
+                                }
+                            }
+                        }
+                    }
+
+                    let out = trace_lines_result_to_js(&ctx, reader, lines)?;
+                    if !simd_entries.is_empty() {
+                        let arr = Array::new(ctx.clone())?;
+                        for (i, (idx, reg_id, val)) in simd_entries.into_iter().enumerate() {
+                            let hi = (val >> 64) as u64;
+                            let lo = val as u64;
+                            let o = Object::new(ctx.clone())?;
+                            o.set("idx", idx as f64)?;
+                            o.set("reg", format!("q{reg_id}"))?;
+                            o.set("regId", reg_id as f64)?;
+                            o.set("valueHex", format!("0x{hi:016x}_{lo:016x}"))?;
+                            arr.set(i, o)?;
+                        }
+                        out.set("simdDeltas", arr)?;
+                    }
+                    if !nzcv_entries.is_empty() {
+                        let arr = Array::new(ctx.clone())?;
+                        for (i, (idx, nzcv)) in nzcv_entries.into_iter().enumerate() {
+                            let n = if (nzcv & (1 << 31)) != 0 { 'N' } else { '-' };
+                            let z = if (nzcv & (1 << 30)) != 0 { 'Z' } else { '-' };
+                            let c = if (nzcv & (1 << 29)) != 0 { 'C' } else { '-' };
+                            let v = if (nzcv & (1 << 28)) != 0 { 'V' } else { '-' };
+                            let o = Object::new(ctx.clone())?;
+                            o.set("idx", idx as f64)?;
+                            o.set("nzcv", nzcv as f64)?;
+                            o.set("nzcvHex", format!("0x{nzcv:08x}"))?;
+                            o.set("flags", format!("{n}{z}{c}{v}"))?;
+                            arr.set(i, o)?;
+                        }
+                        out.set("nzcv", arr)?;
+                    }
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
+    // traceSearchVal(traceId, value, opts) -> { totalRecords, totalExtRecords, missingExtWarning, returned, lines }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceSearchVal",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      value: Value<'js>,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let target = js_addr_to_u64_strict(&ctx, &value)?;
+                    let skip = opt_nonneg_usize(&ctx, &opts, "skip", 0)?;
+                    let limit = opt_nonneg_usize(&ctx, &opts, "limit", 50)?;
+                    let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
+                    let show_opcode = opt_bool_strict(&ctx, &opts, "showOpcode", false)?;
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                    if base_addr == 0 {
+                        base_addr = reader.archive_base_addr().unwrap_or(0);
+                    }
+                    let fmt_rel = |pc: u64| -> String {
+                        reader
+                            .format_addr_tag(pc, base_addr)
+                            .map(|t| format!(" [{t}]"))
+                            .unwrap_or_default()
+                    };
+
+                    let mut lines = Vec::new();
+                    for (idx, rec, reg_id) in reader
+                        .search_value_attributed(target)
+                        .into_iter()
+                        .skip(skip)
+                        .take(limit)
+                    {
+                        let pc = rec.pc;
+                        let op = rec.opcode;
+                        lines.push(format!(
+                            "#{idx:06}{} {}",
+                            fmt_rel(pc),
+                            decode_instruction_with_options(
+                                pc,
+                                op,
+                                Some((reg_id, target)),
+                                show_opcode
+                            )
+                        ));
+                    }
+
+                    trace_lines_result_to_js(&ctx, reader, lines)
+                },
+            )?,
+        )?;
+    }
+
+    // traceSearchAscii(traceId, ascii, opts) -> { totalRecords, totalExtRecords, missingExtWarning, returned, lines, hits }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceSearchAscii",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      ascii: String,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let skip = opt_nonneg_usize(&ctx, &opts, "skip", 0)?;
+                    let limit = opt_nonneg_usize(&ctx, &opts, "limit", 50)?;
+                    let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                    if base_addr == 0 {
+                        base_addr = reader.archive_base_addr().unwrap_or(0);
+                    }
+                    let fmt_rel = |pc: u64| -> String {
+                        reader
+                            .format_addr_tag(pc, base_addr)
+                            .map(|t| format!(" [{t}]"))
+                            .unwrap_or_default()
+                    };
+
+                    let mut lines = Vec::new();
+                    let mut hits = Vec::new();
+                    if limit > 0 {
+                        let cap = skip.saturating_add(limit);
+                        for hit in reader
+                            .search_mem_bytes_bounded(ascii.as_bytes(), None, None, cap)
+                            .into_iter()
+                            .skip(skip)
+                            .take(limit)
+                        {
+                            lines.push(format!(
+                                "seq={} pc=0x{:016x}{} [MEM W] addr=0x{:016x} len={} (\"{ascii}\")",
+                                hit.seq_low32,
+                                hit.pc,
+                                fmt_rel(hit.pc),
+                                hit.addr,
+                                hit.matched_len
+                            ));
+                            hits.push(hit);
+                        }
+                    }
+
+                    trace_mem_hits_to_js(&ctx, reader, base_addr, lines, hits)
+                },
+            )?,
+        )?;
+    }
+
+    // traceSearchBytes(traceId, pattern, opts) -> { totalRecords, totalExtRecords, missingExtWarning, returned, lines, hits }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceSearchBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      pattern: Value<'js>,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let pat = js_bytes_or_hex_to_vec(&ctx, &pattern, "trace.searchBytes")?;
+                    let skip = opt_nonneg_usize(&ctx, &opts, "skip", 0)?;
+                    let limit = opt_nonneg_usize(&ctx, &opts, "limit", 50)?;
+                    let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                    if base_addr == 0 {
+                        base_addr = reader.archive_base_addr().unwrap_or(0);
+                    }
+                    let fmt_rel = |pc: u64| -> String {
+                        reader
+                            .format_addr_tag(pc, base_addr)
+                            .map(|t| format!(" [{t}]"))
+                            .unwrap_or_default()
+                    };
+
+                    let mut lines = Vec::new();
+                    let mut hits = Vec::new();
+                    if limit > 0 {
+                        let cap = skip.saturating_add(limit);
+                        for hit in reader
+                            .search_mem_bytes_bounded(&pat, None, None, cap)
+                            .into_iter()
+                            .skip(skip)
+                            .take(limit)
+                        {
+                            lines.push(format!(
+                                "seq={} pc=0x{:016x}{} [MEM W] addr=0x{:016x} len={}",
+                                hit.seq_low32,
+                                hit.pc,
+                                fmt_rel(hit.pc),
+                                hit.addr,
+                                hit.matched_len
+                            ));
+                            hits.push(hit);
+                        }
+                    }
+
+                    trace_mem_hits_to_js(&ctx, reader, base_addr, lines, hits)
+                },
+            )?,
+        )?;
+    }
+
+    // traceCalltree(traceId, opts) -> { totalRecords, totalNodes, returned, nodes }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceCalltree",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                    let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
+                    let max_depth = opt_nonneg_usize(&ctx, &opts, "maxDepth", 4)?;
+                    let min_insns = opt_nonneg_usize(&ctx, &opts, "minInsns", 1000)?;
+                    let limit = opt_nonneg_usize(&ctx, &opts, "limit", 200)?;
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                    if base_addr == 0 {
+                        base_addr = reader.archive_base_addr().unwrap_or(0);
+                    }
+
+                    let total = reader.len().max(1);
+                    let all_nodes = reader.build_calltree();
+                    let total_nodes = all_nodes.len();
+                    let nodes_arr = Array::new(ctx.clone())?;
+                    let mut returned = 0usize;
+                    for n in all_nodes
+                        .iter()
+                        .filter(|n| {
+                            n.depth <= max_depth && (n.depth == 0 || n.insn_count() >= min_insns)
+                        })
+                        .take(limit)
+                    {
+                        let cnt = n.insn_count();
+                        let pct = ((cnt as f64) * 1000.0 / (total as f64)).round() / 10.0;
+                        let target_off = (base_addr != 0 && n.target_pc >= base_addr)
+                            .then(|| format!("+0x{:x}", n.target_pc - base_addr));
+                        let caller_off = (base_addr != 0 && n.caller_pc >= base_addr)
+                            .then(|| format!("+0x{:x}", n.caller_pc - base_addr));
+
+                        let o = Object::new(ctx.clone())?;
+                        o.set("depth", n.depth as f64)?;
+                        o.set("startIdx", n.start_idx as f64)?;
+                        o.set("endIdx", n.end_idx as f64)?;
+                        o.set("insnCount", cnt as f64)?;
+                        o.set("percent", pct)?;
+                        o.set("targetPc", n.target_pc as f64)?;
+                        o.set("targetHex", format!("0x{:016x}", n.target_pc))?;
+                        if let Some(off) = target_off {
+                            o.set("targetOffset", off)?;
+                        } else {
+                            o.set("targetOffset", Value::new_null(ctx.clone()))?;
+                        }
+                        o.set("callerPc", n.caller_pc as f64)?;
+                        o.set("callerHex", format!("0x{:016x}", n.caller_pc))?;
+                        if let Some(off) = caller_off {
+                            o.set("callerOffset", off)?;
+                        } else {
+                            o.set("callerOffset", Value::new_null(ctx.clone()))?;
+                        }
+                        nodes_arr.set(returned, o)?;
+                        returned += 1;
+                    }
+
+                    let out = Object::new(ctx.clone())?;
+                    out.set("totalRecords", reader.len() as f64)?;
+                    out.set("totalNodes", total_nodes as f64)?;
+                    out.set("returned", returned as f64)?;
+                    out.set("nodes", nodes_arr)?;
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
+    // traceCryptoScan(traceId, opts) -> { totalRecords, totalExtRecords, missingExtWarning, hitGroupCount, groups }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceCryptoScan",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                    let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
+
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                    if base_addr == 0 {
+                        base_addr = reader.archive_base_addr().unwrap_or(0);
+                    }
+
+                    let scanned = reader.scan_crypto();
+                    let hit_group_count = scanned.len();
+                    let groups_arr = Array::new(ctx.clone())?;
+                    for (i, g) in scanned.into_iter().enumerate() {
+                        let first_off = (base_addr != 0 && g.first_pc >= base_addr)
+                            .then(|| format!("+0x{:x}", g.first_pc - base_addr));
+                        let o = Object::new(ctx.clone())?;
+                        o.set("algorithm", g.algorithm)?;
+                        o.set("startIdx", g.start_idx as f64)?;
+                        o.set("endIdx", g.end_idx as f64)?;
+                        o.set("firstPc", g.first_pc as f64)?;
+                        o.set("firstPcHex", format!("0x{:016x}", g.first_pc))?;
+                        if let Some(off) = first_off {
+                            o.set("firstPcOffset", off)?;
+                        } else {
+                            o.set("firstPcOffset", Value::new_null(ctx.clone()))?;
+                        }
+                        o.set("hitCount", g.hit_count as f64)?;
+
+                        let consts_arr = Array::new(ctx.clone())?;
+                        for (ci, c) in g.distinct_constants.iter().enumerate() {
+                            consts_arr.set(ci, format!("0x{c:08x}"))?;
+                        }
+                        o.set("distinctConstants", consts_arr)?;
+
+                        let in_arr = Array::new(ctx.clone())?;
+                        for (ai, (a, l)) in g.input_addrs.iter().enumerate() {
+                            let ao = Object::new(ctx.clone())?;
+                            ao.set("addrHex", format!("0x{a:016x}"))?;
+                            ao.set("len", *l as f64)?;
+                            in_arr.set(ai, ao)?;
+                        }
+                        o.set("inputAddrs", in_arr)?;
+
+                        let out_arr = Array::new(ctx.clone())?;
+                        for (ai, (a, l)) in g.output_addrs.iter().enumerate() {
+                            let ao = Object::new(ctx.clone())?;
+                            ao.set("addrHex", format!("0x{a:016x}"))?;
+                            ao.set("len", *l as f64)?;
+                            out_arr.set(ai, ao)?;
+                        }
+                        o.set("outputAddrs", out_arr)?;
+
+                        groups_arr.set(i, o)?;
+                    }
+
+                    let out = Object::new(ctx.clone())?;
+                    out.set("totalRecords", reader.len() as f64)?;
+                    out.set("totalExtRecords", reader.ext_len() as f64)?;
+                    out.set("missingExtWarning", reader.missing_ext_warning())?;
+                    out.set("hitGroupCount", hit_group_count as f64)?;
+                    out.set("groups", groups_arr)?;
                     Ok(out)
                 },
             )?,

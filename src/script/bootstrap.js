@@ -522,6 +522,19 @@
         asm(source, pc = 0) {
           return __native.asmEncode(String(source), pc);
         },
+        disasm(addr, count = 16) {
+          const rawCount = count === undefined || count === null ? 16 : count;
+          if (
+            typeof rawCount !== "number" ||
+            !Number.isFinite(rawCount) ||
+            !Number.isInteger(rawCount)
+          ) {
+            throw new TypeError("mem.disasm(addr, count?) 参数 count 必须为整数");
+          }
+          const n = Math.min(Math.max(rawCount, 1), 256);
+          const bytes = __native.memReadBytes(emuId, addr, n * 4);
+          return __native.asmDisasm(bytes, addr);
+        },
         relocateAsm(bytes, oldPc, newPc) {
           if (!(bytes instanceof Uint8Array)) {
             throw new TypeError("mem.relocateAsm expects a Uint8Array");
@@ -1832,6 +1845,9 @@
     asm(source, pc = 0) {
       return __native.asmEncode(String(source), pc);
     },
+    disasm(bytes, pc = 0) {
+      return __native.asmDisasm(bytes, pc === undefined || pc === null ? 0 : pc);
+    },
     relocateAsm(bytes, oldPc, newPc) {
       if (!(bytes instanceof Uint8Array)) {
         throw new TypeError("Emu.relocateAsm expects a Uint8Array");
@@ -1985,6 +2001,42 @@
           throw new TypeError("trace.nzcvDelta(seqIndex) 参数 seqIndex 必须为非负整数");
         }
         return __native.traceNzcvDelta(traceId, seqIndex);
+      },
+      dump(opts) {
+        return __native.traceDump(traceId, requirePlainOpts(opts, "trace.dump(opts)"));
+      },
+      searchVal(value, opts) {
+        return __native.traceSearchVal(
+          traceId,
+          value,
+          requirePlainOpts(opts, "trace.searchVal(opts)")
+        );
+      },
+      searchAscii(ascii, opts) {
+        if (typeof ascii !== "string") {
+          throw new TypeError("trace.searchAscii(ascii, opts?) 参数 ascii 必须为字符串");
+        }
+        return __native.traceSearchAscii(
+          traceId,
+          ascii,
+          requirePlainOpts(opts, "trace.searchAscii(opts)")
+        );
+      },
+      searchBytes(pattern, opts) {
+        return __native.traceSearchBytes(
+          traceId,
+          pattern,
+          requirePlainOpts(opts, "trace.searchBytes(opts)")
+        );
+      },
+      calltree(opts) {
+        return __native.traceCalltree(traceId, requirePlainOpts(opts, "trace.calltree(opts)"));
+      },
+      cryptoScan(opts) {
+        return __native.traceCryptoScan(
+          traceId,
+          requirePlainOpts(opts, "trace.cryptoScan(opts)")
+        );
       },
       close() {
         return __native.traceClose(traceId);

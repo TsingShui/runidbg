@@ -514,6 +514,17 @@ interface HeapLayoutInfo {
   readonly allocations: HeapAllocInfo[];
 }
 
+interface DisasmInstruction {
+  /** Instruction virtual address */
+  readonly addr: number;
+  /** Zero-padded 64-bit hex address (`0x0000...`) */
+  readonly addrHex: string;
+  /** Little-endian 32-bit ARM64 instruction word (`0x...`) */
+  readonly word: string;
+  /** Disassembled ARM64 instruction via `bad64` (falls back to `.word 0x...` on decode error) */
+  readonly asm: string;
+}
+
 interface MemNamespace {
   /** 分配内存（当 `freezeLayout` 开启时自动分配在独立 `[host-scratch]` 区，不扰动 guest 堆布局） */
   alloc(size: number): number;
@@ -543,6 +554,8 @@ interface MemNamespace {
   ret(addr: number | bigint, retval?: number | bigint): number;
   /** 使用内置轻量 ARM64 汇编器 `good64` 将汇编文本编译为小端字节码（支持本地标签与 `;`/换行多指令） */
   asm(source: string, pc?: number | bigint | string): Uint8Array;
+  /** 读取 Guest 内存 `addr` 处 `count.clamp(1, 256) * 4` 字节并使用 `bad64` 反汇编 ARM64 指令（默认 `count = 16`） */
+  disasm(addr: number | bigint | string, count?: number): DisasmInstruction[];
   /** Inline Hook PC 相对指令重定位：将 `oldPc` 处的机器码搬运到 `newPc`（自动重写 `B`/`BL`/`B.cond`/`CBZ`/`TBZ`/`ADR`/`ADRP`/`LDR literal` 与块内短分支） */
   relocateAsm(
     bytes: Uint8Array,
@@ -1559,6 +1572,18 @@ interface TraceReaderHandle {
   simdDeltas(seqIndex: number): TraceSimdDelta[];
   /** 读取指定指令索引 `seqIndex` 产生的 `PSTATE.NZCV` 条件标志位增量（未变化时返回 `null`） */
   nzcvDelta(seqIndex: number): TraceNzcvDelta | null;
+  /** 按区间导出离线 Trace 反汇编文本（含寄存器增量、`.ext` 访存/HLE 注解及可选 SIMD/NZCV 增量） */
+  dump(opts?: TraceDumpOptions): TraceDumpResult;
+  /** 按目标寄存器值归因搜索（基于 `search_value_attributed`），返回格式化指令行 */
+  searchVal(value: number | bigint | string, opts?: TraceDumpOptions): TraceDumpResult;
+  /** 重放 `.ext` 写入流搜索连续 ASCII 字符串，返回格式化行与结构化命中列表 */
+  searchAscii(ascii: string, opts?: TraceSearchBytesOptions): TraceSearchBytesResult;
+  /** 重放 `.ext` 写入流搜索任意字节序列（支持十六进制字符串或 `Uint8Array`），返回格式化行与结构化命中列表 */
+  searchBytes(pattern: string | Uint8Array, opts?: TraceSearchBytesOptions): TraceSearchBytesResult;
+  /** 基于 `BL`/`BLR`/`RET` 构建离线时间轴调用树，定位热点函数区间与占比 */
+  calltree(opts?: TraceCalltreeOptions): TraceCalltreeResult;
+  /** 自动扫描离线 Trace 中的常见密码学算法常量/查表特征（MD5/SHA/SM3/SM4/AES/RC4/CRC32/TEA 等）并推断候选输入/输出缓冲 */
+  cryptoScan(opts?: TraceCryptoScanOptions): TraceCryptoScanResult;
   close(): boolean;
 }
 
@@ -1659,6 +1684,134 @@ interface TraceFuncIdentifyReport {
   readonly externalCalls: TraceExternalCallStat[];
 }
 
+interface TraceDumpOptions {
+  /** 跳过前 `skip` 条记录（默认 `0`） */
+  skip?: number;
+  /** 最多返回条数（`dump` 按指令计数，默认 `50`） */
+  limit?: number;
+  /** 可选模块基址，用于输出 `[+0x...]` 相对偏移（省略或 `0` 时自动复用 `.rtrace` 内嵌基址） */
+  base?: number | bigint | string;
+  /** 是否在反汇编文本中附带原始 32 位机器码（默认 `false`） */
+  showOpcode?: boolean;
+}
+
+interface TraceDumpSimdDelta {
+  readonly idx: number;
+  readonly reg: string;
+  readonly regId: number;
+  readonly valueHex: string;
+}
+
+interface TraceDumpNzcvDelta {
+  readonly idx: number;
+  readonly nzcv: number;
+  readonly nzcvHex: string;
+  readonly flags: string;
+}
+
+interface TraceDumpResult {
+  readonly totalRecords: number;
+  readonly totalExtRecords: number;
+  readonly missingExtWarning: boolean;
+  readonly returned: number;
+  readonly lines: string[];
+  /** 若导出区间内包含 NEON/SIMD (`Q0..=Q31`) 增量，则返回该数组（需录制时启用 `traceSimd: true`） */
+  readonly simdDeltas?: TraceDumpSimdDelta[];
+  /** 若导出区间内包含 `PSTATE.NZCV` 条件标志位增量，则返回该数组（需录制时启用 `traceSimd: true`） */
+  readonly nzcv?: TraceDumpNzcvDelta[];
+}
+
+interface TraceSearchBytesOptions {
+  /** 跳过前 `skip` 条命中（默认 `0`） */
+  skip?: number;
+  /** 最多返回命中条数（默认 `50`） */
+  limit?: number;
+  /** 可选模块基址，用于格式化 `location` 与 `[+0x...]` 偏移 */
+  base?: number | bigint | string;
+}
+
+interface TraceSearchBytesHit {
+  readonly seq: number;
+  readonly pc: number;
+  readonly pcHex: string;
+  readonly location: string | null;
+  readonly addr: number;
+  readonly addrHex: string;
+  readonly len: number;
+}
+
+interface TraceSearchBytesResult {
+  readonly totalRecords: number;
+  readonly totalExtRecords: number;
+  readonly missingExtWarning: boolean;
+  readonly returned: number;
+  readonly lines: string[];
+  readonly hits: TraceSearchBytesHit[];
+}
+
+interface TraceCalltreeOptions {
+  /** 最大调用深度（默认 `4`） */
+  maxDepth?: number;
+  /** 子节点最小指令数过滤阈值（根节点不受限，默认 `1000`） */
+  minInsns?: number;
+  /** 最多返回节点数（默认 `200`） */
+  limit?: number;
+  /** 可选模块基址，用于计算 `targetOffset` / `callerOffset`（省略或 `0` 时复用 `.rtrace` 基址） */
+  base?: number | bigint | string;
+}
+
+interface TraceCalltreeNode {
+  readonly depth: number;
+  readonly startIdx: number;
+  readonly endIdx: number;
+  readonly insnCount: number;
+  readonly percent: number;
+  readonly targetPc: number;
+  readonly targetHex: string;
+  readonly targetOffset: string | null;
+  readonly callerPc: number;
+  readonly callerHex: string;
+  readonly callerOffset: string | null;
+}
+
+interface TraceCalltreeResult {
+  readonly totalRecords: number;
+  readonly totalNodes: number;
+  readonly returned: number;
+  readonly nodes: TraceCalltreeNode[];
+}
+
+interface TraceCryptoScanOptions {
+  /** 可选模块基址，用于计算 `firstPcOffset`（省略或 `0` 时复用 `.rtrace` 基址） */
+  base?: number | bigint | string;
+}
+
+interface TraceCryptoAddrRange {
+  readonly addrHex: string;
+  readonly len: number;
+}
+
+interface TraceCryptoHitGroup {
+  readonly algorithm: string;
+  readonly startIdx: number;
+  readonly endIdx: number;
+  readonly firstPc: number;
+  readonly firstPcHex: string;
+  readonly firstPcOffset: string | null;
+  readonly hitCount: number;
+  readonly distinctConstants: string[];
+  readonly inputAddrs: TraceCryptoAddrRange[];
+  readonly outputAddrs: TraceCryptoAddrRange[];
+}
+
+interface TraceCryptoScanResult {
+  readonly totalRecords: number;
+  readonly totalExtRecords: number;
+  readonly missingExtWarning: boolean;
+  readonly hitGroupCount: number;
+  readonly groups: TraceCryptoHitGroup[];
+}
+
 declare namespace Trace {
   /** 打开离线 `trace.idx`（自动关联同目录同名 `.ext`，或手动传 `extPath`）、多线程目录或单文件压缩 `.rtrace` v1/v2 归档（支持传 `{ extPath?, tid? }` 指定线程） */
   function open(
@@ -1704,6 +1857,8 @@ declare namespace Emu {
   function backends(): Array<"unicorn" | "dynarmic" | "kvm" | "hypervisor">;
   /** 使用内置轻量 ARM64 汇编器 `good64` 将汇编文本编译为小端字节码（不依赖仿真实例） */
   function asm(source: string, pc?: number | bigint | string): Uint8Array;
+  /** 使用 `bad64` 反汇编 ARM64 机器码（支持 `Uint8Array` 或可带空白的十六进制字符串，按 4B 小端字解码，无法解码回退 `.word 0x...`） */
+  function disasm(bytes: Uint8Array | string, pc?: number | bigint | string): DisasmInstruction[];
   /** 使用 `good64` 重定位器将 `oldPc` 处的 ARM64 机器码搬运到 `newPc`（超距自动展开为安全跳板/地址加载，支持块内分支重映射） */
   function relocateAsm(
     bytes: Uint8Array,

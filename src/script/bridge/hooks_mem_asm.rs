@@ -11,9 +11,33 @@ use super::super::hooks::{
 };
 use super::super::SharedHost;
 use super::helpers::{
-    js_addr_to_u64_strict, js_val_to_u64, require_nonneg_int, throw_err, with_uc, with_unicorn_only,
+    js_addr_to_u64_strict, js_bytes_or_hex_to_vec, js_val_to_u64, require_nonneg_int, throw_err,
+    with_uc, with_unicorn_only,
 };
 use super::{get_emu_handles, SharedHandlesTable};
+
+fn disasm_bytes_to_js<'js>(
+    ctx: &Ctx<'js>,
+    raw: &[u8],
+    base_pc: u64,
+) -> rquickjs::Result<Array<'js>> {
+    let arr = Array::new(ctx.clone())?;
+    for (i, chunk) in raw.chunks_exact(4).enumerate() {
+        let pc = base_pc.wrapping_add((i as u64) * 4);
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let asm = match bad64::decode(word, pc) {
+            Ok(inst) => format!("{inst}"),
+            Err(_) => format!(".word 0x{word:08x}"),
+        };
+        let o = Object::new(ctx.clone())?;
+        o.set("addr", pc as f64)?;
+        o.set("addrHex", format!("0x{pc:016x}"))?;
+        o.set("word", format!("0x{word:08x}"))?;
+        o.set("asm", asm)?;
+        arr.set(i, o)?;
+    }
+    Ok(arr)
+}
 
 pub(super) fn register_hooks_mem_asm<'js>(
     ctx: &Ctx<'js>,
@@ -583,6 +607,24 @@ pub(super) fn register_hooks_mem_asm<'js>(
                     let bytes = crate::good64::assemble(&source, base_pc)
                         .map_err(|e| throw_err(&ctx, format!("good64 汇编失败: {e}")))?;
                     TypedArray::new(ctx.clone(), bytes)
+                },
+            )?,
+        )?;
+    }
+
+    // bad64: asmDisasm(bytesOrHex, pc) -> Array<{ addr, addrHex, word, asm }>
+    {
+        native.set(
+            "asmDisasm",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      input: Value<'js>,
+                      pc: Value<'js>|
+                      -> rquickjs::Result<Array<'js>> {
+                    let base_pc = js_addr_to_u64_strict(&ctx, &pc)?;
+                    let raw = js_bytes_or_hex_to_vec(&ctx, &input, "disasm")?;
+                    disasm_bytes_to_js(&ctx, &raw, base_pc)
                 },
             )?,
         )?;

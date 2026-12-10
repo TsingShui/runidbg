@@ -358,6 +358,99 @@ pub(super) fn require_nonneg_int(ctx: &Ctx<'_>, v: f64, name: &str) -> rquickjs:
     Ok(v as u64)
 }
 
+pub(super) fn opt_nonneg_usize<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    key: &str,
+    default: usize,
+) -> rquickjs::Result<usize> {
+    match obj.get::<_, Value<'js>>(key) {
+        Ok(v) if !v.is_undefined() && !v.is_null() => {
+            let n = v
+                .as_number()
+                .ok_or_else(|| throw_err(ctx, format!("参数 {key} 必须为非负整数")))?;
+            let u = require_nonneg_int(ctx, n, key)?;
+            usize::try_from(u).map_err(|_| throw_err(ctx, format!("参数 {key} 超出范围")))
+        }
+        _ => Ok(default),
+    }
+}
+
+pub(super) fn opt_bool_strict<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    key: &str,
+    default: bool,
+) -> rquickjs::Result<bool> {
+    match obj.get::<_, Value<'js>>(key) {
+        Ok(v) if !v.is_undefined() && !v.is_null() => v
+            .as_bool()
+            .ok_or_else(|| throw_err(ctx, format!("参数 {key} 必须为布尔值"))),
+        _ => Ok(default),
+    }
+}
+
+pub(super) fn opt_addr_u64<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    key: &str,
+) -> rquickjs::Result<u64> {
+    match obj.get::<_, Value<'js>>(key) {
+        Ok(v) if !v.is_undefined() && !v.is_null() => js_addr_to_u64_strict(ctx, &v),
+        _ => Ok(0),
+    }
+}
+
+pub(super) fn decode_hex_bytes_strict(ctx: &Ctx<'_>, raw: &str) -> rquickjs::Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let mut nibbles: Vec<u8> = Vec::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let d = ch
+            .to_digit(16)
+            .ok_or_else(|| throw_err(ctx, format!("解析十六进制字节失败: 非法字符 '{ch}'")))?;
+        nibbles.push(d as u8);
+    }
+    if nibbles.len() % 2 != 0 {
+        return Err(throw_err(
+            ctx,
+            "无效的十六进制长度（必须为偶数个 hex 字符）",
+        ));
+    }
+    let mut out = Vec::with_capacity(nibbles.len() / 2);
+    for pair in nibbles.chunks_exact(2) {
+        out.push((pair[0] << 4) | pair[1]);
+    }
+    Ok(out)
+}
+
+pub(super) fn js_bytes_or_hex_to_vec<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+    label: &str,
+) -> rquickjs::Result<Vec<u8>> {
+    if let Some(s) = val.as_string() {
+        let raw = s.to_string()?;
+        return decode_hex_bytes_strict(ctx, &raw);
+    }
+    if let Ok(ta) = TypedArray::<u8>::from_value(val.clone()) {
+        let slice = ta
+            .as_bytes()
+            .ok_or_else(|| throw_err(ctx, format!("{label}: Uint8Array 缓冲区已分离")))?;
+        return Ok(slice.to_vec());
+    }
+    Err(throw_err(
+        ctx,
+        format!("{label} 期望 Uint8Array 或十六进制字符串"),
+    ))
+}
+
 pub(super) fn get_tt<'a>(
     ctx: &Ctx<'_>,
     host: &'a ScriptHost,
