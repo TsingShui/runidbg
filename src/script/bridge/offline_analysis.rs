@@ -2270,9 +2270,11 @@ mod tests {
         assert!(!bare_dir.join("threads.json").exists());
 
         let session = JsSession::new(&[], &work, true).expect("JsSession::new");
-        let bare_json = serde_json::to_string(&bare_dir.to_string_lossy()).unwrap();
-        let ext_dummy_json =
-            serde_json::to_string(&bare_dir.join("tid_1001.ext").to_string_lossy()).unwrap();
+        let bare_json = format!("{:?}", bare_dir.to_string_lossy().as_ref());
+        let ext_dummy_json = format!(
+            "{:?}",
+            bare_dir.join("tid_1001.ext").to_string_lossy().as_ref()
+        );
         let script = format!(
             r#"
             function assertThrows(fn, label) {{
@@ -2300,7 +2302,7 @@ mod tests {
         std::fs::create_dir_all(&unpack_host).unwrap();
         let renamed_arc = unpack_host.join("my_bundle.rtrace");
         std::fs::copy(&packed_path, &renamed_arc).unwrap();
-        let renamed_json = serde_json::to_string(&renamed_arc.to_string_lossy()).unwrap();
+        let renamed_json = format!("{:?}", renamed_arc.to_string_lossy().as_ref());
         session
             .eval_source(&format!(
                 r#"

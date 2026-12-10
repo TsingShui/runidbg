@@ -1587,7 +1587,7 @@ mod tests {
         }
 
         let session = JsSession::new(&[], &work, true).expect("JsSession::new");
-        let tape_json = serde_json::to_string(&tape_path.to_string_lossy()).unwrap();
+        let tape_json = format!("{:?}", tape_path.to_string_lossy().as_ref());
         let script = format!(
             r#"
             function assertThrows(fn, label) {{
