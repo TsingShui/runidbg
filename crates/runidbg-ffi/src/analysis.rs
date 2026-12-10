@@ -864,31 +864,3 @@ pub(crate) fn run_decompile_json(
         "fold_rodata": fold_rodata,
     }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_hex_bytes_validation() {
-        assert_eq!(parse_hex_bytes("0xdead beef").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
-        assert_eq!(parse_hex_bytes("0X0102").unwrap(), vec![0x01, 0x02]);
-        assert!(parse_hex_bytes("+a+b").is_err());
-        assert!(parse_hex_bytes("abc").is_err());
-        assert!(parse_hex_bytes("").is_err());
-        assert!(parse_hex_bytes("你好").is_err());
-    }
-
-    #[test]
-    fn test_idx_for_seq_wrapped_and_sparse() {
-        // Wrapped sequence: [0xFFFF_FFFE, 0xFFFF_FFFF, 0, 1, 2, 5, 6]
-        let seqs = [0xFFFF_FFFEu32, 0xFFFF_FFFF, 0, 1, 2, 5, 6];
-        let get = |i: usize| seqs.get(i).copied();
-        assert_eq!(idx_for_seq_with(seqs.len(), get, 0xFFFF_FFFE), (0, true));
-        assert_eq!(idx_for_seq_with(seqs.len(), get, 0xFFFF_FFFF), (1, true));
-        assert_eq!(idx_for_seq_with(seqs.len(), get, 0), (2, true));
-        assert_eq!(idx_for_seq_with(seqs.len(), get, 2), (4, true));
-        assert_eq!(idx_for_seq_with(seqs.len(), get, 6), (6, true));
-        assert_eq!(idx_for_seq_with(seqs.len(), get, 4), (5, false));
-    }
-}

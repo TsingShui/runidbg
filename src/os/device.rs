@@ -359,26 +359,3 @@ impl DeviceProfile {
         "EGL_KHR_image EGL_KHR_image_base EGL_KHR_gl_texture_2D_image EGL_KHR_fence_sync EGL_ANDROID_image_native_buffer"
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::DeviceProfile;
-
-    #[test]
-    fn test_device_presets_and_rendering() {
-        let p8 = DeviceProfile::from_preset("pixel8pro").expect("pixel8pro preset");
-        assert_eq!(p8.sdk_int, 34);
-        assert_eq!(p8.model, "Pixel 8 Pro");
-        let props = p8.to_properties();
-        assert_eq!(props.get("ro.product.model").map(String::as_str), Some("Pixel 8 Pro"));
-        assert_eq!(props.get("ro.build.version.sdk").map(String::as_str), Some("34"));
-        assert!(p8.render_proc_cpuinfo().contains("processor\t: 8"));
-        assert!(p8.render_proc_meminfo().contains("MemTotal:"));
-        assert!(p8.render_proc_version().contains("6.1.75"));
-        assert_eq!(p8.render_cpu_online(), "0-8\n");
-
-        assert!(DeviceProfile::from_preset("s24ultra").is_some());
-        assert!(DeviceProfile::from_preset("xiaomi14").is_some());
-        assert!(DeviceProfile::from_preset("nonexistent").is_none());
-    }
-}

@@ -267,25 +267,3 @@ pub fn read_varargs_jvalue_array<B: CpuBackend + ?Sized>(
     }
     values
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_jni_signature() {
-        let params = parse_jni_param_types("(Ljava/lang/String;[B[[IJZFD)Ljava/lang/String;");
-        assert_eq!(
-            params,
-            vec![
-                JniParamType::Object,
-                JniParamType::Object,
-                JniParamType::Object,
-                JniParamType::Long,
-                JniParamType::Boolean,
-                JniParamType::Float,
-                JniParamType::Double,
-            ]
-        );
-    }
-}

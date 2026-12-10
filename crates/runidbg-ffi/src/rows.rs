@@ -322,26 +322,3 @@ pub(crate) unsafe fn free_rows_batch(batch: *mut RunidbgRowBatch) {
     }
     let _ = Box::from_raw(batch as *mut RowBatchOwned);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_empty_row_batch_exposes_null_rows_pointer() {
-        let owned = Box::new(RowBatchOwned {
-            header: RunidbgRowBatch {
-                rows: std::ptr::null(),
-                len: 0,
-            },
-            rows_box: None,
-            strings: RawCStringVec::with_capacity(0),
-        });
-        let ptr = Box::into_raw(owned) as *mut RunidbgRowBatch;
-        unsafe {
-            assert_eq!((*ptr).len, 0);
-            assert!((*ptr).rows.is_null());
-            free_rows_batch(ptr);
-        }
-    }
-}

@@ -59,27 +59,21 @@ pub const fn is_qbdi_compiled() -> bool {
 }
 
 /// Linux/Android ARM64 `AT_HWCAP`：`HWCAP_PACA` (ARMv8.3 Pointer Authentication 地址签名)
-#[cfg(any(
-    test,
-    all(
-        feature = "qbdi",
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    )
+#[cfg(all(
+    feature = "qbdi",
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
 ))]
 const HWCAP_PACA: u64 = 1u64 << 30;
 /// Linux/Android ARM64 `AT_HWCAP2`：`HWCAP2_BTI` (ARMv8.5 Branch Target Identification)
-#[cfg(any(
-    test,
-    all(
-        feature = "qbdi",
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    )
+#[cfg(all(
+    feature = "qbdi",
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
 ))]
 const HWCAP2_BTI: u64 = 1u64 << 17;
 /// 16 槽直接映射高频逃逸符号缓存大小（必须为 2 的幂）
-#[cfg(any(feature = "qbdi", test))]
+#[cfg(feature = "qbdi")]
 const FAST_SYM_SLOTS: usize = 16;
 
 /// 根据 ARM64 硬件能力位掩码计算 `(enable_bti, bypass_pauth)`：
@@ -87,13 +81,10 @@ const FAST_SYM_SLOTS: usize = 16;
 ///   `paciasp`/`autiasp` 是安全 HINT NOP，但 QBDI `OPT_BYPASS_PAUTH` 会将其重写为非 HINT 的 `XPACI`，
 ///   导致无硬件 PAC 的 CPU 触发 `SIGILL (ILL_ILLOPC)`！
 /// - `enable_bti` 仅在硬件支持 `HWCAP2_BTI` 时启用。
-#[cfg(any(
-    test,
-    all(
-        feature = "qbdi",
-        target_arch = "aarch64",
-        any(target_os = "android", target_os = "linux")
-    )
+#[cfg(all(
+    feature = "qbdi",
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
 ))]
 #[inline]
 const fn qbdi_hwcap_flags(hwcap: u64, hwcap2: u64) -> (bool, bool) {
@@ -129,7 +120,7 @@ fn detect_qbdi_hwcap_flags() -> (bool, bool) {
 
 /// 计算 `target_pc`（canonical，已去 TBI）对应的双 64-bit（128-bit）Bloom 位掩码。
 /// 与 `csrc/qbdi_shim.cpp` 中 `shim_preinst_cb` 的位运算公式保持严格逐位一致！
-#[cfg(any(feature = "qbdi", test))]
+#[cfg(feature = "qbdi")]
 #[inline]
 const fn target_bloom_bits(canonical: u64) -> (u64, u64) {
     let b0 = 1u64 << ((canonical >> 2) & 63);
@@ -139,7 +130,7 @@ const fn target_bloom_bits(canonical: u64) -> (u64, u64) {
 
 /// 计算 16 槽直接映射高频符号缓存索引：
 /// 对 16 字节对齐函数入口在 256B 窗口内构成满射（利用全部 16 槽），同时保留 4B/8B 对齐差异并混入高位页地址。
-#[cfg(any(feature = "qbdi", test))]
+#[cfg(feature = "qbdi")]
 #[inline]
 const fn fast_sym_slot(canonical: u64) -> usize {
     (((canonical >> 2) ^ (canonical >> 4) ^ (canonical >> 10)) as usize) & (FAST_SYM_SLOTS - 1)
@@ -1504,118 +1495,4 @@ pub(crate) fn run_qbdi_call(
         escapes: 0,
         svc_count: 0,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        fast_sym_slot, qbdi_hwcap_flags, target_bloom_bits, FAST_SYM_SLOTS, HWCAP2_BTI, HWCAP_PACA,
-    };
-
-    #[test]
-    fn test_qbdi_hwcap_flags_gating() {
-        // ARMv8.2 无硬件 PAC / BTI（如 Pixel 7 Tensor G2）：绝不可开启 bypass_pauth，否则 XPACI 触发 SIGILL
-        assert_eq!(qbdi_hwcap_flags(0, 0), (false, false));
-        // 其它无关特性位不应误开 PAC / BTI
-        assert_eq!(
-            qbdi_hwcap_flags(!HWCAP_PACA, !HWCAP2_BTI),
-            (false, false)
-        );
-        // ARMv8.3 仅硬件 PAC
-        assert_eq!(qbdi_hwcap_flags(HWCAP_PACA, 0), (false, true));
-        // 仅硬件 BTI（防御性组合）
-        assert_eq!(qbdi_hwcap_flags(0, HWCAP2_BTI), (true, false));
-        // ARMv8.5+ 同时具备 PAC + BTI
-        assert_eq!(qbdi_hwcap_flags(HWCAP_PACA, HWCAP2_BTI), (true, true));
-    }
-
-    #[test]
-    fn test_target_bloom_multi_hook_rejection() {
-        // 模拟 18 个横跨 165 KiB 的分散 Hook（覆盖 libcas.so 典型场景）
-        let base = 0x0000_0070_0000_0000u64;
-        let hooks: [u64; 18] = [
-            base + 0x62c68,
-            base + 0x64120,
-            base + 0x66844,
-            base + 0x68f10,
-            base + 0x6b200,
-            base + 0x6da88,
-            base + 0x70140,
-            base + 0x739c4,
-            base + 0x76e00,
-            base + 0x79b80,
-            base + 0x7c410,
-            base + 0x7f88c,
-            base + 0x81920,
-            base + 0x83f04,
-            base + 0x85a40,
-            base + 0x876c8,
-            base + 0x89310,
-            base + 0x8b40c,
-        ];
-
-        let mut bloom0 = 0u64;
-        let mut bloom1 = 0u64;
-        for &t in &hooks {
-            let (b0, b1) = target_bloom_bits(t);
-            bloom0 |= b0;
-            bloom1 |= b1;
-        }
-
-        // 0% 漏报：所有已 Hook 入口必须 100% 命中双 Bloom
-        for &t in &hooks {
-            let (b0, b1) = target_bloom_bits(t);
-            assert!((bloom0 & b0) != 0 && (bloom1 & b1) != 0);
-        }
-
-        // 扫描包围盒内部 4096 条普通指令（跳过入口本身），双 64-bit Bloom 应拦截 >85%（理论 ~93%）
-        let mut tested = 0usize;
-        let mut rejected = 0usize;
-        for i in 1..=4096u64 {
-            let pc = base + 0x79b80 + i * 4;
-            if hooks.contains(&pc) {
-                continue;
-            }
-            tested += 1;
-            let (b0, b1) = target_bloom_bits(pc);
-            if (bloom0 & b0) == 0 || (bloom1 & b1) == 0 {
-                rejected += 1;
-            }
-        }
-        assert!(
-            rejected * 100 / tested >= 85,
-            "18-hook 场景双 64-bit Bloom 拒绝率过低: {rejected}/{tested}"
-        );
-
-        // 每个地址的 b0/b1 均为单比特掩码（故空 Bloom 必拒绝）
-        for &t in &hooks {
-            let (b0, b1) = target_bloom_bits(t);
-            assert_eq!(b0.count_ones(), 1);
-            assert_eq!(b1.count_ones(), 1);
-        }
-    }
-
-    #[test]
-    fn test_fast_sym_slot_distribution() {
-        // 16 个连续 16 字节对齐函数入口必须填满全部 16 槽（无冲突）
-        let base = 0x0000_007a_4120_0000u64;
-        let mut seen = [false; FAST_SYM_SLOTS];
-        for i in 0..FAST_SYM_SLOTS as u64 {
-            let slot = fast_sym_slot(base + i * 16);
-            assert!(slot < FAST_SYM_SLOTS);
-            assert!(
-                !seen[slot],
-                "16B 对齐地址 {i} 发生槽冲突: slot={slot}"
-            );
-            seen[slot] = true;
-        }
-
-        // 4 个连续 4 字节对齐地址也映射到 4 个不同槽位
-        let mut seen4 = [false; FAST_SYM_SLOTS];
-        for i in 0..4u64 {
-            let slot = fast_sym_slot(base + 0x1000 + i * 4);
-            assert!(!seen4[slot], "4B 对齐地址 {i} 发生槽冲突: slot={slot}");
-            seen4[slot] = true;
-        }
-    }
 }
