@@ -104,6 +104,8 @@ interface EmuOptions {
 
 interface TraceOptions {
   output?: string;
+  /** 每线程目录落盘路径（`perThread: true` 时优先于 `output`；省略时走纯内存模式） */
+  dir?: string;
   /**
    * Trace 采集级别（默认 `"reg_delta"`）：
    * - `"fast"`: 仅记录 PC 与指令码（不产出 `.ext`）
@@ -111,12 +113,27 @@ interface TraceOptions {
    * - `"full"`: 记录指令 + 寄存器增量 + 全量内存 R/W + HLE `memcpy/memset/malloc/free`（**仅 `"full"` 产出 `.ext` 供离线 `taint` / `query` / `reconstructMem` 使用**）
    */
   level?: "fast" | "reg_delta" | "full";
-  start?: number | bigint;
-  end?: number | bigint;
-  /** 最大指令记录容量（默认 `262144`；若耗尽截断，`trace.stop()` 会输出告警且 `stats.truncated === true`） */
+  start?: number | bigint | string;
+  end?: number | bigint | string;
+  /** 最大指令记录容量（单线程默认 `262144`；每线程目录模式省略或 `0` 时使用默认 1M 预映射上限；若耗尽截断，`trace.stop()` 会输出告警且 `stats.truncated === true`） */
   capacity?: number;
   /** 是否以暂停态待命（默认 `false`）；开启后需在外部或 `hook.attach` / `hook.code` / `jni.hook` 回调内调用 `emu.trace.resume()` 开始录制 */
   paused?: boolean;
+  /** 是否启用每线程独立 Trace 录制模式（默认 `false`）；开启后各线程维护独立寄存器基线与 `.idx`/`.ext` 流 */
+  perThread?: boolean;
+  /** 是否启用可选 NEON/SIMD (`Q0..=Q31`) 与 `PSTATE.NZCV` 扩展追踪（默认 `false`，零额外开销） */
+  traceSimd?: boolean;
+}
+
+interface ThreadTraceSummary {
+  readonly tid: number;
+  readonly idxPath: string | null;
+  readonly extPath: string | null;
+  readonly totalInsns: number;
+  readonly recordedInsns: number;
+  readonly extRecords: number;
+  readonly droppedInsns: number;
+  readonly droppedExt: number;
 }
 
 interface TraceStats {
@@ -127,6 +144,10 @@ interface TraceStats {
   droppedExt: number;
   /** 若指令或扩展流发生缓冲区截断则为 `true` */
   truncated: boolean;
+  /** 本次录制是否处于每线程独立 Trace 模式 */
+  perThread: boolean;
+  /** 当 `perThread === true` 时返回各线程汇总列表 */
+  threads?: ThreadTraceSummary[];
 }
 
 interface RegisteredNativeInfo {
@@ -634,6 +655,18 @@ interface VfsNamespace {
 
 interface TraceNamespace {
   start(options?: TraceOptions): void;
+  /** 运行时开启或关闭 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 扩展追踪（每线程模式下自动同步至全部线程） */
+  setSimd(enabled: boolean): void;
+  /** 查询当前是否已开启 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 扩展追踪 */
+  isSimd(): boolean;
+  /** 查询当前是否处于活跃的每线程独立 Trace 模式 */
+  isPerThread(): boolean;
+  /** 返回每线程 Trace 模式中已记录过的全部线程 TID（按升序排列） */
+  tids(): number[];
+  /** 非破坏性刷新全部线程的 Trace 缓冲与 `threads.json` 清单，返回各线程汇总列表 */
+  flushThreads(): ThreadTraceSummary[];
+  /** 直接打开指定线程 `tid` 的离线读取器句柄（同时支持纯内存与目录落盘模式） */
+  openThread(tid: number): TraceReaderHandle;
   /** 暂停录制（保留已录缓冲与 Hook，无锁，支持在 `hook.attach` / `hook.code` / `jni.hook` 回调内重入调用） */
   pause(): void;
   /** 恢复录制（首条恢复指令自动重置寄存器增量基线，无锁，支持在任意回调内重入调用） */
@@ -783,6 +816,50 @@ interface WatchHitInfo {
   readonly valueHex: string;
 }
 
+interface TimeTravelTraceSliceOptions {
+  /** 切片起始指令序号（含） */
+  startInsn: number | bigint;
+  /** 切片结束指令序号（不含） */
+  endInsn: number | bigint;
+  /** 切片采集级别（默认 `"full"`） */
+  level?: "fast" | "reg_delta" | "full";
+  /** 是否开启 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 增量追踪（默认 `false`） */
+  traceSimd?: boolean;
+  /** 是否按每线程独立 Trace 切片（默认 `false`） */
+  perThread?: boolean;
+  /** 可选输出目录（落盘 `.idx`/`.ext` 或每线程 `threads.json` + `tid_<tid>.*`） */
+  outDir?: string;
+  /** 可选直接压缩输出的单文件 `.rtrace` 路径（未传 `outDir` 时自动使用临时目录打包后清理） */
+  outRtrace?: string;
+  /** 可选单段地址过滤起点 */
+  start?: number | bigint | string;
+  /** 可选单段地址过滤终点 */
+  end?: number | bigint | string;
+  /** 可选多段允许追踪的 `[start, end]` 地址区间数组 */
+  allowRanges?: Array<[number | bigint | string, number | bigint | string]>;
+  /** 是否立即打开并返回 `TraceReaderHandle`（纯内存模式默认 `true`，落盘模式默认 `false`） */
+  open?: boolean;
+}
+
+interface TimeTravelTraceSliceResult {
+  readonly startInsn: number;
+  readonly endInsn: number;
+  readonly perThread: boolean;
+  readonly outDir?: string | null;
+  readonly idxPath?: string | null;
+  readonly extPath?: string | null;
+  readonly rtracePath?: string | null;
+  readonly recordedInsns?: number;
+  readonly extRecords?: number;
+  readonly threads?: ThreadTraceSummary[];
+  /** 单线程模式且已打开时返回离线读取句柄 */
+  readonly trace?: TraceReaderHandle;
+  /** 每线程模式且已打开时返回按 `String(tid)` 索引的读取句柄映射 */
+  readonly traces?: Record<string, TraceReaderHandle>;
+  /** 每线程模式且已打开时按 `tid` 获取对应线程的读取句柄 */
+  openThread?(tid: number): TraceReaderHandle;
+}
+
 interface TimeTravelHandle {
   readonly startInsn: number;
   readonly totalInsns: number;
@@ -812,6 +889,8 @@ interface TimeTravelHandle {
     readCString(addr: number | bigint | string, maxLen?: number): string;
   };
   verifyDeterminism(): { verifiedKeyframes: number };
+  /** 从时间旅行磁带按需提取 `[startInsn, endInsn)` 精准 Trace 切片（支持纯内存、落盘目录、直接打包 `.rtrace`、每线程与 SIMD/NZCV） */
+  traceSlice(opts: TimeTravelTraceSliceOptions): TimeTravelTraceSliceResult;
 }
 
 interface LoadTapeOptions {
@@ -1338,10 +1417,24 @@ interface TraceArchivePackOptions {
   level?: number;
 }
 
+interface TraceArchiveThreadEntry {
+  readonly tid: number;
+  readonly totalInsns: number;
+  readonly extRecords: number;
+  readonly idxRawLen: number;
+  readonly idxCompLen: number;
+  readonly idxCrc32Hex: string;
+  readonly extRawLen: number;
+  readonly extCompLen: number;
+  readonly extCrc32Hex: string;
+}
+
 interface TraceArchiveInfo {
   readonly version: number;
   readonly hasExt: boolean;
   readonly compressed: boolean;
+  readonly isMultiThread: boolean;
+  readonly threads: TraceArchiveThreadEntry[];
   readonly baseAddr: number;
   readonly baseAddrHex: string;
   readonly idxInsns: number;
@@ -1358,6 +1451,45 @@ interface TraceArchiveInfo {
   readonly note: string | null;
   readonly summaryText: string;
   readonly outPath?: string;
+}
+
+interface TraceOpenOptions {
+  /** 显式覆盖伴生 `.ext` 路径 */
+  extPath?: string | null;
+  /** 从多线程目录或 `.rtrace` v2 归档中选择要打开的线程 TID */
+  tid?: number | null;
+}
+
+interface TraceThreadEntry {
+  readonly tid: number;
+  readonly totalInsns: number;
+  readonly hasExt: boolean;
+  readonly idxPath: string | null;
+  readonly extPath: string | null;
+}
+
+interface TraceSimdDelta {
+  /** 寄存器编号 `0..=31` */
+  readonly reg: number;
+  /** 寄存器名称（`"q0"`..`"q31"`） */
+  readonly regName: string;
+  /** 低 64 位十六进制（`"0x..."`） */
+  readonly loHex: string;
+  /** 高 64 位十六进制（`"0x..."`） */
+  readonly hiHex: string;
+  /** 完整 128 位十六进制（`"0x..."`） */
+  readonly hex128: string;
+}
+
+interface TraceNzcvDelta {
+  /** 高 4 位标志值（`val & 0xF0000000`） */
+  readonly value: number;
+  /** 32 位十六进制字符串（`"0x..."`） */
+  readonly hex: string;
+  readonly n: boolean;
+  readonly z: boolean;
+  readonly c: boolean;
+  readonly v: boolean;
 }
 
 interface TraceArchiveUnpackOptions {
@@ -1423,6 +1555,10 @@ interface TraceReaderHandle {
   scanStrings(opts?: TraceStringScanOptions): TraceStringHit[];
   /** 离线函数识别：聚合 BL/BLR/序言函数、加载 ELF `.dynsym`/`.symtab` 符号、识别 JNIEnv/HLE 外部接口并联动密码学标签 */
   identifyFunctions(opts?: TraceFuncIdentifyOptions): TraceFuncIdentifyReport;
+  /** 读取指定指令索引 `seqIndex` 产生的 NEON/SIMD (`Q0..=Q31`) 寄存器增量列表 */
+  simdDeltas(seqIndex: number): TraceSimdDelta[];
+  /** 读取指定指令索引 `seqIndex` 产生的 `PSTATE.NZCV` 条件标志位增量（未变化时返回 `null`） */
+  nzcvDelta(seqIndex: number): TraceNzcvDelta | null;
   close(): boolean;
 }
 
@@ -1524,8 +1660,13 @@ interface TraceFuncIdentifyReport {
 }
 
 declare namespace Trace {
-  /** 打开离线 `trace.idx`（自动关联同目录同名 `.ext`，或手动传 `extPath`）或单文件压缩 `.rtrace` 归档 */
-  function open(idxPath: string, extPath?: string | null): TraceReaderHandle;
+  /** 打开离线 `trace.idx`（自动关联同目录同名 `.ext`，或手动传 `extPath`）、多线程目录或单文件压缩 `.rtrace` v1/v2 归档（支持传 `{ extPath?, tid? }` 指定线程） */
+  function open(
+    idxPath: string,
+    extPathOrOpts?: string | TraceOpenOptions | null
+  ): TraceReaderHandle;
+  /** 列出多线程 Trace 目录、`.rtrace` v1/v2 归档或裸 `.idx` 文件中的所有可用线程 */
+  function listThreads(path: string): TraceThreadEntry[];
   /** 双跑 Trace 差分（支持 `.idx` 与 `.rtrace`）：定位首次控制流分歧与首次寄存器/内存/HLE 数据分歧 */
   function diff(idxA: string, idxB: string, maxDiffs?: number): TraceDiffSummary;
   /** 双跑差分 + 自动反向污点联动（支持 `.idx` 与 `.rtrace`）：比对目标缓冲区差异字节段并分别反向溯源 */
@@ -1536,13 +1677,19 @@ declare namespace Trace {
     len?: number,
     maxInsns?: number
   ): TraceDiffTaintReport;
-  /** 将 `trace.idx`（及伴生 `.ext`）裁剪零填充并压缩打包为单文件 `.rtrace` 归档 */
+  /** 将 `trace.idx`（及伴生 `.ext`）或包含 `threads.json` 的多线程 Trace 目录打包压缩为单文件 `.rtrace` 归档 */
   function pack(
     idxPath: string,
     outPath?: string | null,
     opts?: TraceArchivePackOptions
   ): TraceArchiveInfo;
-  /** 快速查看 `.rtrace` 文件头与元信息（不解压指令载荷） */
+  /** 将多线程 Trace 目录（含 `threads.json` + `tid_<tid>.idx`/`.ext`）打包压缩为单文件 `.rtrace` v2 多线程归档 */
+  function packThreadDir(
+    dir: string,
+    outPath?: string | null,
+    opts?: Omit<TraceArchivePackOptions, "extPath" | "noExt">
+  ): TraceArchiveInfo;
+  /** 快速查看 `.rtrace` 文件头与元信息（不解压指令载荷，含 v2 多线程 `isMultiThread` 与 `threads` TOC） */
   function inspectArchive(rtracePath: string): TraceArchiveInfo;
   /** 将 `.rtrace` 归档校验 CRC32 后解包还原为 `.idx`（及 `.ext`） */
   function unpack(

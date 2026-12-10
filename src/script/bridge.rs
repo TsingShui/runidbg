@@ -16,8 +16,13 @@ use crate::jni::{JObject, JObjectRef, JValue};
 use crate::loader::LoadedModule;
 use crate::memory::read_guest_cstr;
 use crate::tape::{Tape, TapeCheckpointInfo, TapeSelector, TapeSummary};
-use crate::timetravel::{RecordConfig, TimeTravelPlayer, TimeTravelStop, WatchHit, WatchKind};
-use crate::tracer::{BinaryTracer, TraceLevel, TraceSwitch};
+use crate::timetravel::{
+    RecordConfig, TimeTravelPlayer, TimeTravelStop, TraceSliceOptions, WatchHit, WatchKind,
+};
+use crate::tracer::{
+    BinaryTracer, ThreadTraceMode, ThreadTraceSummary, TraceArchive, TraceArchiveInfo,
+    TraceArchivePackOptions, TraceFilter, TraceLevel, TraceReader, TraceSwitch,
+};
 use crate::AndroidEmulator;
 
 use super::hooks::{
@@ -393,6 +398,162 @@ fn get_tt_mut<'a>(
         .get_mut(tt_id)
         .and_then(Option::as_mut)
         .ok_or_else(|| throw_err(ctx, "无效或已关闭的 ttId"))
+}
+
+fn resolve_script_path(host: &super::ScriptHost, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        host.script_dir_stack
+            .last()
+            .map(|base| base.join(p))
+            .unwrap_or_else(|| p.to_path_buf())
+    }
+}
+
+fn parse_trace_level(ctx: &Ctx<'_>, raw: &str) -> rquickjs::Result<TraceLevel> {
+    match raw {
+        "fast" => Ok(TraceLevel::Fast),
+        "reg_delta" | "regdelta" => Ok(TraceLevel::RegDelta),
+        "full" => Ok(TraceLevel::Full),
+        other => Err(throw_err(
+            ctx,
+            format!("无效的 trace level `{other}`（仅支持 fast / reg_delta / full）"),
+        )),
+    }
+}
+
+fn thread_summary_to_js<'js>(
+    ctx: &Ctx<'js>,
+    s: &ThreadTraceSummary,
+) -> rquickjs::Result<Object<'js>> {
+    let o = Object::new(ctx.clone())?;
+    o.set("tid", s.tid as f64)?;
+    if let Some(ref p) = s.idx_path {
+        o.set("idxPath", p.to_string_lossy().as_ref())?;
+    } else {
+        o.set("idxPath", Value::new_null(ctx.clone()))?;
+    }
+    if let Some(ref p) = s.ext_path {
+        o.set("extPath", p.to_string_lossy().as_ref())?;
+    } else {
+        o.set("extPath", Value::new_null(ctx.clone()))?;
+    }
+    o.set("totalInsns", s.total_insns as f64)?;
+    o.set("recordedInsns", s.recorded_insns as f64)?;
+    o.set("extRecords", s.ext_records as f64)?;
+    o.set("droppedInsns", s.dropped_insns as f64)?;
+    o.set("droppedExt", s.dropped_ext as f64)?;
+    Ok(o)
+}
+
+fn register_trace_reader<'js>(
+    ctx: &Ctx<'js>,
+    host: &mut super::ScriptHost,
+    reader: TraceReader,
+) -> rquickjs::Result<Object<'js>> {
+    let total_insns = reader.len();
+    let total_ext = reader.ext_len();
+    let missing_ext = reader.missing_ext_warning();
+    let recorded_level = reader.recorded_level_name();
+    let is_archive = reader.is_archive();
+    let archive_base = reader.archive_base_addr();
+    let trace_id = host.trace_readers.len();
+    host.trace_readers.push(Some(reader));
+    let out = Object::new(ctx.clone())?;
+    out.set("traceId", trace_id)?;
+    out.set("totalInsns", total_insns as f64)?;
+    out.set("totalExt", total_ext as f64)?;
+    out.set("missingExtWarning", missing_ext)?;
+    out.set("isArchive", is_archive)?;
+    if let Some(b) = archive_base {
+        out.set("archiveBaseAddrHex", format!("0x{b:016x}"))?;
+    } else {
+        out.set("archiveBaseAddrHex", Value::new_null(ctx.clone()))?;
+    }
+    if let Some(lvl) = recorded_level {
+        out.set("recordedLevel", lvl)?;
+    } else {
+        out.set("recordedLevel", Value::new_null(ctx.clone()))?;
+    }
+    Ok(out)
+}
+
+fn parse_pack_options<'js>(
+    ctx: &Ctx<'js>,
+    opts: &Object<'js>,
+    label: &str,
+) -> rquickjs::Result<TraceArchivePackOptions> {
+    let mut pack_opts = TraceArchivePackOptions::default();
+    if let Ok(v) = opts.get::<_, Value<'js>>("baseAddr") {
+        if !v.is_undefined() && !v.is_null() {
+            pack_opts.base_addr = js_addr_to_u64_strict(ctx, &v)?;
+        }
+    }
+    if let Ok(v) = opts.get::<_, Value<'js>>("note") {
+        if !v.is_undefined() && !v.is_null() {
+            let s = v
+                .as_string()
+                .and_then(|js| js.to_string().ok())
+                .ok_or_else(|| throw_err(ctx, format!("{label} 参数 note 必须为字符串")))?;
+            pack_opts.note = Some(s);
+        }
+    }
+    if let Ok(v) = opts.get::<_, Value<'js>>("level") {
+        if !v.is_undefined() && !v.is_null() {
+            let n = v
+                .as_number()
+                .ok_or_else(|| throw_err(ctx, format!("{label} 参数 level 必须为整数 (0..=9)")))?;
+            let u = require_nonneg_int(ctx, n, "level")?;
+            if u > 9 {
+                return Err(throw_err(
+                    ctx,
+                    format!("{label} 参数 level 必须在 0..=9 之间，收到 {u}"),
+                ));
+            }
+            pack_opts.compression_level = u as u32;
+        }
+    }
+    Ok(pack_opts)
+}
+
+fn default_thread_dir_rtrace_path(dir_p: &Path) -> PathBuf {
+    if let Some(name) = dir_p.file_name() {
+        let mut out_name = name.to_os_string();
+        out_name.push(".rtrace");
+        match dir_p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(out_name),
+            _ => PathBuf::from(out_name),
+        }
+    } else {
+        dir_p.join("trace.rtrace")
+    }
+}
+
+struct TempDirGuard(Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn make_temp_slice_dir() -> PathBuf {
+    static TEMP_SLICE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TEMP_SLICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "runidbg_tt_slice_{}_{}_{}",
+        std::process::id(),
+        ts,
+        seq
+    ))
 }
 
 fn js_val_to_jvalue(v: &Value<'_>) -> JValue {
@@ -3940,6 +4101,25 @@ pub(super) fn register_native_bridge<'js>(
                             .and_then(|s| s.to_string().ok())
                             .ok_or_else(|| throw_err(&ctx, "trace.start({ output }) 必须为字符串"))?,
                     };
+                    let dir_str: String = match opts.get::<_, Value>("dir")? {
+                        v if v.is_undefined() || v.is_null() => String::new(),
+                        v => v
+                            .as_string()
+                            .and_then(|s| s.to_string().ok())
+                            .ok_or_else(|| throw_err(&ctx, "trace.start({ dir }) 必须为字符串"))?,
+                    };
+                    let per_thread: bool = match opts.get::<_, Value>("perThread")? {
+                        v if v.is_undefined() || v.is_null() => false,
+                        v => v
+                            .as_bool()
+                            .ok_or_else(|| throw_err(&ctx, "trace.start({ perThread }) 必须为布尔值"))?,
+                    };
+                    let trace_simd: bool = match opts.get::<_, Value>("traceSimd")? {
+                        v if v.is_undefined() || v.is_null() => false,
+                        v => v
+                            .as_bool()
+                            .ok_or_else(|| throw_err(&ctx, "trace.start({ traceSimd }) 必须为布尔值"))?,
+                    };
                     let level_str: String = match opts.get::<_, Value>("level")? {
                         v if v.is_undefined() || v.is_null() => "reg_delta".to_string(),
                         v => v
@@ -3947,17 +4127,7 @@ pub(super) fn register_native_bridge<'js>(
                             .and_then(|s| s.to_string().ok())
                             .ok_or_else(|| throw_err(&ctx, "trace.start({ level }) 必须为字符串"))?,
                     };
-                    let level = match level_str.as_str() {
-                        "fast" => TraceLevel::Fast,
-                        "reg_delta" | "regdelta" => TraceLevel::RegDelta,
-                        "full" => TraceLevel::Full,
-                        other => {
-                            return Err(throw_err(
-                                &ctx,
-                                format!("无效的 trace level `{other}`（仅支持 fast / reg_delta / full）"),
-                            ));
-                        }
-                    };
+                    let level = parse_trace_level(&ctx, &level_str)?;
                     let begin: u64 = match opts.get::<_, Value>("start")? {
                         v if v.is_undefined() || v.is_null() => 0,
                         v => js_addr_to_u64_strict(&ctx, &v)?,
@@ -3972,11 +4142,25 @@ pub(super) fn register_native_bridge<'js>(
                             format!("trace.start 地址范围无效: start (0x{begin:x}) > end (0x{finish:x})"),
                         ));
                     }
-                    let capacity: f64 = match opts.get::<_, Value>("capacity")? {
-                        v if v.is_undefined() || v.is_null() => 262144.0,
-                        v => v
-                            .as_number()
-                            .ok_or_else(|| throw_err(&ctx, "trace.start({ capacity }) 必须为非负整数"))?,
+                    const MAX_JS_TRACE_CAPACITY: u64 = 100_000_000;
+                    const MAX_IN_MEM_CAPACITY: usize = 8_000_000;
+                    let capacity_opt: Option<u64> = match opts.get::<_, Value>("capacity")? {
+                        v if v.is_undefined() || v.is_null() => None,
+                        v => {
+                            let n = v.as_number().ok_or_else(|| {
+                                throw_err(&ctx, "trace.start({ capacity }) 必须为非负整数")
+                            })?;
+                            let cap_u64 = require_nonneg_int(&ctx, n, "capacity")?;
+                            if cap_u64 > MAX_JS_TRACE_CAPACITY {
+                                return Err(throw_err(
+                                    &ctx,
+                                    format!(
+                                        "trace capacity 超过上限 ({MAX_JS_TRACE_CAPACITY}): {cap_u64}"
+                                    ),
+                                ));
+                            }
+                            Some(cap_u64)
+                        }
                     };
                     let paused: bool = match opts.get::<_, Value>("paused")? {
                         v if v.is_undefined() || v.is_null() => false,
@@ -3984,21 +4168,31 @@ pub(super) fn register_native_bridge<'js>(
                             .as_bool()
                             .ok_or_else(|| throw_err(&ctx, "trace.start({ paused }) 必须为布尔值"))?,
                     };
-                    const MAX_JS_TRACE_CAPACITY: u64 = 100_000_000;
-                    let cap_u64 = require_nonneg_int(&ctx, capacity, "capacity")?;
-                    if cap_u64 > MAX_JS_TRACE_CAPACITY {
-                        return Err(throw_err(
-                            &ctx,
-                            format!("trace capacity 超过上限 ({MAX_JS_TRACE_CAPACITY}): {cap_u64}"),
-                        ));
-                    }
-                    let cap = (cap_u64 as usize).max(1024);
                     let mut h = host.try_borrow_mut().map_err(|_| {
         throw_err(
             &ctx,
             "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
         )
     })?;
+                    let resolved_per_thread_dir = if per_thread {
+                        let raw_dir = if !dir_str.is_empty() {
+                            dir_str.as_str()
+                        } else {
+                            output.as_str()
+                        };
+                        if !raw_dir.is_empty() {
+                            Some(resolve_script_path(&h, raw_dir))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let resolved_output_path = if !per_thread && !output.is_empty() {
+                        Some(resolve_script_path(&h, &output))
+                    } else {
+                        None
+                    };
                     let entry = h
                         .emus
                         .get_mut(emu_id)
@@ -4012,15 +4206,72 @@ pub(super) fn register_native_bridge<'js>(
                             ),
                         ));
                     }
-                    // 先卸载并 finalize 旧 Tracer，防止同一路径重复 trace.start() 时旧 Drop 截断新 mmap 触发 SIGBUS
+                    // 先卸载并 finalize 旧 Tracer（兼容单线程与每线程模式），防止同一路径重复 trace.start() 时旧 Drop 截断新 mmap 触发 SIGBUS
                     trace_switches.borrow_mut().remove(&emu_id);
                     entry
                         .emu
-                        .detach_tracer()
+                        .disable_per_thread_tracer()
                         .map_err(|e| throw_err(&ctx, e))?;
 
-                    let mut tracer = if output.is_empty() {
-                        const MAX_IN_MEM_CAPACITY: usize = 8_000_000;
+                    if per_thread {
+                        let mode = if let Some(dir) = resolved_per_thread_dir {
+                            match capacity_opt {
+                                Some(c) if c > 0 => {
+                                    ThreadTraceMode::directory_with_capacity(dir, c as usize)
+                                }
+                                _ => ThreadTraceMode::directory(dir),
+                            }
+                        } else {
+                            let cap = capacity_opt.map(|c| c as usize).unwrap_or(262144);
+                            if cap > MAX_IN_MEM_CAPACITY {
+                                return Err(throw_err(
+                                    &ctx,
+                                    format!("纯内存模式 trace capacity 超过上限 ({MAX_IN_MEM_CAPACITY})，请指定 dir/output 目录路径"),
+                                ));
+                            }
+                            ThreadTraceMode::in_memory(cap.max(65536))
+                        };
+                        let mut filter = TraceFilter::new();
+                        if begin > 0 || finish < u64::MAX {
+                            filter.allow_range(begin, finish);
+                        }
+                        entry
+                            .emu
+                            .enable_per_thread_tracer_with_active(mode, level, filter, !paused)
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        entry.emu.set_trace_simd(trace_simd);
+                        let switch = entry.emu.tracer_switch();
+                        trace_switches.borrow_mut().insert(emu_id, switch);
+                        return Ok(());
+                    }
+
+                    let cap = (capacity_opt.unwrap_or(262144) as usize).max(1024);
+                    let mut tracer = if let Some(output_path) = resolved_output_path {
+                        if level == TraceLevel::Full || (trace_simd && level != TraceLevel::Fast) {
+                            let ext = if output_path.extension().and_then(|s| s.to_str())
+                                == Some("idx")
+                            {
+                                output_path.with_extension("ext")
+                            } else {
+                                let mut os = output_path.as_os_str().to_os_string();
+                                os.push(".ext");
+                                PathBuf::from(os)
+                            };
+                            BinaryTracer::new_dual_mmap(
+                                &output_path,
+                                &ext,
+                                cap,
+                                cap.saturating_mul(2),
+                                level,
+                            )
+                            .map_err(|e| throw_err(&ctx, e))?
+                        } else {
+                            let mut t = BinaryTracer::new_mmap(&output_path, cap)
+                                .map_err(|e| throw_err(&ctx, e))?;
+                            t.set_level(level);
+                            t
+                        }
+                    } else {
                         if cap > MAX_IN_MEM_CAPACITY {
                             return Err(throw_err(
                                 &ctx,
@@ -4028,28 +4279,6 @@ pub(super) fn register_native_bridge<'js>(
                             ));
                         }
                         BinaryTracer::new_in_memory_with_level(cap, level)
-                    } else if level == TraceLevel::Full {
-                        let ext = if output.ends_with(".idx") {
-                            Path::new(&output)
-                                .with_extension("ext")
-                                .to_string_lossy()
-                                .into_owned()
-                        } else {
-                            format!("{output}.ext")
-                        };
-                        BinaryTracer::new_dual_mmap(
-                            &output,
-                            &ext,
-                            cap,
-                            cap.saturating_mul(2),
-                            level,
-                        )
-                        .map_err(|e| throw_err(&ctx, e))?
-                    } else {
-                        let mut t = BinaryTracer::new_mmap(&output, cap)
-                            .map_err(|e| throw_err(&ctx, e))?;
-                        t.set_level(level);
-                        t
                     };
                     if begin > 0 || finish < u64::MAX {
                         tracer.filter_mut().allow_range(begin, finish);
@@ -4059,8 +4288,161 @@ pub(super) fn register_native_bridge<'js>(
                         .emu
                         .set_tracer_with_active(tracer, !paused)
                         .map_err(|e| throw_err(&ctx, e))?;
+                    entry.emu.set_trace_simd(trace_simd);
                     trace_switches.borrow_mut().insert(emu_id, switch);
                     Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // traceSetSimd(emuId, enabled) -> void（支持回调内重入调用）
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceSetSimd",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, enabled: bool| -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let d = uc.get_data_mut();
+                        if let Some(pool) = d.thread_trace_pool.as_mut() {
+                            pool.set_trace_simd(&mut d.tracer, enabled);
+                        } else {
+                            d.tracer.set_trace_simd(enabled);
+                        }
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // traceIsSimd(emuId) -> boolean（支持回调内重入调用）
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceIsSimd",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<bool> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let d = uc.get_data();
+                        Ok(if let Some(pool) = d.thread_trace_pool.as_ref() {
+                            pool.trace_simd()
+                        } else {
+                            d.tracer.trace_simd()
+                        })
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // traceIsPerThread(emuId) -> boolean（支持回调内重入调用）
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceIsPerThread",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<bool> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc
+                            .get_data()
+                            .thread_trace_pool
+                            .as_ref()
+                            .is_some_and(|p| !p.is_detached()))
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // traceTids(emuId) -> number[]（支持回调内重入调用）
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceTids",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Array<'js>> {
+                    let tids = with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc
+                            .get_data()
+                            .thread_trace_pool
+                            .as_ref()
+                            .map(|p| p.tids())
+                            .unwrap_or_default())
+                    })?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, tid) in tids.into_iter().enumerate() {
+                        arr.set(i, tid as f64)?;
+                    }
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    // traceFlushThreads(emuId) -> ThreadTraceSummary[]
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceFlushThreads",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Array<'js>> {
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(
+                            &ctx,
+                            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用",
+                        )
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let summaries = entry
+                        .emu
+                        .flush_per_thread_tracers()
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, s) in summaries.iter().enumerate() {
+                        arr.set(i, thread_summary_to_js(&ctx, s)?)?;
+                    }
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    // traceOpenThread(emuId, tid) -> TraceOpenInfo
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceOpenThread",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, tid_f: f64| -> rquickjs::Result<Object<'js>> {
+                    let tid = require_nonneg_int(&ctx, tid_f, "tid")?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(
+                            &ctx,
+                            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用",
+                        )
+                    })?;
+                    let reader = {
+                        let entry = h
+                            .emus
+                            .get(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        entry
+                            .emu
+                            .open_thread_reader(tid)
+                            .map_err(|e| throw_err(&ctx, e))?
+                    };
+                    register_trace_reader(&ctx, &mut h, reader)
                 },
             )?,
         )?;
@@ -4130,6 +4512,39 @@ pub(super) fn register_native_bridge<'js>(
                         ));
                     }
                     trace_switches.borrow_mut().remove(&emu_id);
+                    if entry.emu.is_per_thread_tracing_enabled() {
+                        let summaries = entry
+                            .emu
+                            .flush_per_thread_tracers()
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        entry
+                            .emu
+                            .disable_per_thread_tracer()
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        let mut records: u64 = 0;
+                        let mut ext_records: u64 = 0;
+                        let mut total_insns: u64 = 0;
+                        let mut dropped_insns: u64 = 0;
+                        let mut dropped_ext: u64 = 0;
+                        let threads_arr = Array::new(ctx.clone())?;
+                        for (i, s) in summaries.iter().enumerate() {
+                            records = records.saturating_add(s.recorded_insns);
+                            ext_records = ext_records.saturating_add(s.ext_records);
+                            total_insns = total_insns.saturating_add(s.total_insns);
+                            dropped_insns = dropped_insns.saturating_add(s.dropped_insns);
+                            dropped_ext = dropped_ext.saturating_add(s.dropped_ext);
+                            threads_arr.set(i, thread_summary_to_js(&ctx, s)?)?;
+                        }
+                        let obj = Object::new(ctx.clone())?;
+                        obj.set("records", records as f64)?;
+                        obj.set("extRecords", ext_records as f64)?;
+                        obj.set("totalInsns", total_insns as f64)?;
+                        obj.set("droppedInsns", dropped_insns as f64)?;
+                        obj.set("droppedExt", dropped_ext as f64)?;
+                        obj.set("perThread", true)?;
+                        obj.set("threads", threads_arr)?;
+                        return Ok(obj);
+                    }
                     entry.emu.detach_tracer().map_err(|e| throw_err(&ctx, e))?;
                     let stats = entry.emu.tracer().stats;
                     let obj = Object::new(ctx.clone())?;
@@ -4138,6 +4553,7 @@ pub(super) fn register_native_bridge<'js>(
                     obj.set("totalInsns", stats.total_insns as f64)?;
                     obj.set("droppedInsns", stats.dropped_insns as f64)?;
                     obj.set("droppedExt", stats.dropped_ext as f64)?;
+                    obj.set("perThread", false)?;
                     Ok(obj)
                 },
             )?,
@@ -4848,6 +5264,429 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "ttTraceSlice",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, tt_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                    let start_val = opts.get::<_, Value<'js>>("startInsn")?;
+                    if start_val.is_undefined() || start_val.is_null() {
+                        return Err(throw_err(&ctx, "tt.traceSlice 缺少必需参数 startInsn"));
+                    }
+                    let start_insn = js_addr_to_u64_strict(&ctx, &start_val)?;
+                    let end_val = opts.get::<_, Value<'js>>("endInsn")?;
+                    if end_val.is_undefined() || end_val.is_null() {
+                        return Err(throw_err(&ctx, "tt.traceSlice 缺少必需参数 endInsn"));
+                    }
+                    let end_insn = js_addr_to_u64_strict(&ctx, &end_val)?;
+
+                    let level_str: String = match opts.get::<_, Value<'js>>("level")? {
+                        v if v.is_undefined() || v.is_null() => "full".to_string(),
+                        v => v
+                            .as_string()
+                            .and_then(|s| s.to_string().ok())
+                            .ok_or_else(|| {
+                                throw_err(&ctx, "tt.traceSlice({ level }) 必须为字符串")
+                            })?,
+                    };
+                    let level = parse_trace_level(&ctx, &level_str)?;
+
+                    let trace_simd: bool = match opts.get::<_, Value<'js>>("traceSimd")? {
+                        v if v.is_undefined() || v.is_null() => false,
+                        v => v.as_bool().ok_or_else(|| {
+                            throw_err(&ctx, "tt.traceSlice({ traceSimd }) 必须为布尔值")
+                        })?,
+                    };
+                    let per_thread: bool = match opts.get::<_, Value<'js>>("perThread")? {
+                        v if v.is_undefined() || v.is_null() => false,
+                        v => v.as_bool().ok_or_else(|| {
+                            throw_err(&ctx, "tt.traceSlice({ perThread }) 必须为布尔值")
+                        })?,
+                    };
+                    let open_opt: Option<bool> = match opts.get::<_, Value<'js>>("open")? {
+                        v if v.is_undefined() || v.is_null() => None,
+                        v => Some(v.as_bool().ok_or_else(|| {
+                            throw_err(&ctx, "tt.traceSlice({ open }) 必须为布尔值")
+                        })?),
+                    };
+
+                    let out_dir_raw: Option<String> = match opts.get::<_, Value<'js>>("outDir")? {
+                        v if v.is_undefined() || v.is_null() => None,
+                        v => {
+                            let s = v
+                                .as_string()
+                                .and_then(|js| js.to_string().ok())
+                                .ok_or_else(|| {
+                                    throw_err(&ctx, "tt.traceSlice({ outDir }) 必须为非空字符串")
+                                })?;
+                            if s.trim().is_empty() {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "tt.traceSlice({ outDir }) 不能为空字符串",
+                                ));
+                            }
+                            Some(s)
+                        }
+                    };
+                    let out_rtrace_raw: Option<String> =
+                        match opts.get::<_, Value<'js>>("outRtrace")? {
+                            v if v.is_undefined() || v.is_null() => None,
+                            v => {
+                                let s = v
+                                    .as_string()
+                                    .and_then(|js| js.to_string().ok())
+                                    .ok_or_else(|| {
+                                        throw_err(
+                                            &ctx,
+                                            "tt.traceSlice({ outRtrace }) 必须为非空字符串",
+                                        )
+                                    })?;
+                                if s.trim().is_empty() {
+                                    return Err(throw_err(
+                                        &ctx,
+                                        "tt.traceSlice({ outRtrace }) 不能为空字符串",
+                                    ));
+                                }
+                                Some(s)
+                            }
+                        };
+
+                    let mut filter = TraceFilter::new();
+                    let start_addr_v = opts.get::<_, Value<'js>>("start")?;
+                    let end_addr_v = opts.get::<_, Value<'js>>("end")?;
+                    let has_start = !start_addr_v.is_undefined() && !start_addr_v.is_null();
+                    let has_end = !end_addr_v.is_undefined() && !end_addr_v.is_null();
+                    if has_start || has_end {
+                        let lo = if has_start {
+                            js_addr_to_u64_strict(&ctx, &start_addr_v)?
+                        } else {
+                            0
+                        };
+                        let hi = if has_end {
+                            js_addr_to_u64_strict(&ctx, &end_addr_v)?
+                        } else {
+                            u64::MAX
+                        };
+                        if lo > hi {
+                            return Err(throw_err(
+                                &ctx,
+                                format!("tt.traceSlice 地址范围无效: start (0x{lo:x}) > end (0x{hi:x})"),
+                            ));
+                        }
+                        filter.allow_range(lo, hi);
+                    }
+                    let allow_ranges_v = opts.get::<_, Value<'js>>("allowRanges")?;
+                    if !allow_ranges_v.is_undefined() && !allow_ranges_v.is_null() {
+                        let arr = allow_ranges_v.into_array().ok_or_else(|| {
+                            throw_err(
+                                &ctx,
+                                "tt.traceSlice({ allowRanges }) 必须为 [start, end] 二元组数组",
+                            )
+                        })?;
+                        for i in 0..arr.len() {
+                            let item: Value<'js> = arr.get(i)?;
+                            let pair = item.into_array().ok_or_else(|| {
+                                throw_err(
+                                    &ctx,
+                                    "tt.traceSlice allowRanges 每个元素必须为 [start, end] 数组",
+                                )
+                            })?;
+                            if pair.len() < 2 {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "tt.traceSlice allowRanges 每个元素必须包含 2 个地址 [start, end]",
+                                ));
+                            }
+                            let lo_v: Value<'js> = pair.get(0)?;
+                            let hi_v: Value<'js> = pair.get(1)?;
+                            let lo = js_addr_to_u64_strict(&ctx, &lo_v)?;
+                            let hi = js_addr_to_u64_strict(&ctx, &hi_v)?;
+                            if lo > hi {
+                                return Err(throw_err(
+                                    &ctx,
+                                    format!(
+                                        "tt.traceSlice allowRanges[{i}] 无效: start (0x{lo:x}) > end (0x{hi:x})"
+                                    ),
+                                ));
+                            }
+                            filter.allow_range(lo, hi);
+                        }
+                    }
+
+                    let slice_opts = TraceSliceOptions {
+                        level,
+                        filter: (!filter.is_empty()).then_some(filter),
+                        trace_simd,
+                    };
+
+                    let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let out_dir_path = out_dir_raw.as_deref().map(|s| resolve_script_path(&h, s));
+                    let out_rtrace_path =
+                        out_rtrace_raw.as_deref().map(|s| resolve_script_path(&h, s));
+
+                    if per_thread {
+                        if out_dir_path.is_some() || out_rtrace_path.is_some() {
+                            let mut temp_guard = TempDirGuard(None);
+                            let target_dir = if let Some(ref d) = out_dir_path {
+                                d.clone()
+                            } else {
+                                let tmp = make_temp_slice_dir();
+                                temp_guard.0 = Some(tmp.clone());
+                                tmp
+                            };
+                            let summary = {
+                                let p = get_tt_mut(&ctx, &mut h, tt_id)?;
+                                p.trace_slice_per_thread_to_dir(
+                                    start_insn,
+                                    end_insn,
+                                    &slice_opts,
+                                    &target_dir,
+                                )
+                                .map_err(|e| throw_err(&ctx, e))?
+                            };
+                            if let Some(ref rp) = out_rtrace_path {
+                                TraceArchive::pack_thread_dir(
+                                    &summary.out_dir,
+                                    rp,
+                                    &TraceArchivePackOptions::default(),
+                                )
+                                .map_err(|e| throw_err(&ctx, e))?;
+                            }
+                            let removed_temp = temp_guard.0.is_some();
+                            drop(temp_guard);
+
+                            let out = Object::new(ctx.clone())?;
+                            out.set("startInsn", summary.start_insn as f64)?;
+                            out.set("endInsn", summary.end_insn as f64)?;
+                            out.set("perThread", true)?;
+                            if !removed_temp {
+                                out.set("outDir", summary.out_dir.to_string_lossy().as_ref())?;
+                            } else {
+                                out.set("outDir", Value::new_null(ctx.clone()))?;
+                            }
+                            if let Some(ref rp) = out_rtrace_path {
+                                out.set("rtracePath", rp.to_string_lossy().as_ref())?;
+                            } else {
+                                out.set("rtracePath", Value::new_null(ctx.clone()))?;
+                            }
+                            let threads_arr = Array::new(ctx.clone())?;
+                            for (i, t) in summary.threads.iter().enumerate() {
+                                let mut t_clean = t.clone();
+                                if removed_temp {
+                                    t_clean.idx_path = None;
+                                    t_clean.ext_path = None;
+                                }
+                                threads_arr.set(i, thread_summary_to_js(&ctx, &t_clean)?)?;
+                            }
+                            out.set("threads", threads_arr)?;
+
+                            if open_opt.unwrap_or(false) {
+                                let open_source = if !removed_temp {
+                                    summary.out_dir.as_path()
+                                } else {
+                                    out_rtrace_path
+                                        .as_deref()
+                                        .expect("outRtrace must exist when temp dir used")
+                                };
+                                let open_infos = Array::new(ctx.clone())?;
+                                for (i, t) in summary.threads.iter().enumerate() {
+                                    let reader = TraceReader::open_with_tid(
+                                        open_source,
+                                        None,
+                                        Some(t.tid),
+                                    )
+                                    .map_err(|e| throw_err(&ctx, e))?;
+                                    let info_obj = register_trace_reader(&ctx, &mut h, reader)?;
+                                    let entry = Object::new(ctx.clone())?;
+                                    entry.set("tid", t.tid as f64)?;
+                                    entry.set("info", info_obj)?;
+                                    open_infos.set(i, entry)?;
+                                }
+                                out.set("_threadOpenInfos", open_infos)?;
+                            }
+                            return Ok(out);
+                        }
+
+                        // Per-thread in-memory mode
+                        let (clamped_start, clamped_end, map) = {
+                            let p = get_tt_mut(&ctx, &mut h, tt_id)?;
+                            let tape_start = p.start_insn();
+                            let tape_end = p.event_log().end_insn;
+                            let map = p
+                                .trace_slice_per_thread_in_memory(
+                                    start_insn,
+                                    end_insn,
+                                    &slice_opts,
+                                )
+                                .map_err(|e| throw_err(&ctx, e))?;
+                            (
+                                start_insn.clamp(tape_start, tape_end),
+                                end_insn.clamp(tape_start, tape_end),
+                                map,
+                            )
+                        };
+                        let out = Object::new(ctx.clone())?;
+                        out.set("startInsn", clamped_start as f64)?;
+                        out.set("endInsn", clamped_end as f64)?;
+                        out.set("perThread", true)?;
+                        out.set("outDir", Value::new_null(ctx.clone()))?;
+                        out.set("rtracePath", Value::new_null(ctx.clone()))?;
+
+                        let threads_arr = Array::new(ctx.clone())?;
+                        let should_open = open_opt.unwrap_or(true);
+                        let open_infos = if should_open {
+                            Some(Array::new(ctx.clone())?)
+                        } else {
+                            None
+                        };
+                        for (i, (tid, tracer)) in map.into_iter().enumerate() {
+                            let summary = ThreadTraceSummary {
+                                tid,
+                                idx_path: None,
+                                ext_path: None,
+                                total_insns: tracer.stats.total_insns,
+                                recorded_insns: tracer.stats.recorded_insns,
+                                dropped_insns: tracer.stats.dropped_insns,
+                                ext_records: tracer.stats.recorded_ext,
+                                dropped_ext: tracer.stats.dropped_ext,
+                            };
+                            threads_arr.set(i, thread_summary_to_js(&ctx, &summary)?)?;
+                            if let Some(ref infos_arr) = open_infos {
+                                let ext_opt = (tracer.level() != TraceLevel::Fast)
+                                    .then_some(tracer.ext_records());
+                                let reader = TraceReader::from_records(
+                                    tracer.records(),
+                                    ext_opt,
+                                    tracer.modules().to_vec(),
+                                );
+                                let info_obj = register_trace_reader(&ctx, &mut h, reader)?;
+                                let entry = Object::new(ctx.clone())?;
+                                entry.set("tid", tid as f64)?;
+                                entry.set("info", info_obj)?;
+                                infos_arr.set(i, entry)?;
+                            }
+                        }
+                        out.set("threads", threads_arr)?;
+                        if let Some(infos_arr) = open_infos {
+                            out.set("_threadOpenInfos", infos_arr)?;
+                        }
+                        return Ok(out);
+                    }
+
+                    // Single-thread mode (b): outDir or outRtrace
+                    if out_dir_path.is_some() || out_rtrace_path.is_some() {
+                        let mut temp_guard = TempDirGuard(None);
+                        let target_dir = if let Some(ref d) = out_dir_path {
+                            d.clone()
+                        } else {
+                            let tmp = make_temp_slice_dir();
+                            temp_guard.0 = Some(tmp.clone());
+                            tmp
+                        };
+                        let summary = {
+                            let p = get_tt_mut(&ctx, &mut h, tt_id)?;
+                            p.trace_slice_to_dir_with_options(
+                                start_insn,
+                                end_insn,
+                                &slice_opts,
+                                &target_dir,
+                            )
+                            .map_err(|e| throw_err(&ctx, e))?
+                        };
+                        if let Some(ref rp) = out_rtrace_path {
+                            TraceArchive::pack(
+                                &summary.idx_path,
+                                summary.ext_path.as_deref(),
+                                rp,
+                                &TraceArchivePackOptions::default(),
+                            )
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        }
+                        let removed_temp = temp_guard.0.is_some();
+                        drop(temp_guard);
+
+                        let out = Object::new(ctx.clone())?;
+                        out.set("startInsn", summary.start_insn as f64)?;
+                        out.set("endInsn", summary.end_insn as f64)?;
+                        out.set("perThread", false)?;
+                        if !removed_temp {
+                            out.set("outDir", target_dir.to_string_lossy().as_ref())?;
+                            out.set("idxPath", summary.idx_path.to_string_lossy().as_ref())?;
+                            if let Some(ref ep) = summary.ext_path {
+                                out.set("extPath", ep.to_string_lossy().as_ref())?;
+                            } else {
+                                out.set("extPath", Value::new_null(ctx.clone()))?;
+                            }
+                        } else {
+                            out.set("outDir", Value::new_null(ctx.clone()))?;
+                            out.set("idxPath", Value::new_null(ctx.clone()))?;
+                            out.set("extPath", Value::new_null(ctx.clone()))?;
+                        }
+                        if let Some(ref rp) = out_rtrace_path {
+                            out.set("rtracePath", rp.to_string_lossy().as_ref())?;
+                        } else {
+                            out.set("rtracePath", Value::new_null(ctx.clone()))?;
+                        }
+                        out.set("recordedInsns", summary.recorded_insns as f64)?;
+                        out.set("extRecords", summary.ext_records as f64)?;
+
+                        if open_opt.unwrap_or(false) {
+                            let reader = if !removed_temp {
+                                TraceReader::open(&summary.idx_path, summary.ext_path.as_deref())
+                            } else {
+                                let rp = out_rtrace_path
+                                    .as_deref()
+                                    .expect("outRtrace must exist when temp dir used");
+                                TraceReader::open(rp, None)
+                            }
+                            .map_err(|e| throw_err(&ctx, e))?;
+                            let info_obj = register_trace_reader(&ctx, &mut h, reader)?;
+                            out.set("_traceOpenInfo", info_obj)?;
+                        }
+                        return Ok(out);
+                    }
+
+                    // Single-thread mode (c): in-memory
+                    let (clamped_start, clamped_end, tracer) = {
+                        let p = get_tt_mut(&ctx, &mut h, tt_id)?;
+                        let tape_start = p.start_insn();
+                        let tape_end = p.event_log().end_insn;
+                        let tracer = p
+                            .trace_slice_in_memory_with_options(start_insn, end_insn, &slice_opts)
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        (
+                            start_insn.clamp(tape_start, tape_end),
+                            end_insn.clamp(tape_start, tape_end),
+                            tracer,
+                        )
+                    };
+                    let recorded_insns = tracer.stats.recorded_insns;
+                    let ext_records = tracer.stats.recorded_ext;
+                    let out = Object::new(ctx.clone())?;
+                    out.set("startInsn", clamped_start as f64)?;
+                    out.set("endInsn", clamped_end as f64)?;
+                    out.set("perThread", false)?;
+                    out.set("recordedInsns", recorded_insns as f64)?;
+                    out.set("extRecords", ext_records as f64)?;
+                    if open_opt.unwrap_or(true) {
+                        let ext_opt = (tracer.level() != TraceLevel::Fast)
+                            .then_some(tracer.ext_records());
+                        let reader = TraceReader::from_records(
+                            tracer.records(),
+                            ext_opt,
+                            tracer.modules().to_vec(),
+                        );
+                        let info_obj = register_trace_reader(&ctx, &mut h, reader)?;
+                        out.set("_traceOpenInfo", info_obj)?;
+                    }
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
     // ---- V2: CPU 寄存器 & 仿真控制 ----
     {
         let host = Rc::clone(host);
@@ -5444,7 +6283,7 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // ---- 离线 Trace 查询与双跑差分（Trace.open / Trace.diff）----
+    // ---- 离线 Trace 查询与双跑差分（Trace.open / Trace.listThreads / Trace.diff）----
     {
         let host = Rc::clone(host);
         native.set(
@@ -5453,44 +6292,131 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
                       idx_path: String,
-                      ext_opt: Option<String>|
+                      ext_opt: Option<String>,
+                      tid_opt: Option<f64>|
                       -> rquickjs::Result<Object<'js>> {
+                    let tid = match tid_opt {
+                        Some(v) => Some(require_nonneg_int(&ctx, v, "tid")?),
+                        None => None,
+                    };
                     let idx_p = std::path::PathBuf::from(&idx_path);
                     let resolved_ext = if let Some(ep) = ext_opt {
                         Some(std::path::PathBuf::from(ep))
-                    } else {
+                    } else if !idx_p.is_dir() && !TraceArchive::is_rtrace_file(&idx_p) {
                         crate::tracer::resolve_sibling_ext_path(&idx_p)
+                    } else {
+                        None
                     };
-                    let reader = crate::tracer::TraceReader::open(&idx_p, resolved_ext.as_deref())
+                    let reader = TraceReader::open_with_tid(&idx_p, resolved_ext.as_deref(), tid)
                         .map_err(|e| throw_err(&ctx, e))?;
-                    let total_insns = reader.len();
-                    let total_ext = reader.ext_len();
-                    let missing_ext = reader.missing_ext_warning();
-                    let recorded_level = reader.recorded_level_name();
-                    let is_archive = reader.is_archive();
-                    let archive_base = reader.archive_base_addr();
                     let mut h = host
                         .try_borrow_mut()
                         .map_err(|_| throw_err(&ctx, "不可重入"))?;
-                    let trace_id = h.trace_readers.len();
-                    h.trace_readers.push(Some(reader));
-                    let out = Object::new(ctx.clone())?;
-                    out.set("traceId", trace_id)?;
-                    out.set("totalInsns", total_insns as f64)?;
-                    out.set("totalExt", total_ext as f64)?;
-                    out.set("missingExtWarning", missing_ext)?;
-                    out.set("isArchive", is_archive)?;
-                    if let Some(b) = archive_base {
-                        out.set("archiveBaseAddrHex", format!("0x{b:016x}"))?;
-                    } else {
-                        out.set("archiveBaseAddrHex", Value::new_null(ctx.clone()))?;
+                    register_trace_reader(&ctx, &mut h, reader)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        native.set(
+            "traceListThreads",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Array<'js>> {
+                    let entries = TraceReader::list_threads(&path)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, e) in entries.into_iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("tid", e.tid as f64)?;
+                        o.set("totalInsns", e.total_insns as f64)?;
+                        o.set("hasExt", e.has_ext)?;
+                        if let Some(p) = e.idx_path {
+                            o.set("idxPath", p.to_string_lossy().as_ref())?;
+                        } else {
+                            o.set("idxPath", Value::new_null(ctx.clone()))?;
+                        }
+                        if let Some(p) = e.ext_path {
+                            o.set("extPath", p.to_string_lossy().as_ref())?;
+                        } else {
+                            o.set("extPath", Value::new_null(ctx.clone()))?;
+                        }
+                        arr.set(i, o)?;
                     }
-                    if let Some(lvl) = recorded_level {
-                        out.set("recordedLevel", lvl)?;
-                    } else {
-                        out.set("recordedLevel", Value::new_null(ctx.clone()))?;
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceSimdDeltas",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize, seq_index: f64| -> rquickjs::Result<Array<'js>> {
+                    let idx_u64 = require_nonneg_int(&ctx, seq_index, "seqIndex")?;
+                    let idx = usize::try_from(idx_u64)
+                        .map_err(|_| throw_err(&ctx, "seqIndex 超出平台范围"))?;
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| throw_err(&ctx, "无效或已关闭的 traceId"))?;
+                    let arr = Array::new(ctx.clone())?;
+                    let Some(rec) = reader.get(idx) else {
+                        return Ok(arr);
+                    };
+                    for (i, (reg_idx, val)) in reader.simd_deltas_for(&rec).into_iter().enumerate() {
+                        let lo = val as u64;
+                        let hi = (val >> 64) as u64;
+                        let o = Object::new(ctx.clone())?;
+                        o.set("reg", reg_idx as f64)?;
+                        o.set("regName", format!("q{reg_idx}"))?;
+                        o.set("loHex", format!("0x{lo:016x}"))?;
+                        o.set("hiHex", format!("0x{hi:016x}"))?;
+                        o.set("hex128", format!("0x{val:032x}"))?;
+                        arr.set(i, o)?;
                     }
-                    Ok(out)
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "traceNzcvDelta",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, trace_id: usize, seq_index: f64| -> rquickjs::Result<Value<'js>> {
+                    let idx_u64 = require_nonneg_int(&ctx, seq_index, "seqIndex")?;
+                    let idx = usize::try_from(idx_u64)
+                        .map_err(|_| throw_err(&ctx, "seqIndex 超出平台范围"))?;
+                    let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let reader = h
+                        .trace_readers
+                        .get(trace_id)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| throw_err(&ctx, "无效或已关闭的 traceId"))?;
+                    let Some(rec) = reader.get(idx) else {
+                        return Ok(Value::new_null(ctx.clone()));
+                    };
+                    let Some(val32) = reader.nzcv_delta_for(&rec) else {
+                        return Ok(Value::new_null(ctx.clone()));
+                    };
+                    let o = Object::new(ctx.clone())?;
+                    o.set("value", val32 as f64)?;
+                    o.set("hex", format!("0x{val32:08x}"))?;
+                    o.set("n", (val32 & (1 << 31)) != 0)?;
+                    o.set("z", (val32 & (1 << 30)) != 0)?;
+                    o.set("c", (val32 & (1 << 29)) != 0)?;
+                    o.set("v", (val32 & (1 << 28)) != 0)?;
+                    Ok(o.into_value())
                 },
             )?,
         )?;
@@ -7265,12 +8191,28 @@ pub(super) fn register_native_bridge<'js>(
 
     {
         let archive_info_to_js = |ctx: &Ctx<'js>,
-                                  info: &crate::tracer::TraceArchiveInfo|
+                                  info: &TraceArchiveInfo|
          -> rquickjs::Result<Object<'js>> {
             let o = Object::new(ctx.clone())?;
             o.set("version", info.version as f64)?;
             o.set("hasExt", info.has_ext)?;
             o.set("compressed", info.compressed)?;
+            o.set("isMultiThread", info.is_multi_thread)?;
+            let threads_arr = Array::new(ctx.clone())?;
+            for (i, t) in info.threads.iter().enumerate() {
+                let to = Object::new(ctx.clone())?;
+                to.set("tid", t.tid as f64)?;
+                to.set("totalInsns", t.total_insns as f64)?;
+                to.set("extRecords", t.ext_records as f64)?;
+                to.set("idxRawLen", t.idx_raw_len as f64)?;
+                to.set("idxCompLen", t.idx_comp_len as f64)?;
+                to.set("idxCrc32Hex", format!("0x{:08x}", t.idx_crc32))?;
+                to.set("extRawLen", t.ext_raw_len as f64)?;
+                to.set("extCompLen", t.ext_comp_len as f64)?;
+                to.set("extCrc32Hex", format!("0x{:08x}", t.ext_crc32))?;
+                threads_arr.set(i, to)?;
+            }
+            o.set("threads", threads_arr)?;
             o.set("baseAddr", info.base_addr as f64)?;
             o.set("baseAddrHex", format!("0x{:016x}", info.base_addr))?;
             o.set("idxInsns", info.idx_insns as f64)?;
@@ -7307,6 +8249,26 @@ pub(super) fn register_native_bridge<'js>(
                       opts: Object<'js>|
                       -> rquickjs::Result<Object<'js>> {
                     let idx_p = std::path::PathBuf::from(&idx_path);
+                    if idx_p.is_dir() && idx_p.join("threads.json").is_file() {
+                        let out_p = match out_opt {
+                            Some(s) => {
+                                if s.trim().is_empty() {
+                                    return Err(throw_err(
+                                        &ctx,
+                                        "Trace.pack 参数 outPath 不能为空字符串",
+                                    ));
+                                }
+                                std::path::PathBuf::from(s)
+                            }
+                            None => default_thread_dir_rtrace_path(&idx_p),
+                        };
+                        let pack_opts = parse_pack_options(&ctx, &opts, "Trace.pack")?;
+                        let info = TraceArchive::pack_thread_dir(&idx_p, &out_p, &pack_opts)
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        let obj = archive_info_to_js(&ctx, &info)?;
+                        obj.set("outPath", out_p.to_string_lossy().as_ref())?;
+                        return Ok(obj);
+                    }
                     let no_ext: bool = match opts.get::<_, Value<'js>>("noExt") {
                         Ok(v) if !v.is_undefined() && !v.is_null() => v.as_bool().ok_or_else(|| {
                             throw_err(&ctx, "Trace.pack 参数 noExt 必须为布尔值")
@@ -7345,34 +8307,8 @@ pub(super) fn register_native_bridge<'js>(
                         }
                         None => idx_p.with_extension("rtrace"),
                     };
-                    let mut pack_opts = crate::tracer::TraceArchivePackOptions::default();
-                    if let Ok(v) = opts.get::<_, Value<'js>>("baseAddr") {
-                        if !v.is_undefined() && !v.is_null() {
-                            pack_opts.base_addr = js_addr_to_u64_strict(&ctx, &v)?;
-                        }
-                    }
-                    if let Ok(v) = opts.get::<_, Value<'js>>("note") {
-                        if !v.is_undefined() && !v.is_null() {
-                            let s = v
-                                .as_string()
-                                .and_then(|js| js.to_string().ok())
-                                .ok_or_else(|| throw_err(&ctx, "Trace.pack 参数 note 必须为字符串"))?;
-                            pack_opts.note = Some(s);
-                        }
-                    }
-                    if let Ok(v) = opts.get::<_, Value<'js>>("level") {
-                        if !v.is_undefined() && !v.is_null() {
-                            let n = v.as_number().ok_or_else(|| {
-                                throw_err(&ctx, "Trace.pack 参数 level 必须为整数 (0..=9)")
-                            })?;
-                            let u = require_nonneg_int(&ctx, n, "level")?;
-                            if u > 9 {
-                                return Err(throw_err(&ctx, format!("Trace.pack 参数 level 必须在 0..=9 之间，收到 {u}")));
-                            }
-                            pack_opts.compression_level = u as u32;
-                        }
-                    }
-                    let info = crate::tracer::TraceArchive::pack(
+                    let pack_opts = parse_pack_options(&ctx, &opts, "Trace.pack")?;
+                    let info = TraceArchive::pack(
                         &idx_p,
                         ext_p.as_deref(),
                         &out_p,
@@ -7387,11 +8323,43 @@ pub(super) fn register_native_bridge<'js>(
         )?;
 
         native.set(
+            "tracePackThreadDir",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      dir_path: String,
+                      out_opt: Option<String>,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let dir_p = std::path::PathBuf::from(&dir_path);
+                    let out_p = match out_opt {
+                        Some(s) => {
+                            if s.trim().is_empty() {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "Trace.packThreadDir 参数 outPath 不能为空字符串",
+                                ));
+                            }
+                            std::path::PathBuf::from(s)
+                        }
+                        None => default_thread_dir_rtrace_path(&dir_p),
+                    };
+                    let pack_opts = parse_pack_options(&ctx, &opts, "Trace.packThreadDir")?;
+                    let info = TraceArchive::pack_thread_dir(&dir_p, &out_p, &pack_opts)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let obj = archive_info_to_js(&ctx, &info)?;
+                    obj.set("outPath", out_p.to_string_lossy().as_ref())?;
+                    Ok(obj)
+                },
+            )?,
+        )?;
+
+        native.set(
             "traceInspectArchive",
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, rtrace_path: String| -> rquickjs::Result<Object<'js>> {
-                    let info = crate::tracer::TraceArchive::inspect(&rtrace_path)
+                    let info = TraceArchive::inspect(&rtrace_path)
                         .map_err(|e| throw_err(&ctx, e))?;
                     archive_info_to_js(&ctx, &info)
                 },

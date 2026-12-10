@@ -1234,15 +1234,51 @@
             if (o.paused !== undefined && typeof o.paused !== "boolean") {
               throw new TypeError("emu.trace.start({ paused }) 必须为布尔值");
             }
+            if (o.perThread !== undefined && typeof o.perThread !== "boolean") {
+              throw new TypeError("emu.trace.start({ perThread }) 必须为布尔值");
+            }
+            if (o.traceSimd !== undefined && typeof o.traceSimd !== "boolean") {
+              throw new TypeError("emu.trace.start({ traceSimd }) 必须为布尔值");
+            }
+            if (o.dir !== undefined && o.dir !== null && typeof o.dir !== "string") {
+              throw new TypeError("emu.trace.start({ dir }) 必须为字符串");
+            }
             const payload = {
               output: o.output !== undefined && o.output !== null ? String(o.output) : "",
               level: o.level !== undefined && o.level !== null ? String(o.level) : "reg_delta",
-              capacity: o.capacity !== undefined && o.capacity !== null ? Number(o.capacity) : 262144,
               paused: o.paused === true,
+              perThread: o.perThread === true,
+              traceSimd: o.traceSimd === true,
             };
+            if (o.dir !== undefined && o.dir !== null) payload.dir = o.dir;
+            if (o.capacity !== undefined && o.capacity !== null) payload.capacity = Number(o.capacity);
             if (o.start !== undefined && o.start !== null) payload.start = o.start;
             if (o.end !== undefined && o.end !== null) payload.end = o.end;
             __native.traceStart(emuId, payload);
+          },
+          setSimd(enabled) {
+            if (typeof enabled !== "boolean") {
+              throw new TypeError("emu.trace.setSimd(enabled) 参数必须为布尔值");
+            }
+            __native.traceSetSimd(emuId, enabled);
+          },
+          isSimd() {
+            return Boolean(__native.traceIsSimd(emuId));
+          },
+          isPerThread() {
+            return Boolean(__native.traceIsPerThread(emuId));
+          },
+          tids() {
+            return __native.traceTids(emuId);
+          },
+          flushThreads() {
+            return __native.traceFlushThreads(emuId);
+          },
+          openThread(tid) {
+            if (typeof tid !== "number") {
+              throw new TypeError("emu.trace.openThread(tid) 参数 tid 必须为非负整数");
+            }
+            return buildTraceHandle(__native.traceOpenThread(emuId, tid));
           },
           pause() {
             __native.traceSetActive(emuId, false);
@@ -1762,6 +1798,30 @@
       verifyDeterminism() {
         return __native.ttVerifyDeterminism(ttId);
       },
+      traceSlice(opts) {
+        const o = requirePlainOpts(opts, "tt.traceSlice(opts)");
+        const raw = __native.ttTraceSlice(ttId, o);
+        if (raw._traceOpenInfo) {
+          raw.trace = buildTraceHandle(raw._traceOpenInfo);
+          delete raw._traceOpenInfo;
+        }
+        if (raw._threadOpenInfos) {
+          const traces = {};
+          for (const entry of raw._threadOpenInfos) {
+            traces[String(entry.tid)] = buildTraceHandle(entry.info);
+          }
+          raw.traces = traces;
+          raw.openThread = function (tid) {
+            const key = String(tid);
+            if (!(key in traces)) {
+              throw new Error("tt.traceSlice 结果中未找到线程 tid=" + key);
+            }
+            return traces[key];
+          };
+          delete raw._threadOpenInfos;
+        }
+        return raw;
+      },
     };
   }
 
@@ -1836,93 +1896,131 @@
     return val;
   }
 
+  function buildTraceHandle(info) {
+    const traceId = info.traceId;
+    return {
+      totalInsns: info.totalInsns,
+      totalExt: info.totalExt,
+      missingExtWarning: Boolean(info.missingExtWarning),
+      recordedLevel: info.recordedLevel || null,
+      isArchive: Boolean(info.isArchive),
+      archiveBaseAddrHex: info.archiveBaseAddrHex || null,
+      query(opts) {
+        return __native.traceQuery(traceId, opts || {});
+      },
+      findWrites(value, opts = {}) {
+        return __native.traceQuery(traceId, Object.assign({}, opts || {}, { value }));
+      },
+      findReads(addr, opts = {}) {
+        return __native.traceQuery(
+          traceId,
+          Object.assign({ writesOnly: false }, opts || {}, { addr })
+        );
+      },
+      findMem(addr, opts = {}) {
+        return __native.traceQuery(
+          traceId,
+          Object.assign({}, opts || {}, { addr })
+        );
+      },
+      hleEvents(limit = 500) {
+        return __native.traceHleEvents(traceId, Number(limit));
+      },
+      reconstructMem(addr, len, atSeq) {
+        if (typeof len !== "number") {
+          throw new TypeError("reconstructMem 参数 len 必须为非负整数");
+        }
+        return __native.traceReconstructMem(
+          traceId,
+          addr,
+          len,
+          atSeq !== undefined && atSeq !== null ? atSeq : null
+        );
+      },
+      taintForward(opts) {
+        return __native.traceTaint(traceId, "forward", opts || {});
+      },
+      taintBackward(opts) {
+        return __native.traceTaint(traceId, "backward", opts || {});
+      },
+      decompileSlice(opts) {
+        return __native.traceDecompileSlice(traceId, opts || {});
+      },
+      taintToC(opts) {
+        return __native.traceDecompileSlice(traceId, opts || {});
+      },
+      vmAnalyze(opts) {
+        return __native.traceVmAnalyze(traceId, opts || {});
+      },
+      modules() {
+        return __native.traceModules(traceId);
+      },
+      resolveAddr(pc, fallbackBase) {
+        return __native.traceResolveAddr(
+          traceId,
+          pc,
+          fallbackBase !== undefined && fallbackBase !== null ? fallbackBase : null
+        );
+      },
+      scanStrings(opts) {
+        if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+          throw new TypeError("trace.scanStrings(opts) 参数 opts 必须为普通对象");
+        }
+        return __native.traceScanStrings(traceId, opts || {});
+      },
+      identifyFunctions(opts) {
+        if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
+          throw new TypeError("trace.identifyFunctions(opts) 参数 opts 必须为普通对象");
+        }
+        return __native.traceIdentifyFunctions(traceId, opts || {});
+      },
+      simdDeltas(seqIndex) {
+        if (typeof seqIndex !== "number") {
+          throw new TypeError("trace.simdDeltas(seqIndex) 参数 seqIndex 必须为非负整数");
+        }
+        return __native.traceSimdDeltas(traceId, seqIndex);
+      },
+      nzcvDelta(seqIndex) {
+        if (typeof seqIndex !== "number") {
+          throw new TypeError("trace.nzcvDelta(seqIndex) 参数 seqIndex 必须为非负整数");
+        }
+        return __native.traceNzcvDelta(traceId, seqIndex);
+      },
+      close() {
+        return __native.traceClose(traceId);
+      },
+    };
+  }
+
   global.Trace = {
-    open(idxPath, extPath) {
-      const info = __native.traceOpen(
-        requireNonEmptyPath(idxPath, "Trace.open(idxPath)"),
-        optionalPathArg(extPath, "Trace.open(extPath)")
+    open(idxPath, extPathOrOpts) {
+      const path = requireNonEmptyPath(idxPath, "Trace.open(idxPath)");
+      let extPath = null;
+      let tid = null;
+      if (extPathOrOpts !== undefined && extPathOrOpts !== null) {
+        if (typeof extPathOrOpts === "string") {
+          extPath = optionalPathArg(extPathOrOpts, "Trace.open(extPath)");
+        } else if (typeof extPathOrOpts === "object" && !Array.isArray(extPathOrOpts)) {
+          extPath = optionalPathArg(extPathOrOpts.extPath, "Trace.open(opts.extPath)");
+          if (extPathOrOpts.tid !== undefined && extPathOrOpts.tid !== null) {
+            if (typeof extPathOrOpts.tid !== "number") {
+              throw new TypeError("Trace.open(opts.tid) 必须为非负整数");
+            }
+            tid = extPathOrOpts.tid;
+          }
+        } else {
+          throw new TypeError(
+            "Trace.open 第二个参数必须为 extPath 字符串、配置对象 { extPath?, tid? } 或 null/undefined"
+          );
+        }
+      }
+      const info = __native.traceOpen(path, extPath, tid);
+      return buildTraceHandle(info);
+    },
+    listThreads(path) {
+      return __native.traceListThreads(
+        requireNonEmptyPath(path, "Trace.listThreads(path)")
       );
-      const traceId = info.traceId;
-      return {
-        totalInsns: info.totalInsns,
-        totalExt: info.totalExt,
-        missingExtWarning: Boolean(info.missingExtWarning),
-        recordedLevel: info.recordedLevel || null,
-        isArchive: Boolean(info.isArchive),
-        archiveBaseAddrHex: info.archiveBaseAddrHex || null,
-        query(opts) {
-          return __native.traceQuery(traceId, opts || {});
-        },
-        findWrites(value, opts = {}) {
-          return __native.traceQuery(traceId, Object.assign({}, opts || {}, { value }));
-        },
-        findReads(addr, opts = {}) {
-          return __native.traceQuery(
-            traceId,
-            Object.assign({ writesOnly: false }, opts || {}, { addr })
-          );
-        },
-        findMem(addr, opts = {}) {
-          return __native.traceQuery(
-            traceId,
-            Object.assign({}, opts || {}, { addr })
-          );
-        },
-        hleEvents(limit = 500) {
-          return __native.traceHleEvents(traceId, Number(limit));
-        },
-        reconstructMem(addr, len, atSeq) {
-          if (typeof len !== "number") {
-            throw new TypeError("reconstructMem 参数 len 必须为非负整数");
-          }
-          return __native.traceReconstructMem(
-            traceId,
-            addr,
-            len,
-            atSeq !== undefined && atSeq !== null ? atSeq : null
-          );
-        },
-        taintForward(opts) {
-          return __native.traceTaint(traceId, "forward", opts || {});
-        },
-        taintBackward(opts) {
-          return __native.traceTaint(traceId, "backward", opts || {});
-        },
-        decompileSlice(opts) {
-          return __native.traceDecompileSlice(traceId, opts || {});
-        },
-        taintToC(opts) {
-          return __native.traceDecompileSlice(traceId, opts || {});
-        },
-        vmAnalyze(opts) {
-          return __native.traceVmAnalyze(traceId, opts || {});
-        },
-        modules() {
-          return __native.traceModules(traceId);
-        },
-        resolveAddr(pc, fallbackBase) {
-          return __native.traceResolveAddr(
-            traceId,
-            pc,
-            fallbackBase !== undefined && fallbackBase !== null ? fallbackBase : null
-          );
-        },
-        scanStrings(opts) {
-          if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
-            throw new TypeError("trace.scanStrings(opts) 参数 opts 必须为普通对象");
-          }
-          return __native.traceScanStrings(traceId, opts || {});
-        },
-        identifyFunctions(opts) {
-          if (opts !== undefined && opts !== null && (typeof opts !== "object" || Array.isArray(opts))) {
-            throw new TypeError("trace.identifyFunctions(opts) 参数 opts 必须为普通对象");
-          }
-          return __native.traceIdentifyFunctions(traceId, opts || {});
-        },
-        close() {
-          return __native.traceClose(traceId);
-        },
-      };
     },
     diff(idxA, idxB, maxDiffs = 100) {
       return __native.traceDiff(String(idxA), String(idxB), Number(maxDiffs));
@@ -1947,6 +2045,13 @@
         requireNonEmptyPath(idxPath, "Trace.pack(idxPath)"),
         optionalPathArg(outPath, "Trace.pack(outPath)"),
         requirePlainOpts(opts, "Trace.pack(opts)")
+      );
+    },
+    packThreadDir(dir, outPath, opts) {
+      return __native.tracePackThreadDir(
+        requireNonEmptyPath(dir, "Trace.packThreadDir(dir)"),
+        optionalPathArg(outPath, "Trace.packThreadDir(outPath)"),
+        requirePlainOpts(opts, "Trace.packThreadDir(opts)")
       );
     },
     inspectArchive(rtracePath) {
