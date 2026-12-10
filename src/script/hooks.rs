@@ -331,6 +331,9 @@ fn flush_tb_page(uc: &mut Unicorn<'_, EmuState>, begin: u64, end: u64) {
     let page_start = begin & !0xFFF;
     let page_end = (end.saturating_add(4).saturating_add(0xFFF)) & !0xFFF;
     let _ = uc.ctl_remove_cache(page_start, page_end.max(page_start.saturating_add(0x1000)));
+    uc.get_data_mut()
+        .tracer
+        .invalidate_insn_range(begin, end.saturating_sub(begin).saturating_add(4) as usize);
 }
 
 /// 通配 Syscall 拦截键（拦截全部系统调用）
@@ -416,16 +419,20 @@ impl JsNativeHookTable {
                     Some(f) => f,
                     None => return,
                 };
-                let _uc_guard = ActiveUcGuard::enter(uc);
-                // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
-                let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
-                if let (Ok(func), Ok(cpu_ctx)) = (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
                 {
-                    if let Err(err) = func.call::<_, Value<'_>>((cpu_ctx, addr as f64, size)) {
-                        let detail = format_js_error(&js_ctx, err);
-                        eprintln!("[JS CODE HOOK ERROR] @0x{addr:x}: {detail}");
+                    let _uc_guard = ActiveUcGuard::enter(uc);
+                    // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
+                    let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
+                    if let (Ok(func), Ok(cpu_ctx)) =
+                        (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
+                    {
+                        if let Err(err) = func.call::<_, Value<'_>>((cpu_ctx, addr as f64, size)) {
+                            let detail = format_js_error(&js_ctx, err);
+                            eprintln!("[JS CODE HOOK ERROR] @0x{addr:x}: {detail}");
+                        }
                     }
                 }
+                uc.get_data_mut().tracer.mark_regs_dirty();
             })
             .map_err(|e| anyhow::anyhow!("add_code_hook 失败: {e:?}"))?;
         let _ = uc.ctl_remove_cache(begin, end.saturating_add(4));
@@ -528,46 +535,45 @@ impl JsNativeHookTable {
                     MemType::WRITE => "write",
                     _ => "other",
                 };
-                let _uc_guard = ActiveUcGuard::enter(uc);
-                // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
-                let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
-                if let (Ok(func), Ok(cpu_ctx)) = (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
                 {
-                    let call_res = if filter.big_int {
-                        match (
-                            rquickjs::BigInt::from_u64(js_ctx.clone(), addr),
-                            rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
-                            rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
-                        ) {
-                            (Ok(addr_bi), Ok(val_bi), Ok(val_bi64)) => func.call::<_, Value<'_>>((
+                    let _uc_guard = ActiveUcGuard::enter(uc);
+                    // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
+                    let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
+                    if let (Ok(func), Ok(cpu_ctx)) =
+                        (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
+                    {
+                        let call_res = if filter.big_int {
+                            match (
+                                rquickjs::BigInt::from_u64(js_ctx.clone(), addr),
+                                rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
+                                rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
+                            ) {
+                                (Ok(addr_bi), Ok(val_bi), Ok(val_bi64)) => func.call::<_, Value<'_>>(
+                                    (cpu_ctx, access, addr_bi, size, val_bi, val_bi64),
+                                ),
+                                _ => Ok(Value::new_undefined(js_ctx.clone())),
+                            }
+                        } else {
+                            let val_bi = rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64)
+                                .ok()
+                                .map(|b| b.into_value())
+                                .unwrap_or_else(|| Value::new_undefined(js_ctx.clone()));
+                            func.call::<_, Value<'_>>((
                                 cpu_ctx,
                                 access,
-                                addr_bi,
+                                addr as f64,
                                 size,
+                                val_u64 as f64,
                                 val_bi,
-                                val_bi64,
-                            )),
-                            _ => Ok(Value::new_undefined(js_ctx.clone())),
+                            ))
+                        };
+                        if let Err(err) = call_res {
+                            let detail = format_js_error(&js_ctx, err);
+                            eprintln!("[JS MEM HOOK ERROR] {access} @0x{addr:x}: {detail}");
                         }
-                    } else {
-                        let val_bi = rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64)
-                            .ok()
-                            .map(|b| b.into_value())
-                            .unwrap_or_else(|| Value::new_undefined(js_ctx.clone()));
-                        func.call::<_, Value<'_>>((
-                            cpu_ctx,
-                            access,
-                            addr as f64,
-                            size,
-                            val_u64 as f64,
-                            val_bi,
-                        ))
-                    };
-                    if let Err(err) = call_res {
-                        let detail = format_js_error(&js_ctx, err);
-                        eprintln!("[JS MEM HOOK ERROR] {access} @0x{addr:x}: {detail}");
                     }
                 }
+                uc.get_data_mut().tracer.mark_regs_dirty();
                 true
             })
             .map_err(|e| anyhow::anyhow!("add_mem_hook 失败: {e:?}"))?;
@@ -612,23 +618,27 @@ impl JsNativeHookTable {
                     Some(f) => f,
                     None => return,
                 };
-                let _uc_guard = ActiveUcGuard::enter(uc);
-                // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
-                let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
-                if let (Ok(func), Ok(cpu_ctx)) = (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
                 {
-                    match func.call::<_, Value<'_>>((cpu_ctx,)) {
-                        Ok(ret) => {
-                            if let Some(v) = js_val_to_u64_opt(&ret) {
-                                let _ = uc.reg_write(RegisterARM64::X0, v);
+                    let _uc_guard = ActiveUcGuard::enter(uc);
+                    // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
+                    let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
+                    if let (Ok(func), Ok(cpu_ctx)) =
+                        (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
+                    {
+                        match func.call::<_, Value<'_>>((cpu_ctx,)) {
+                            Ok(ret) => {
+                                if let Some(v) = js_val_to_u64_opt(&ret) {
+                                    let _ = uc.reg_write(RegisterARM64::X0, v);
+                                }
                             }
-                        }
-                        Err(err) => {
-                            let detail = format_js_error(&js_ctx, err);
-                            eprintln!("[JS REPLACE HOOK ERROR] @0x{pc:x}: {detail}");
+                            Err(err) => {
+                                let detail = format_js_error(&js_ctx, err);
+                                eprintln!("[JS REPLACE HOOK ERROR] @0x{pc:x}: {detail}");
+                            }
                         }
                     }
                 }
+                uc.get_data_mut().tracer.mark_regs_dirty();
             })
             .map_err(|e| anyhow::anyhow!("add_replace_hook 失败: {e:?}"))?;
         flush_tb_page(uc, addr, addr);
@@ -689,18 +699,21 @@ impl JsNativeHookTable {
                 };
 
                 if let Some(pfn) = enter_fn {
-                    let _uc_guard = ActiveUcGuard::enter(uc);
-                    if let (Ok(func), Ok(cpu_ctx)) =
-                        (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
                     {
-                        let mut call_args = Args::new(js_ctx.clone(), 1);
-                        let _ = call_args.this(this_obj.clone());
-                        let _ = call_args.push_arg(cpu_ctx);
-                        if let Err(err) = func.call_arg::<Value<'_>>(call_args) {
-                            let detail = format_js_error(&js_ctx, err);
-                            eprintln!("[JS ATTACH onEnter ERROR] @0x{pc:x}: {detail}");
+                        let _uc_guard = ActiveUcGuard::enter(uc);
+                        if let (Ok(func), Ok(cpu_ctx)) =
+                            (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
+                        {
+                            let mut call_args = Args::new(js_ctx.clone(), 1);
+                            let _ = call_args.this(this_obj.clone());
+                            let _ = call_args.push_arg(cpu_ctx);
+                            if let Err(err) = func.call_arg::<Value<'_>>(call_args) {
+                                let detail = format_js_error(&js_ctx, err);
+                                eprintln!("[JS ATTACH onEnter ERROR] @0x{pc:x}: {detail}");
+                            }
                         }
                     }
+                    uc.get_data_mut().tracer.mark_regs_dirty();
                 }
 
                 if has_leave && lr != 0 {
@@ -746,24 +759,28 @@ impl JsNativeHookTable {
                                     let _ = uc.remove_hook(hid);
                                 }
                                 if let (Some(raw_ctx), Some(pfn)) = (current_js_ctx(), leave_fn) {
-                                    let _uc_guard = ActiveUcGuard::enter(uc);
-                                    // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 有效
-                                    let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
-                                    if let (Ok(func), Ok(this_o), Ok(cpu_ctx)) = (
-                                        pfn.restore(&js_ctx),
-                                        frame.this_obj.restore(&js_ctx),
-                                        make_cpu_ctx(&js_ctx, emu_id),
-                                    ) {
-                                        let mut call_args = Args::new(js_ctx.clone(), 1);
-                                        let _ = call_args.this(this_o);
-                                        let _ = call_args.push_arg(cpu_ctx);
-                                        if let Err(err) = func.call_arg::<Value<'_>>(call_args) {
-                                            let detail = format_js_error(&js_ctx, err);
-                                            eprintln!(
-                                                "[JS ATTACH onLeave ERROR] @0x{ret_pc:x}: {detail}"
-                                            );
+                                    {
+                                        let _uc_guard = ActiveUcGuard::enter(uc);
+                                        // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 有效
+                                        let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
+                                        if let (Ok(func), Ok(this_o), Ok(cpu_ctx)) = (
+                                            pfn.restore(&js_ctx),
+                                            frame.this_obj.restore(&js_ctx),
+                                            make_cpu_ctx(&js_ctx, emu_id),
+                                        ) {
+                                            let mut call_args = Args::new(js_ctx.clone(), 1);
+                                            let _ = call_args.this(this_o);
+                                            let _ = call_args.push_arg(cpu_ctx);
+                                            if let Err(err) = func.call_arg::<Value<'_>>(call_args)
+                                            {
+                                                let detail = format_js_error(&js_ctx, err);
+                                                eprintln!(
+                                                    "[JS ATTACH onLeave ERROR] @0x{ret_pc:x}: {detail}"
+                                                );
+                                            }
                                         }
                                     }
+                                    uc.get_data_mut().tracer.mark_regs_dirty();
                                 }
                             }
                         }) {

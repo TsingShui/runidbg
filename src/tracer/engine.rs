@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -6,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use memmap2::MmapMut;
+use unicorn_engine::hook::sys::{
+    uc_engine, uc_error, uc_mem_read, uc_reg_read, uc_reg_read_batch,
+};
 use unicorn_engine::unicorn_const::{HookType, MemType};
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
@@ -21,41 +25,804 @@ use crate::tracer::record::{
 /// 完整覆盖字符串/密钥/结构体/协议载荷，同时防止超大 `memset`/`memcpy` 冲爆 `.ext` 缓冲。
 pub const MAX_HLE_MEM_WRITE_PAYLOAD_BYTES: usize = 4096;
 
-/// 追踪的 32 个核心 64 位寄存器列表：X0..X30 + SP
-const TRACKED_REGS: [RegisterARM64; 32] = [
-    RegisterARM64::X0,
-    RegisterARM64::X1,
-    RegisterARM64::X2,
-    RegisterARM64::X3,
-    RegisterARM64::X4,
-    RegisterARM64::X5,
-    RegisterARM64::X6,
-    RegisterARM64::X7,
-    RegisterARM64::X8,
-    RegisterARM64::X9,
-    RegisterARM64::X10,
-    RegisterARM64::X11,
-    RegisterARM64::X12,
-    RegisterARM64::X13,
-    RegisterARM64::X14,
-    RegisterARM64::X15,
-    RegisterARM64::X16,
-    RegisterARM64::X17,
-    RegisterARM64::X18,
-    RegisterARM64::X19,
-    RegisterARM64::X20,
-    RegisterARM64::X21,
-    RegisterARM64::X22,
-    RegisterARM64::X23,
-    RegisterARM64::X24,
-    RegisterARM64::X25,
-    RegisterARM64::X26,
-    RegisterARM64::X27,
-    RegisterARM64::X28,
-    RegisterARM64::X29,
-    RegisterARM64::X30,
-    RegisterARM64::SP,
+/// 追踪的 32 个核心 64 位寄存器 Unicorn 原始 ID：X0..=X30 + SP
+/// 供零分配直接 FFI `uc_reg_read` / `uc_reg_read_batch` 使用
+const TRACKED_REG_IDS: [i32; 32] = [
+    RegisterARM64::X0 as i32,
+    RegisterARM64::X1 as i32,
+    RegisterARM64::X2 as i32,
+    RegisterARM64::X3 as i32,
+    RegisterARM64::X4 as i32,
+    RegisterARM64::X5 as i32,
+    RegisterARM64::X6 as i32,
+    RegisterARM64::X7 as i32,
+    RegisterARM64::X8 as i32,
+    RegisterARM64::X9 as i32,
+    RegisterARM64::X10 as i32,
+    RegisterARM64::X11 as i32,
+    RegisterARM64::X12 as i32,
+    RegisterARM64::X13 as i32,
+    RegisterARM64::X14 as i32,
+    RegisterARM64::X15 as i32,
+    RegisterARM64::X16 as i32,
+    RegisterARM64::X17 as i32,
+    RegisterARM64::X18 as i32,
+    RegisterARM64::X19 as i32,
+    RegisterARM64::X20 as i32,
+    RegisterARM64::X21 as i32,
+    RegisterARM64::X22 as i32,
+    RegisterARM64::X23 as i32,
+    RegisterARM64::X24 as i32,
+    RegisterARM64::X25 as i32,
+    RegisterARM64::X26 as i32,
+    RegisterARM64::X27 as i32,
+    RegisterARM64::X28 as i32,
+    RegisterARM64::X29 as i32,
+    RegisterARM64::X30 as i32,
+    RegisterARM64::SP as i32,
 ];
+
+const PC_REG_ID: i32 = RegisterARM64::PC as i32;
+
+/// 直接映射指令缓存槽位数（65,536 × 16B = 1 MiB，按需懒分配；覆盖 256 KiB 连续 ARM64 代码零冲突）
+const INSN_CACHE_SIZE: usize = 65_536;
+const INSN_CACHE_MASK: usize = INSN_CACHE_SIZE - 1;
+
+/// 保守全量寄存器写掩码：强制下一步执行单次零分配 32-reg `uc_reg_read_batch`
+const FULL_REG_MASK: u32 = u32::MAX;
+
+/// 16 字节紧凑直接映射指令缓存槽（单条 Cache Line 容纳 4 个槽位）
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct InsnCacheEntry {
+    /// 已缓存指令地址（`u64::MAX` 表示空槽位）
+    pc: u64,
+    /// ARM64 32-bit 小端机器码
+    opcode: u32,
+    /// Sound GPR 写掩码：bit `0..=30` = X0..=X30，bit `31` = SP；`FULL_REG_MASK` = 保守全量采样
+    write_mask: u32,
+}
+
+impl InsnCacheEntry {
+    const EMPTY: Self = Self {
+        pc: u64::MAX,
+        opcode: 0,
+        write_mask: FULL_REG_MASK,
+    };
+}
+
+/// `TraceLevel::Full` 内存回调的 PC 归属快速判定模式
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum MemCheckMode {
+    /// 上一条已记录指令为纯分支 / 纯 ALU / 纯 FP-SIMD（绝不触发访存），任意内存回调必来自未追踪代码 -> 零 FFI 短路拒绝
+    Deny = 0,
+    /// 上一条已记录指令为访存指令，且顺序后继 `last_pc + 4` 同样受追踪、未发生外部状态变更 -> 零 FFI 直接放行
+    DirectAllow = 1,
+    /// 保守模式：读取 `PC` 并严格比对 `cur_pc == last_pc`
+    CheckPc = 2,
+}
+
+#[inline(always)]
+unsafe fn uc_read_all_32_regs(handle: *mut uc_engine, out: &mut [u64; 32]) {
+    let mut ptrs = [ptr::null_mut::<c_void>(); 32];
+    let base = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i < 32 {
+        *ptrs.get_unchecked_mut(i) = base.add(i).cast::<c_void>();
+        i += 1;
+    }
+    let _ = uc_reg_read_batch(handle, TRACKED_REG_IDS.as_ptr(), ptrs.as_mut_ptr(), 32);
+}
+
+#[inline(always)]
+unsafe fn uc_read_one_reg(handle: *mut uc_engine, reg_idx: usize) -> u64 {
+    let mut val = 0u64;
+    let _ = uc_reg_read(
+        handle,
+        *TRACKED_REG_IDS.get_unchecked(reg_idx),
+        (&raw mut val).cast::<c_void>(),
+    );
+    val
+}
+
+#[inline(always)]
+unsafe fn uc_read_masked_small(
+    handle: *mut uc_engine,
+    mut mask: u32,
+    vals_out: &mut [u64; 4],
+    idxs_out: &mut [u8; 4],
+) -> usize {
+    let mut reg_ids = [0i32; 4];
+    let mut ptrs = [ptr::null_mut::<c_void>(); 4];
+    let base = vals_out.as_mut_ptr();
+    let mut count = 0usize;
+    while mask != 0 {
+        let r = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        *idxs_out.get_unchecked_mut(count) = r as u8;
+        *reg_ids.get_unchecked_mut(count) = *TRACKED_REG_IDS.get_unchecked(r);
+        *ptrs.get_unchecked_mut(count) = base.add(count).cast::<c_void>();
+        count += 1;
+    }
+    let _ = uc_reg_read_batch(handle, reg_ids.as_ptr(), ptrs.as_mut_ptr(), count as i32);
+    count
+}
+
+#[inline(always)]
+unsafe fn uc_read_pc(handle: *mut uc_engine) -> u64 {
+    let mut pc = 0u64;
+    let _ = uc_reg_read(handle, PC_REG_ID, (&raw mut pc).cast::<c_void>());
+    pc
+}
+
+#[inline(always)]
+unsafe fn uc_read_insn_u32(handle: *mut uc_engine, addr: u64) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    let err = uc_mem_read(handle, addr, buf.as_mut_ptr().cast::<c_void>(), 4);
+    if err == uc_error::OK {
+        Some(u32::from_le_bytes(buf))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn reg_to_gpr_bit(reg: bad64::Reg) -> u32 {
+    use bad64::Reg;
+    match reg {
+        Reg::X0 | Reg::W0 => 1 << 0,
+        Reg::X1 | Reg::W1 => 1 << 1,
+        Reg::X2 | Reg::W2 => 1 << 2,
+        Reg::X3 | Reg::W3 => 1 << 3,
+        Reg::X4 | Reg::W4 => 1 << 4,
+        Reg::X5 | Reg::W5 => 1 << 5,
+        Reg::X6 | Reg::W6 => 1 << 6,
+        Reg::X7 | Reg::W7 => 1 << 7,
+        Reg::X8 | Reg::W8 => 1 << 8,
+        Reg::X9 | Reg::W9 => 1 << 9,
+        Reg::X10 | Reg::W10 => 1 << 10,
+        Reg::X11 | Reg::W11 => 1 << 11,
+        Reg::X12 | Reg::W12 => 1 << 12,
+        Reg::X13 | Reg::W13 => 1 << 13,
+        Reg::X14 | Reg::W14 => 1 << 14,
+        Reg::X15 | Reg::W15 => 1 << 15,
+        Reg::X16 | Reg::W16 => 1 << 16,
+        Reg::X17 | Reg::W17 => 1 << 17,
+        Reg::X18 | Reg::W18 => 1 << 18,
+        Reg::X19 | Reg::W19 => 1 << 19,
+        Reg::X20 | Reg::W20 => 1 << 20,
+        Reg::X21 | Reg::W21 => 1 << 21,
+        Reg::X22 | Reg::W22 => 1 << 22,
+        Reg::X23 | Reg::W23 => 1 << 23,
+        Reg::X24 | Reg::W24 => 1 << 24,
+        Reg::X25 | Reg::W25 => 1 << 25,
+        Reg::X26 | Reg::W26 => 1 << 26,
+        Reg::X27 | Reg::W27 => 1 << 27,
+        Reg::X28 | Reg::W28 => 1 << 28,
+        Reg::X29 | Reg::W29 => 1 << 29,
+        Reg::X30 | Reg::W30 => 1 << 30,
+        Reg::SP | Reg::WSP => 1 << 31,
+        // XZR / WZR 及所有 SIMD/FP/SVE/Pred 寄存器不修改 X0..=X30 或 SP
+        _ => 0,
+    }
+}
+
+#[inline]
+fn operand_gpr_bit(op: &bad64::Operand) -> u32 {
+    match op {
+        bad64::Operand::Reg { reg, .. }
+        | bad64::Operand::ShiftReg { reg, .. }
+        | bad64::Operand::QualReg { reg, .. } => reg_to_gpr_bit(*reg),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn operand_mentions_any_gpr(op: &bad64::Operand) -> bool {
+    match op {
+        bad64::Operand::Reg { reg, .. }
+        | bad64::Operand::ShiftReg { reg, .. }
+        | bad64::Operand::QualReg { reg, .. }
+        | bad64::Operand::MemReg(reg)
+        | bad64::Operand::MemOffset { reg, .. }
+        | bad64::Operand::MemPreIdx { reg, .. }
+        | bad64::Operand::MemPostIdxImm { reg, .. }
+        | bad64::Operand::AccumArray { reg, .. } => reg_to_gpr_bit(*reg) != 0,
+        bad64::Operand::MemPostIdxReg([r0, r1])
+        | bad64::Operand::MemExt { regs: [r0, r1], .. }
+        | bad64::Operand::IndexedElement { regs: [r0, r1], .. } => {
+            reg_to_gpr_bit(*r0) != 0 || reg_to_gpr_bit(*r1) != 0
+        }
+        bad64::Operand::MultiReg { regs, .. } => regs
+            .iter()
+            .flatten()
+            .any(|r| reg_to_gpr_bit(*r) != 0),
+        bad64::Operand::SmeTile { reg: Some(r), .. } => reg_to_gpr_bit(*r) != 0,
+        _ => false,
+    }
+}
+
+#[inline]
+fn writeback_gpr_mask(ops: &[bad64::Operand]) -> u32 {
+    let mut mask = 0u32;
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            bad64::Operand::MemPreIdx { reg, .. }
+            | bad64::Operand::MemPostIdxImm { reg, .. } => {
+                mask |= reg_to_gpr_bit(*reg);
+            }
+            bad64::Operand::MemPostIdxReg([base, _]) => {
+                mask |= reg_to_gpr_bit(*base);
+            }
+            // `bad64 0.13` 将部分 AdvSIMD 后变址指令（如 `ld1/st1/ld1r/ld3 {..}, [xn], #imm`）
+            // 解码为 `[..., MemReg(xn), Imm32/Imm64/Reg]` 而非 `MemPostIdxImm`/`MemPostIdxReg`
+            bad64::Operand::MemReg(reg) if i + 1 < ops.len() => {
+                mask |= reg_to_gpr_bit(*reg);
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// 直接从 ARM64 AdvSIMD 结构加载/存储原始编码提取后变址回写基址寄存器掩码：
+/// - 多结构后变址：`0 Q 001100 1 L 0 Rm opcode size Rn Rt`
+/// - 单结构后变址：`0 Q 001101 1 L R Rm opcode S size Rn Rt`
+///
+/// 两者均满足 `(opcode & 0xBE80_0000) == 0x0C80_0000`，`Rn = bits[9:5]`（`31` 表示 `SP`，恰好对应 bit 31）。
+#[inline]
+fn advsimd_ldst_postidx_mask(opcode: u32) -> u32 {
+    if (opcode & 0xBE80_0000) == 0x0C80_0000 {
+        let rn = (opcode >> 5) & 0x1F;
+        1u32 << rn
+    } else {
+        0
+    }
+}
+
+/// 指令缓存未命中时调用（冷路径）：基于 `bad64` 解码单条 ARM64 指令的 **Sound（保守）GPR 写掩码**。
+///
+/// 完备性规则：
+/// - 覆盖所有目标通用寄存器（`Rd`/`Rt`/`Rt2`/`Ws` 状态寄存器、`BL`/`BLR` 隐式 `X30`、
+///   以及 `[Xn, #imm]!` / `[Xn], #imm` / `[Xn], Xm` 前/后变址回写基址寄存器）；
+/// - `WZR`/`XZR` 映射为 0；`SP`/`WSP` 精确映射为 bit 31；
+/// - 任何异常/陷阱/系统/未知/未显式列入白名单的指令均返回 `FULL_REG_MASK`（强制下一步 32-reg 批量采样）。
+#[cold]
+fn decode_arm64_write_mask(opcode: u32, pc: u64) -> u32 {
+    use bad64::Op;
+
+    let Ok(insn) = bad64::decode(opcode, pc) else {
+        return FULL_REG_MASK;
+    };
+    let ops = insn.operands();
+
+    match insn.op() {
+        // 1. 纯分支 / 比较 / 标志位 / 内存屏障 / 预取（绝不写任何 X0..=X30 或 SP）
+        Op::B
+        | Op::B_AL
+        | Op::B_CC
+        | Op::B_CS
+        | Op::B_EQ
+        | Op::B_GE
+        | Op::B_GT
+        | Op::B_HI
+        | Op::B_LE
+        | Op::B_LS
+        | Op::B_LT
+        | Op::B_MI
+        | Op::B_NE
+        | Op::B_NV
+        | Op::B_PL
+        | Op::B_VC
+        | Op::B_VS
+        | Op::BC
+        | Op::CBZ
+        | Op::CBNZ
+        | Op::TBZ
+        | Op::TBNZ
+        | Op::BR
+        | Op::RET
+        | Op::CMP
+        | Op::CMN
+        | Op::TST
+        | Op::CCMP
+        | Op::CCMN
+        | Op::FCMP
+        | Op::FCMPE
+        | Op::FCCMP
+        | Op::FCCMPE
+        | Op::CFINV
+        | Op::RMIF
+        | Op::SETF8
+        | Op::SETF16
+        | Op::AXFLAG
+        | Op::XAFLAG
+        | Op::NOP
+        | Op::YIELD
+        | Op::WFE
+        | Op::WFI
+        | Op::SEV
+        | Op::SEVL
+        | Op::DMB
+        | Op::DSB
+        | Op::ISB
+        | Op::CLREX
+        | Op::PRFM
+        | Op::PRFUM
+        | Op::BTI
+        | Op::CSDB
+        | Op::SB
+        | Op::SSBB
+        | Op::PSSBB => 0,
+
+        // 2. 带链接分支 & 隐式修改 X30/X17 的 PAC Hint
+        Op::BL
+        | Op::BLR
+        | Op::PACIASP
+        | Op::PACIBSP
+        | Op::PACIAZ
+        | Op::PACIBZ
+        | Op::AUTIASP
+        | Op::AUTIBSP
+        | Op::AUTIAZ
+        | Op::AUTIBZ
+        | Op::XPACLRI => 1u32 << 30,
+
+        Op::PACIA1716 | Op::PACIB1716 | Op::AUTIA1716 | Op::AUTIB1716 => 1u32 << 17,
+
+        // 3. 普通存储 & SIMD 多结构加载/存储 & 无返回 LSE 原子存储：仅可能写前/后变址基址寄存器
+        Op::STR
+        | Op::STRB
+        | Op::STRH
+        | Op::STUR
+        | Op::STURB
+        | Op::STURH
+        | Op::STP
+        | Op::STNP
+        | Op::STLR
+        | Op::STLRB
+        | Op::STLRH
+        | Op::STLLR
+        | Op::STLLRB
+        | Op::STLLRH
+        | Op::STLUR
+        | Op::STLURB
+        | Op::STLURH
+        | Op::STTR
+        | Op::STTRB
+        | Op::STTRH
+        | Op::ST1
+        | Op::ST2
+        | Op::ST3
+        | Op::ST4
+        | Op::LD1
+        | Op::LD2
+        | Op::LD3
+        | Op::LD4
+        | Op::LD1R
+        | Op::LD2R
+        | Op::LD3R
+        | Op::LD4R
+        | Op::STADD
+        | Op::STADDB
+        | Op::STADDH
+        | Op::STADDL
+        | Op::STADDLB
+        | Op::STADDLH
+        | Op::STCLR
+        | Op::STCLRB
+        | Op::STCLRH
+        | Op::STCLRL
+        | Op::STCLRLB
+        | Op::STCLRLH
+        | Op::STEOR
+        | Op::STEORB
+        | Op::STEORH
+        | Op::STEORL
+        | Op::STEORLB
+        | Op::STEORLH
+        | Op::STSET
+        | Op::STSETB
+        | Op::STSETH
+        | Op::STSETL
+        | Op::STSETLB
+        | Op::STSETLH
+        | Op::STSMAX
+        | Op::STSMAXB
+        | Op::STSMAXH
+        | Op::STSMAXL
+        | Op::STSMAXLB
+        | Op::STSMAXLH
+        | Op::STSMIN
+        | Op::STSMINB
+        | Op::STSMINH
+        | Op::STSMINL
+        | Op::STSMINLB
+        | Op::STSMINLH
+        | Op::STUMAX
+        | Op::STUMAXB
+        | Op::STUMAXH
+        | Op::STUMAXL
+        | Op::STUMAXLB
+        | Op::STUMAXLH
+        | Op::STUMIN
+        | Op::STUMINB
+        | Op::STUMINH
+        | Op::STUMINL
+        | Op::STUMINLB
+        | Op::STUMINLH => writeback_gpr_mask(ops) | advsimd_ldst_postidx_mask(opcode),
+
+        // 4. 独占存储（写状态寄存器 Ws = ops[0]）& 单目标加载（写 Rt = ops[0] + 可选回写基址）
+        Op::STXR
+        | Op::STXRB
+        | Op::STXRH
+        | Op::STLXR
+        | Op::STLXRB
+        | Op::STLXRH
+        | Op::STXP
+        | Op::STLXP
+        | Op::LDR
+        | Op::LDRB
+        | Op::LDRH
+        | Op::LDRSB
+        | Op::LDRSH
+        | Op::LDRSW
+        | Op::LDUR
+        | Op::LDURB
+        | Op::LDURH
+        | Op::LDURSB
+        | Op::LDURSH
+        | Op::LDURSW
+        | Op::LDAR
+        | Op::LDARB
+        | Op::LDARH
+        | Op::LDLAR
+        | Op::LDLARB
+        | Op::LDLARH
+        | Op::LDAPR
+        | Op::LDAPRB
+        | Op::LDAPRH
+        | Op::LDAPUR
+        | Op::LDAPURB
+        | Op::LDAPURH
+        | Op::LDAPURSB
+        | Op::LDAPURSH
+        | Op::LDAPURSW
+        | Op::LDXR
+        | Op::LDXRB
+        | Op::LDXRH
+        | Op::LDAXR
+        | Op::LDAXRB
+        | Op::LDAXRH
+        | Op::LDTR
+        | Op::LDTRB
+        | Op::LDTRH
+        | Op::LDTRSB
+        | Op::LDTRSH
+        | Op::LDTRSW
+        | Op::LDRAA
+        | Op::LDRAB => {
+            if let Some(op0) = ops.first() {
+                operand_gpr_bit(op0) | writeback_gpr_mask(ops)
+            } else {
+                FULL_REG_MASK
+            }
+        }
+
+        // 5. 双目标加载（LDP / LDNP / LDPSW / LDXP / LDAXP）：写 ops[0] | ops[1] + 可选回写基址
+        Op::LDP | Op::LDNP | Op::LDPSW | Op::LDXP | Op::LDAXP => {
+            if ops.len() >= 2 {
+                operand_gpr_bit(&ops[0]) | operand_gpr_bit(&ops[1]) | writeback_gpr_mask(ops)
+            } else {
+                FULL_REG_MASK
+            }
+        }
+
+        // 6. LSE 原子 RMW（CAS 写 ops[0]；CASP 写 ops[0]|ops[1]；LDADD/SWP 等保守覆盖 ops[0]|ops[1]）
+        Op::CAS
+        | Op::CASA
+        | Op::CASAL
+        | Op::CASL
+        | Op::CASB
+        | Op::CASAB
+        | Op::CASALB
+        | Op::CASLB
+        | Op::CASH
+        | Op::CASAH
+        | Op::CASALH
+        | Op::CASLH => {
+            if let Some(op0) = ops.first() {
+                operand_gpr_bit(op0)
+            } else {
+                FULL_REG_MASK
+            }
+        }
+
+        Op::CASP
+        | Op::CASPA
+        | Op::CASPAL
+        | Op::CASPL
+        | Op::LDADD
+        | Op::LDADDA
+        | Op::LDADDAB
+        | Op::LDADDAH
+        | Op::LDADDAL
+        | Op::LDADDALB
+        | Op::LDADDALH
+        | Op::LDADDB
+        | Op::LDADDH
+        | Op::LDADDL
+        | Op::LDADDLB
+        | Op::LDADDLH
+        | Op::LDCLR
+        | Op::LDCLRA
+        | Op::LDCLRAB
+        | Op::LDCLRAH
+        | Op::LDCLRAL
+        | Op::LDCLRALB
+        | Op::LDCLRALH
+        | Op::LDCLRB
+        | Op::LDCLRH
+        | Op::LDCLRL
+        | Op::LDCLRLB
+        | Op::LDCLRLH
+        | Op::LDEOR
+        | Op::LDEORA
+        | Op::LDEORAB
+        | Op::LDEORAH
+        | Op::LDEORAL
+        | Op::LDEORALB
+        | Op::LDEORALH
+        | Op::LDEORB
+        | Op::LDEORH
+        | Op::LDEORL
+        | Op::LDEORLB
+        | Op::LDEORLH
+        | Op::LDSET
+        | Op::LDSETA
+        | Op::LDSETAB
+        | Op::LDSETAH
+        | Op::LDSETAL
+        | Op::LDSETALB
+        | Op::LDSETALH
+        | Op::LDSETB
+        | Op::LDSETH
+        | Op::LDSETL
+        | Op::LDSETLB
+        | Op::LDSETLH
+        | Op::LDSMAX
+        | Op::LDSMAXA
+        | Op::LDSMAXAB
+        | Op::LDSMAXAH
+        | Op::LDSMAXAL
+        | Op::LDSMAXALB
+        | Op::LDSMAXALH
+        | Op::LDSMAXB
+        | Op::LDSMAXH
+        | Op::LDSMAXL
+        | Op::LDSMAXLB
+        | Op::LDSMAXLH
+        | Op::LDSMIN
+        | Op::LDSMINA
+        | Op::LDSMINAB
+        | Op::LDSMINAH
+        | Op::LDSMINAL
+        | Op::LDSMINALB
+        | Op::LDSMINALH
+        | Op::LDSMINB
+        | Op::LDSMINH
+        | Op::LDSMINL
+        | Op::LDSMINLB
+        | Op::LDSMINLH
+        | Op::LDUMAX
+        | Op::LDUMAXA
+        | Op::LDUMAXAB
+        | Op::LDUMAXAH
+        | Op::LDUMAXAL
+        | Op::LDUMAXALB
+        | Op::LDUMAXALH
+        | Op::LDUMAXB
+        | Op::LDUMAXH
+        | Op::LDUMAXL
+        | Op::LDUMAXLB
+        | Op::LDUMAXLH
+        | Op::LDUMIN
+        | Op::LDUMINA
+        | Op::LDUMINAB
+        | Op::LDUMINAH
+        | Op::LDUMINAL
+        | Op::LDUMINALB
+        | Op::LDUMINALH
+        | Op::LDUMINB
+        | Op::LDUMINH
+        | Op::LDUMINL
+        | Op::LDUMINLB
+        | Op::LDUMINLH
+        | Op::SWP
+        | Op::SWPA
+        | Op::SWPAB
+        | Op::SWPAH
+        | Op::SWPAL
+        | Op::SWPALB
+        | Op::SWPALH
+        | Op::SWPB
+        | Op::SWPH
+        | Op::SWPL
+        | Op::SWPLB
+        | Op::SWPLH => {
+            if ops.len() >= 2 {
+                operand_gpr_bit(&ops[0]) | operand_gpr_bit(&ops[1])
+            } else {
+                FULL_REG_MASK
+            }
+        }
+
+        // 7. 标准单目标数据处理（ALU / 移位 / 位域 / 乘除 / 条件选择 / 地址计算 / MRS / FP-SIMD-GPR 互转 / PAC）
+        Op::ADD
+        | Op::ADDS
+        | Op::SUB
+        | Op::SUBS
+        | Op::ADC
+        | Op::ADCS
+        | Op::SBC
+        | Op::SBCS
+        | Op::NEG
+        | Op::NEGS
+        | Op::NGC
+        | Op::NGCS
+        | Op::AND
+        | Op::ANDS
+        | Op::ORR
+        | Op::ORRS
+        | Op::ORN
+        | Op::EOR
+        | Op::EON
+        | Op::BIC
+        | Op::BICS
+        | Op::MVN
+        | Op::NOT
+        | Op::MOV
+        | Op::MOVZ
+        | Op::MOVN
+        | Op::MOVK
+        | Op::MOVI
+        | Op::MVNI
+        | Op::ADR
+        | Op::ADRP
+        | Op::LSL
+        | Op::LSLV
+        | Op::LSR
+        | Op::LSRV
+        | Op::ASR
+        | Op::ASRV
+        | Op::ROR
+        | Op::RORV
+        | Op::EXTR
+        | Op::BFM
+        | Op::SBFM
+        | Op::UBFM
+        | Op::BFI
+        | Op::BFXIL
+        | Op::BFC
+        | Op::SBFIZ
+        | Op::SBFX
+        | Op::UBFIZ
+        | Op::UBFX
+        | Op::SXTB
+        | Op::SXTH
+        | Op::SXTW
+        | Op::UXTB
+        | Op::UXTH
+        | Op::UXTW
+        | Op::CLS
+        | Op::CLZ
+        | Op::CTZ
+        | Op::RBIT
+        | Op::REV
+        | Op::REV16
+        | Op::REV32
+        | Op::REV64
+        | Op::ABS
+        | Op::CNT
+        | Op::CRC32B
+        | Op::CRC32H
+        | Op::CRC32W
+        | Op::CRC32X
+        | Op::CRC32CB
+        | Op::CRC32CH
+        | Op::CRC32CW
+        | Op::CRC32CX
+        | Op::MUL
+        | Op::MNEG
+        | Op::MADD
+        | Op::MSUB
+        | Op::SMULL
+        | Op::SMNEGL
+        | Op::SMADDL
+        | Op::SMSUBL
+        | Op::SMULH
+        | Op::UMULL
+        | Op::UMNEGL
+        | Op::UMADDL
+        | Op::UMSUBL
+        | Op::UMULH
+        | Op::SDIV
+        | Op::UDIV
+        | Op::CSEL
+        | Op::CSINC
+        | Op::CSINV
+        | Op::CSNEG
+        | Op::CSET
+        | Op::CSETM
+        | Op::CINC
+        | Op::CINV
+        | Op::CNEG
+        | Op::MRS
+        | Op::FMOV
+        | Op::FCVTZS
+        | Op::FCVTZU
+        | Op::FCVTAS
+        | Op::FCVTAU
+        | Op::FCVTMS
+        | Op::FCVTMU
+        | Op::FCVTNS
+        | Op::FCVTNU
+        | Op::FCVTPS
+        | Op::FCVTPU
+        | Op::FJCVTZS
+        | Op::SCVTF
+        | Op::UCVTF
+        | Op::UMOV
+        | Op::SMOV
+        | Op::DUP
+        | Op::INS
+        | Op::PACIA
+        | Op::PACIB
+        | Op::PACDA
+        | Op::PACDB
+        | Op::PACIZA
+        | Op::PACIZB
+        | Op::PACDZA
+        | Op::PACDZB
+        | Op::PACGA
+        | Op::AUTIA
+        | Op::AUTIB
+        | Op::AUTDA
+        | Op::AUTDB
+        | Op::AUTIZA
+        | Op::AUTIZB
+        | Op::AUTDZA
+        | Op::AUTDZB
+        | Op::XPACI
+        | Op::XPACD => {
+            if let Some(op0) = ops.first() {
+                operand_gpr_bit(op0)
+            } else {
+                FULL_REG_MASK
+            }
+        }
+
+        // 8. 其余所有 Scalar FP / AdvSIMD / Crypto 指令（op0 = x111）：若所有操作数均不含 GPR，绝不修改 GPR
+        _ if (opcode & 0x0E00_0000) == 0x0E00_0000
+            && !ops.iter().any(operand_mentions_any_gpr) =>
+        {
+            0
+        }
+
+        // 9. SVC / HVC / SMC / BRK / HLT / UDF / ERET / MSR / SYS / SYSL / LD64B / MOPS / 任意未分类指令 -> 保守全量采样
+        _ => FULL_REG_MASK,
+    }
+}
+
+/// 判断指令是否为可能刷新自修改代码指令流的系统指令（`ISB` / `IC` / `DC`）
+#[inline(always)]
+fn is_cache_sync_insn(opcode: u32) -> bool {
+    // ISB: 1101 0101 0000 0011 0011 CRm 110 11111
+    (opcode & 0xFFFF_F0FF) == 0xD503_30DF
+        // SYS (含 IC / DC / AT / TLBI): 1101 0101 0000 1...
+        || (opcode & 0xFFF8_0000) == 0xD508_0000
+}
 
 /// 主索引流存储后端
 enum TraceSink {
@@ -106,6 +873,12 @@ impl TraceSwitch {
     #[inline(always)]
     pub(crate) fn epoch(&self) -> u64 {
         self.state.load(Ordering::Acquire) >> 1
+    }
+
+    /// 热路径单次 Relaxed 原子读，同时取得 `active` (bit 0) 与 `epoch` (bits 1..64)
+    #[inline(always)]
+    pub(crate) fn load_state_relaxed(&self) -> u64 {
+        self.state.load(Ordering::Relaxed)
     }
 
     /// 设置录制开关并返回切换前的状态；仅在 `false -> true` 恢复时递增代际号以重置寄存器增量基线
@@ -169,6 +942,22 @@ pub struct BinaryTracer {
     truncation_warned: bool,
     /// 已加载模块基址表（落盘 `.idx` 时写出同级 `.modules`，直出 `.rtrace` 时自动嵌入 `meta`）
     modules: Vec<TraceModuleInfo>,
+    /// 直接映射 ARM64 指令与写掩码缓存（按需懒分配，消除每指令 `mem_read` FFI 与重复解码）
+    insn_cache: Box<[InsnCacheEntry]>,
+    /// 已缓存指令地址的最小/最大边界（用于 `MEM_WRITE` O(1) 零缓存行污染快速拒绝）
+    cached_pc_min: u64,
+    cached_pc_max: u64,
+    /// 外部事件（HLE / JNI / Syscall / 用户 Hook / 线程切换 / 恢复录制）可能改写 GPR 时置位，强制下次全量 32-reg 批量采样
+    regs_dirty: bool,
+    /// 上一条已记录指令的保守 GPR 写掩码
+    prev_write_mask: u32,
+    /// 上一条已记录指令的合法后继 PC（最多 2 个：顺序后继与条件分支目标）；若当前 PC 均不匹配则触发全量 32-reg 批量采样
+    expected_next_pc0: u64,
+    expected_next_pc1: u64,
+    /// `TraceLevel::Full` 内存回调的 PC 快速判定模式
+    last_pc_mem_mode: MemCheckMode,
+    /// 当前挂载在 Unicorn 上的 `UC_HOOK_CODE` 闭区间 `[begin, end]` 列表（空表示覆盖全地址空间）
+    hook_ranges: Vec<(u64, u64)>,
     pub stats: TraceStats,
 }
 
@@ -200,6 +989,15 @@ impl BinaryTracer {
             last_pc: 0,
             truncation_warned: false,
             modules: Vec::new(),
+            insn_cache: Box::new([]),
+            cached_pc_min: u64::MAX,
+            cached_pc_max: 0,
+            regs_dirty: true,
+            prev_write_mask: FULL_REG_MASK,
+            expected_next_pc0: u64::MAX,
+            expected_next_pc1: u64::MAX,
+            last_pc_mem_mode: MemCheckMode::CheckPc,
+            hook_ranges: Vec::new(),
             stats: TraceStats::default(),
         }
     }
@@ -228,6 +1026,15 @@ impl BinaryTracer {
             last_pc: 0,
             truncation_warned: false,
             modules: Vec::new(),
+            insn_cache: Box::new([]),
+            cached_pc_min: u64::MAX,
+            cached_pc_max: 0,
+            regs_dirty: true,
+            prev_write_mask: FULL_REG_MASK,
+            expected_next_pc0: u64::MAX,
+            expected_next_pc1: u64::MAX,
+            last_pc_mem_mode: MemCheckMode::CheckPc,
+            hook_ranges: Vec::new(),
             stats: TraceStats::default(),
         })
     }
@@ -271,6 +1078,15 @@ impl BinaryTracer {
             last_pc: 0,
             truncation_warned: false,
             modules: Vec::new(),
+            insn_cache: Box::new([]),
+            cached_pc_min: u64::MAX,
+            cached_pc_max: 0,
+            regs_dirty: true,
+            prev_write_mask: FULL_REG_MASK,
+            expected_next_pc0: u64::MAX,
+            expected_next_pc1: u64::MAX,
+            last_pc_mem_mode: MemCheckMode::CheckPc,
+            hook_ranges: Vec::new(),
             stats: TraceStats::default(),
         })
     }
@@ -339,7 +1155,17 @@ impl BinaryTracer {
     }
 
     pub fn set_level(&mut self, level: TraceLevel) {
-        self.level = level;
+        if self.level != level {
+            self.level = level;
+            // Fast -> RegDelta/Full 切换时刷新指令缓存以便按需计算精确写掩码
+            self.invalidate_insn_cache();
+            self.mark_regs_dirty();
+        }
+    }
+
+    #[inline(always)]
+    pub fn filter(&self) -> &TraceFilter {
+        &self.filter
     }
 
     pub fn filter_mut(&mut self) -> &mut TraceFilter {
@@ -351,9 +1177,477 @@ impl BinaryTracer {
         self.filter.matches(pc)
     }
 
+    /// 判断 `pc` 是否同时满足过滤器与当前 Unicorn `UC_HOOK_CODE` 挂载区间
+    #[inline(always)]
+    fn is_pc_traced(&self, pc: u64) -> bool {
+        if !self.filter.matches(pc) {
+            return false;
+        }
+        if self.hook_ranges.is_empty() {
+            return true;
+        }
+        self.hook_ranges.iter().any(|&(b, e)| pc >= b && pc <= e)
+    }
+
+    /// 标记寄存器增量预测状态为脏（HLE / JNI / Syscall / 用户 Hook / 线程切换 / 快照恢复等外部事件调用），
+    /// 强制下一条被追踪指令执行单次零分配全量 32-reg `uc_reg_read_batch` 并保守校验内存 Hook PC。
+    #[inline(always)]
+    pub fn mark_regs_dirty(&mut self) {
+        self.regs_dirty = true;
+        self.prev_write_mask = FULL_REG_MASK;
+        self.expected_next_pc0 = u64::MAX;
+        self.expected_next_pc1 = u64::MAX;
+        if self.last_pc_mem_mode == MemCheckMode::DirectAllow {
+            self.last_pc_mem_mode = MemCheckMode::CheckPc;
+        }
+    }
+
+    /// 懒分配直接映射指令缓存（仅在实际挂载/执行 Tracer 时分配，占位实例零内存开销）
+    #[inline]
+    pub(crate) fn ensure_insn_cache(&mut self) {
+        if self.insn_cache.is_empty() {
+            self.insn_cache = vec![InsnCacheEntry::EMPTY; INSN_CACHE_SIZE].into_boxed_slice();
+            self.cached_pc_min = u64::MAX;
+            self.cached_pc_max = 0;
+        }
+    }
+
+    /// 全量失效指令缓存（O(1) 空表快速跳过；代码段加载 / unmap / 快照或磁带恢复 / `ISB` / `IC` / `DC` 时调用）
+    #[inline]
+    pub fn invalidate_insn_cache(&mut self) {
+        if self.insn_cache.is_empty() || self.cached_pc_min > self.cached_pc_max {
+            return;
+        }
+        self.insn_cache.fill(InsnCacheEntry::EMPTY);
+        self.cached_pc_min = u64::MAX;
+        self.cached_pc_max = 0;
+    }
+
+    /// 按字节区间 `[addr, addr + size)` 精确失效可能重叠的缓存槽位；
+    /// 99.9999% 的数据/栈/堆写入仅做 2 次热字段边界比较即零开销返回，绝不污染指令缓存行。
+    #[inline(always)]
+    pub fn invalidate_insn_range(&mut self, addr: u64, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let end = addr.saturating_add(size as u64);
+        if end <= self.cached_pc_min || addr > self.cached_pc_max.saturating_add(3) {
+            return;
+        }
+        self.invalidate_insn_range_slow(addr, size);
+    }
+
+    #[cold]
+    fn invalidate_insn_range_slow(&mut self, addr: u64, size: usize) {
+        if self.insn_cache.is_empty() {
+            return;
+        }
+        if size > 4096 {
+            self.invalidate_insn_cache();
+            return;
+        }
+        let end = addr.saturating_add(size as u64);
+        let mut p = addr & !3u64;
+        let last = end.saturating_sub(1) & !3u64;
+        while p <= last {
+            let idx = ((p >> 2) as usize) & INSN_CACHE_MASK;
+            if self.insn_cache[idx].pc == p {
+                self.insn_cache[idx].pc = u64::MAX;
+            }
+            match p.checked_add(4) {
+                Some(next) => p = next,
+                None => break,
+            }
+        }
+    }
+
+    /// 挂载 Hook 前统一初始化开关状态、指令缓存与挂载区间元数据
+    pub(crate) fn reset_hook_state_for_attach(
+        &mut self,
+        initial_active: bool,
+        hook_ranges: Vec<(u64, u64)>,
+    ) {
+        self.ensure_insn_cache();
+        self.invalidate_insn_cache();
+        self.mark_regs_dirty();
+        self.last_pc_mem_mode = MemCheckMode::CheckPc;
+        self.hook_ranges = hook_ranges;
+        self.set_active(initial_active);
+    }
+
     #[inline(always)]
     fn has_current_epoch_step(&self) -> bool {
         self.stats.recorded_insns > 0 && self.switch.epoch() == self.last_active_epoch
+    }
+
+    /// 缓存查询（命中零 FFI；未命中通过单次 `uc_mem_read` 读取 4B 机器码并在非 `Fast` 模式下解码 Sound 写掩码）
+    #[inline(always)]
+    fn lookup_or_fill_insn(
+        &mut self,
+        handle: *mut uc_engine,
+        addr: u64,
+        size: u32,
+        need_write_mask: bool,
+    ) -> (u32, u32) {
+        if size != 4 {
+            return (0, FULL_REG_MASK);
+        }
+        if self.insn_cache.is_empty() {
+            self.ensure_insn_cache();
+        }
+        let idx = ((addr >> 2) as usize) & INSN_CACHE_MASK;
+        // SAFETY: `insn_cache.len() == INSN_CACHE_SIZE` 且 `idx <= INSN_CACHE_MASK`
+        let entry = unsafe { *self.insn_cache.get_unchecked(idx) };
+        if entry.pc == addr {
+            return (entry.opcode, entry.write_mask);
+        }
+        self.fill_insn_cache_miss(handle, addr, idx, need_write_mask)
+    }
+
+    #[cold]
+    fn fill_insn_cache_miss(
+        &mut self,
+        handle: *mut uc_engine,
+        addr: u64,
+        idx: usize,
+        need_write_mask: bool,
+    ) -> (u32, u32) {
+        // SAFETY: `handle` 为当前回调有效 `uc_engine*`，`uc_mem_read` 仅读取客体 RAM，不触碰 Rust UserData
+        let Some(opcode) = (unsafe { uc_read_insn_u32(handle, addr) }) else {
+            return (0, FULL_REG_MASK);
+        };
+        let write_mask = if need_write_mask {
+            decode_arm64_write_mask(opcode, addr)
+        } else {
+            FULL_REG_MASK
+        };
+        self.insn_cache[idx] = InsnCacheEntry {
+            pc: addr,
+            opcode,
+            write_mask,
+        };
+        if addr < self.cached_pc_min {
+            self.cached_pc_min = addr;
+        }
+        if addr > self.cached_pc_max {
+            self.cached_pc_max = addr;
+        }
+        (opcode, write_mask)
+    }
+
+    /// 根据刚记录的指令更新下一条指令的合法后继 PC、`prev_write_mask` 与内存 Hook 快速判定模式
+    #[inline(always)]
+    fn update_flow_prediction(&mut self, addr: u64, opcode: u32, write_mask: u32) {
+        if (opcode & 0x1C00_0000) != 0x1400_0000 {
+            // 非分支/系统/异常指令（占 85%+）：必然顺序落到 addr + 4
+            let next = addr.wrapping_add(4);
+            self.prev_write_mask = write_mask;
+            self.expected_next_pc0 = next;
+            self.expected_next_pc1 = next;
+            if self.level == TraceLevel::Full {
+                if (opcode & 0x0A00_0000) == 0x0800_0000 {
+                    // Load / Store 指令（op0 = x1x0）
+                    self.last_pc_mem_mode = if self.is_pc_traced(next) {
+                        MemCheckMode::DirectAllow
+                    } else {
+                        MemCheckMode::CheckPc
+                    };
+                } else if (opcode & 0x1800_0000) == 0 {
+                    // op0 = 00xx（UDF / SVE / SME / 未分配）-> 保守回退 PC 校验
+                    self.last_pc_mem_mode = MemCheckMode::CheckPc;
+                } else {
+                    // DP-Imm / DP-Reg / Scalar FP & AdvSIMD -> 绝不访存
+                    self.last_pc_mem_mode = MemCheckMode::Deny;
+                }
+            }
+            return;
+        }
+        self.update_branch_or_sys_prediction(addr, opcode, write_mask);
+    }
+
+    #[inline]
+    fn update_branch_or_sys_prediction(&mut self, addr: u64, opcode: u32, write_mask: u32) {
+        if (opcode & 0x7C00_0000) == 0x1400_0000 {
+            // B / BL: imm26 * 4
+            let imm = ((opcode & 0x03FF_FFFF) as i32) << 6 >> 4;
+            let target = addr.wrapping_add(imm as i64 as u64);
+            self.prev_write_mask = write_mask;
+            self.expected_next_pc0 = target;
+            self.expected_next_pc1 = target;
+            self.last_pc_mem_mode = MemCheckMode::Deny;
+        } else if (opcode & 0x7E00_0000) == 0x3400_0000 {
+            // CBZ / CBNZ: imm19 * 4
+            let imm = (((opcode >> 5) & 0x7_FFFF) as i32) << 13 >> 11;
+            let target = addr.wrapping_add(imm as i64 as u64);
+            let fallthrough = addr.wrapping_add(4);
+            if self.is_pc_traced(fallthrough) && self.is_pc_traced(target) {
+                self.prev_write_mask = 0;
+                self.expected_next_pc0 = fallthrough;
+                self.expected_next_pc1 = target;
+            } else {
+                self.prev_write_mask = FULL_REG_MASK;
+                self.expected_next_pc0 = u64::MAX;
+                self.expected_next_pc1 = u64::MAX;
+            }
+            self.last_pc_mem_mode = MemCheckMode::Deny;
+        } else if (opcode & 0x7E00_0000) == 0x3600_0000 {
+            // TBZ / TBNZ: imm14 * 4
+            let imm = (((opcode >> 5) & 0x3FFF) as i32) << 18 >> 16;
+            let target = addr.wrapping_add(imm as i64 as u64);
+            let fallthrough = addr.wrapping_add(4);
+            if self.is_pc_traced(fallthrough) && self.is_pc_traced(target) {
+                self.prev_write_mask = 0;
+                self.expected_next_pc0 = fallthrough;
+                self.expected_next_pc1 = target;
+            } else {
+                self.prev_write_mask = FULL_REG_MASK;
+                self.expected_next_pc0 = u64::MAX;
+                self.expected_next_pc1 = u64::MAX;
+            }
+            self.last_pc_mem_mode = MemCheckMode::Deny;
+        } else if (opcode & 0xFF00_0010) == 0x5400_0000 {
+            // B.cond: imm19 * 4
+            let imm = (((opcode >> 5) & 0x7_FFFF) as i32) << 13 >> 11;
+            let target = addr.wrapping_add(imm as i64 as u64);
+            let fallthrough = addr.wrapping_add(4);
+            if self.is_pc_traced(fallthrough) && self.is_pc_traced(target) {
+                self.prev_write_mask = 0;
+                self.expected_next_pc0 = fallthrough;
+                self.expected_next_pc1 = target;
+            } else {
+                self.prev_write_mask = FULL_REG_MASK;
+                self.expected_next_pc0 = u64::MAX;
+                self.expected_next_pc1 = u64::MAX;
+            }
+            self.last_pc_mem_mode = MemCheckMode::Deny;
+        } else if (opcode & 0xFFFF_FC1F) == 0xD61F_0000
+            || (opcode & 0xFFFF_FC1F) == 0xD63F_0000
+            || (opcode & 0xFFFF_FC1F) == 0xD65F_0000
+        {
+            // 标准 BR Xn / BLR Xn / RET [Xn]：利用已同步的 `self.prev_regs[rn]` 精确预测目标 PC；
+            // 若跳转到未追踪区/跳板再返回，则实际恢复 PC != target 自动回退全量 32-reg 批量采样！
+            let rn = ((opcode >> 5) & 0x1F) as usize;
+            if rn < 31 {
+                let target = self.prev_regs[rn];
+                self.prev_write_mask = write_mask;
+                self.expected_next_pc0 = target;
+                self.expected_next_pc1 = target;
+            } else {
+                self.prev_write_mask = FULL_REG_MASK;
+                self.expected_next_pc0 = u64::MAX;
+                self.expected_next_pc1 = u64::MAX;
+            }
+            self.last_pc_mem_mode = MemCheckMode::Deny;
+        } else if (opcode & 0xFFC0_0000) == 0xD500_0000 {
+            // 系统指令（NOP / DMB / DSB / ISB / MRS / MSR / SYS / PAC Hint 等）
+            let next = addr.wrapping_add(4);
+            self.prev_write_mask = write_mask;
+            self.expected_next_pc0 = next;
+            self.expected_next_pc1 = next;
+            self.last_pc_mem_mode = MemCheckMode::CheckPc;
+            if is_cache_sync_insn(opcode) {
+                self.invalidate_insn_cache();
+            }
+        } else {
+            // SVC / HVC / SMC / BRK / HLT / ERET / PAC 间接分支 / 未知分支编码 -> 保守全量采样
+            self.prev_write_mask = FULL_REG_MASK;
+            self.expected_next_pc0 = u64::MAX;
+            self.expected_next_pc1 = u64::MAX;
+            self.last_pc_mem_mode = MemCheckMode::CheckPc;
+        }
+    }
+
+    /// 热路径：Unicorn `UC_HOOK_CODE` 回调统一入口（零堆分配、单次原子读、指令缓存 + 靶向寄存器写掩码采样）
+    #[inline(always)]
+    fn on_unicorn_code(&mut self, handle: *mut uc_engine, addr: u64, size: u32) {
+        let sw_state = self.switch.load_state_relaxed();
+        if (sw_state & 1) == 0 || !self.filter.matches(addr) {
+            return;
+        }
+        let cur_epoch = sw_state >> 1;
+
+        if self.level == TraceLevel::Fast {
+            let (opcode, _) = self.lookup_or_fill_insn(handle, addr, size, false);
+            if cur_epoch != self.last_active_epoch {
+                self.initialized = false;
+                self.last_active_epoch = cur_epoch;
+                self.regs_dirty = true;
+            }
+            let seq = self.stats.total_insns;
+            self.stats.total_insns += 1;
+            self.last_seq_low32 = seq as u32;
+            self.last_pc = addr;
+            let level_tag = if self.stats.recorded_insns == 0 { 1u8 } else { 0u8 };
+            self.push_idx(TraceRecord {
+                pc: addr,
+                opcode,
+                reg_diff_mask: 0,
+                primary_reg_id: 0xFF,
+                _reserved: [0, level_tag, 0],
+                primary_reg_val: 0,
+                seq_low32: seq as u32,
+            });
+            if is_cache_sync_insn(opcode) {
+                self.invalidate_insn_cache();
+            }
+            return;
+        }
+
+        let (opcode, write_mask) = self.lookup_or_fill_insn(handle, addr, size, true);
+
+        if cur_epoch != self.last_active_epoch {
+            self.initialized = false;
+            self.last_active_epoch = cur_epoch;
+            self.regs_dirty = true;
+        }
+
+        let seq = self.stats.total_insns;
+        self.stats.total_insns += 1;
+        let seq32 = seq as u32;
+        self.last_seq_low32 = seq32;
+        self.last_pc = addr;
+
+        let mut diff_mask: u32 = 0;
+        let mut primary_reg_id: u8 = 0xFF;
+        let mut primary_reg_val: u64 = 0;
+        let mut has_ext: u8 = 0;
+
+        if self.initialized {
+            let pc_matches = addr == self.expected_next_pc0 || addr == self.expected_next_pc1;
+            let sample_mask = if !self.regs_dirty && pc_matches {
+                self.prev_write_mask
+            } else {
+                FULL_REG_MASK
+            };
+            self.regs_dirty = false;
+
+            if sample_mask == 0 {
+                // 上条指令绝不写 GPR（分支 / 比较 / 非回写存储 / 纯 SIMD），零 FFI！
+            } else if sample_mask.is_power_of_two() {
+                // 最高频热路径（单目标 ALU / LDR / BL / 回写 STR）：仅 1 次 `uc_reg_read` + 1 次比较，绝不产生 RegDeltaExtra
+                let r = sample_mask.trailing_zeros() as usize;
+                // SAFETY: `handle` 有效且 `r < 32`
+                let cur = unsafe { uc_read_one_reg(handle, r) };
+                if cur != self.prev_regs[r] {
+                    diff_mask = sample_mask;
+                    primary_reg_id = r as u8;
+                    primary_reg_val = cur;
+                    self.prev_regs[r] = cur;
+                }
+            } else if sample_mask != FULL_REG_MASK && sample_mask.count_ones() <= 4 {
+                // 2..=4 寄存器（LDP / 回写 LDR / 回写 LDP / LDXP / CASP）：单次栈上小批量 `uc_reg_read_batch`
+                let mut vals = [0u64; 4];
+                let mut idxs = [0u8; 4];
+                // SAFETY: `handle` 有效且 `sample_mask.count_ones() <= 4`
+                let count = unsafe { uc_read_masked_small(handle, sample_mask, &mut vals, &mut idxs) };
+                for k in 0..count {
+                    let r = idxs[k] as usize;
+                    let cur = vals[k];
+                    if cur != self.prev_regs[r] {
+                        diff_mask |= 1u32 << r;
+                        if primary_reg_id == 0xFF {
+                            primary_reg_id = r as u8;
+                            primary_reg_val = cur;
+                        } else {
+                            if !matches!(self.ext_sink, ExtSink::Disabled) {
+                                has_ext = 1;
+                            }
+                            self.push_ext(ExtRecord {
+                                seq_low32: seq32,
+                                kind: ExtKind::RegDeltaExtra as u8,
+                                size_or_reg: r as u8,
+                                _pad: [0; 2],
+                                addr: 0,
+                                value: cur,
+                                pc: addr,
+                            });
+                        }
+                        self.prev_regs[r] = cur;
+                    }
+                }
+            } else {
+                // 外部事件/跳板返回/跨区跳转/未知指令：单次零分配 32-reg `uc_reg_read_batch`
+                let mut cur_regs = [0u64; 32];
+                // SAFETY: `handle` 有效
+                unsafe { uc_read_all_32_regs(handle, &mut cur_regs) };
+                for (i, &cur) in cur_regs.iter().enumerate() {
+                    if cur != self.prev_regs[i] {
+                        diff_mask |= 1u32 << i;
+                        if primary_reg_id == 0xFF {
+                            primary_reg_id = i as u8;
+                            primary_reg_val = cur;
+                        } else {
+                            if !matches!(self.ext_sink, ExtSink::Disabled) {
+                                has_ext = 1;
+                            }
+                            self.push_ext(ExtRecord {
+                                seq_low32: seq32,
+                                kind: ExtKind::RegDeltaExtra as u8,
+                                size_or_reg: i as u8,
+                                _pad: [0; 2],
+                                addr: 0,
+                                value: cur,
+                                pc: addr,
+                            });
+                        }
+                        self.prev_regs[i] = cur;
+                    }
+                }
+            }
+        } else {
+            // 首次录制或 `pause -> resume` 恢复首条指令：必须执行全量 32-reg 批量采样以建立完整基线
+            let mut cur_regs = [0u64; 32];
+            // SAFETY: `handle` 有效
+            unsafe { uc_read_all_32_regs(handle, &mut cur_regs) };
+            self.prev_regs = cur_regs;
+            self.initialized = true;
+            self.regs_dirty = false;
+            if self.record_entry_regs && self.stats.recorded_insns == 0 {
+                for i in [0usize, 1, 2, 3, 4, 5, 6, 7, 31] {
+                    let cur = cur_regs[i];
+                    diff_mask |= 1u32 << i;
+                    if primary_reg_id == 0xFF {
+                        primary_reg_id = i as u8;
+                        primary_reg_val = cur;
+                    } else {
+                        if !matches!(self.ext_sink, ExtSink::Disabled) {
+                            has_ext = 1;
+                        }
+                        self.push_ext(ExtRecord {
+                            seq_low32: seq32,
+                            kind: ExtKind::RegDeltaExtra as u8,
+                            size_or_reg: i as u8,
+                            _pad: [0; 2],
+                            addr: 0,
+                            value: cur,
+                            pc: addr,
+                        });
+                    }
+                }
+            }
+        }
+
+        let level_tag = if self.stats.recorded_insns == 0 {
+            match self.level {
+                TraceLevel::Fast => 1u8,
+                TraceLevel::RegDelta => 2u8,
+                TraceLevel::Full => 3u8,
+            }
+        } else {
+            0u8
+        };
+
+        self.push_idx(TraceRecord {
+            pc: addr,
+            opcode,
+            reg_diff_mask: diff_mask,
+            primary_reg_id,
+            _reserved: [has_ext, level_tag, 0],
+            primary_reg_val,
+            seq_low32: seq32,
+        });
+
+        self.update_flow_prediction(addr, opcode, write_mask);
     }
 
     /// 热路径：极速记录（仅 PC + Opcode，无寄存器采样）
@@ -413,8 +1707,7 @@ impl BinaryTracer {
         let mut has_ext: u8 = 0;
 
         if self.initialized {
-            for i in 0..32 {
-                let cur = cur_regs[i];
+            for (i, &cur) in cur_regs.iter().enumerate() {
                 if cur != self.prev_regs[i] {
                     diff_mask |= 1u32 << i;
                     if primary_reg_id == 0xFF {
@@ -881,6 +2174,11 @@ impl BinaryTracer {
         self.last_seq_low32 = 0;
         self.last_pc = 0;
         self.truncation_warned = false;
+        self.regs_dirty = true;
+        self.prev_write_mask = FULL_REG_MASK;
+        self.expected_next_pc0 = u64::MAX;
+        self.expected_next_pc1 = u64::MAX;
+        self.last_pc_mem_mode = MemCheckMode::CheckPc;
         self.stats = TraceStats::default();
     }
 
@@ -1004,39 +2302,59 @@ pub(crate) fn attach_code_hook_with_active<'a, D, F>(
 where
     F: FnMut(&mut D) -> &mut BinaryTracer + 'a,
 {
-    get_tracer(uc.get_data_mut()).set_active(initial_active);
+    let hook_ranges = if (begin == 0 && end == u64::MAX) || begin > end {
+        Vec::new()
+    } else {
+        vec![(begin, end)]
+    };
+    get_tracer(uc.get_data_mut()).reset_hook_state_for_attach(initial_active, hook_ranges);
+    attach_code_hook_range_raw(uc, begin, end, get_tracer)
+}
+
+/// 内部辅助：在不重置 Tracer 状态/代际的前提下挂载单个 `[begin, end]` Unicorn Code Hook
+/// （供多区间窄化挂载使用）
+pub(crate) fn attach_code_hook_range_raw<'a, D, F>(
+    uc: &mut Unicorn<'a, D>,
+    begin: u64,
+    end: u64,
+    mut get_tracer: F,
+) -> EmuResult<UcHookId>
+where
+    F: FnMut(&mut D) -> &mut BinaryTracer + 'a,
+{
     let hook_id = uc.add_code_hook(begin, end, move |uc, addr, size| {
-        let level = {
-            let tracer = get_tracer(uc.get_data_mut());
-            if !tracer.is_active() || !tracer.should_trace(addr) {
-                return;
-            }
-            tracer.level()
-        };
-
-        let mut insn_bytes = [0u8; 4];
-        let opcode = if size == 4 && uc.mem_read(addr, &mut insn_bytes).is_ok() {
-            u32::from_le_bytes(insn_bytes)
-        } else {
-            0
-        };
-
-        if level == TraceLevel::Fast {
-            let tracer = get_tracer(uc.get_data_mut());
-            tracer.record_fast(addr, opcode);
-            return;
-        }
-
-        let mut cur_regs = [0u64; 32];
-        for (slot, &reg) in cur_regs.iter_mut().zip(TRACKED_REGS.iter()) {
-            *slot = uc.reg_read(reg).unwrap_or(0);
-        }
-
+        let handle = uc.get_handle();
         let tracer = get_tracer(uc.get_data_mut());
-        tracer.record_step(addr, opcode, &cur_regs);
+        tracer.on_unicorn_code(handle, addr, size);
     })?;
 
     Ok(hook_id)
+}
+
+/// 将 `TraceFilter::allow_ranges`（半开区间 `[start, end)`）排序合并为互不重叠的 Unicorn 闭区间 `[begin, end - 1]`
+pub(crate) fn merge_allow_ranges_for_unicorn(allow_ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut valid: Vec<(u64, u64)> = allow_ranges
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s < e)
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    valid.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(valid.len());
+    let (mut cur_s, mut cur_e) = valid[0];
+    for (s, e) in valid.into_iter().skip(1) {
+        if s <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            merged.push((cur_s, cur_e - 1));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    merged.push((cur_s, cur_e - 1));
+    merged
 }
 
 /// 为 `TraceLevel::Full` 挂载内存读写 Hook，将访存事件实时写入扩展流 `trace.ext`
@@ -1064,22 +2382,37 @@ where
 {
     get_tracer(uc.get_data_mut()).set_active(initial_active);
     let hook_id = uc.add_mem_hook(
-        HookType::MEM_READ | HookType::MEM_WRITE,
+        HookType::MEM_READ_AFTER | HookType::MEM_WRITE,
         begin,
         end,
         move |uc, mem_type, addr, size, value| {
-            let cur_pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+            let handle = uc.get_handle();
+            let tracer = get_tracer(uc.get_data_mut());
+            let is_write = matches!(mem_type, MemType::WRITE);
+            // 自修改代码完备性：任意客体写命中已缓存代码边界时 O(1) 失效对应指令槽位
+            if is_write {
+                tracer.invalidate_insn_range(addr, size);
+            }
+            let sw_state = tracer.switch.load_state_relaxed();
+            if (sw_state & 1) == 0
+                || tracer.level != TraceLevel::Full
+                || tracer.stats.recorded_insns == 0
+                || (sw_state >> 1) != tracer.last_active_epoch
             {
-                let tracer = get_tracer(uc.get_data_mut());
-                if !tracer.is_active()
-                    || tracer.level() != TraceLevel::Full
-                    || !tracer.has_current_epoch_step()
-                    || cur_pc != tracer.last_pc
-                {
-                    return true;
+                return true;
+            }
+            match tracer.last_pc_mem_mode {
+                MemCheckMode::Deny => return true,
+                MemCheckMode::DirectAllow => {}
+                MemCheckMode::CheckPc => {
+                    // SAFETY: `handle` 为当前回调有效 `uc_engine*`
+                    let cur_pc = unsafe { uc_read_pc(handle) };
+                    if cur_pc != tracer.last_pc {
+                        return true;
+                    }
                 }
             }
-            let is_write = matches!(mem_type, MemType::WRITE);
+
             if !is_write && size > 8 {
                 // Unicorn 偶发单次 16B 读回调时拆分为多条 8B 记录，避免丢失高 8 字节样本；读取失败则中止避免写入假 0
                 let capped = size.min(64);
@@ -1087,14 +2420,19 @@ where
                 while off < capped {
                     let chunk = (capped - off).min(8);
                     let mut buf = [0u8; 8];
-                    if uc
-                        .mem_read(addr.wrapping_add(off as u64), &mut buf[..chunk])
-                        .is_err()
-                    {
+                    // SAFETY: `handle` 有效，`uc_mem_read` 仅读取客体 RAM
+                    let err = unsafe {
+                        uc_mem_read(
+                            handle,
+                            addr.wrapping_add(off as u64),
+                            buf.as_mut_ptr().cast::<c_void>(),
+                            chunk as u64,
+                        )
+                    };
+                    if err != uc_error::OK {
                         break;
                     }
                     let val = u64::from_le_bytes(buf);
-                    let tracer = get_tracer(uc.get_data_mut());
                     tracer.record_mem_access(false, addr.wrapping_add(off as u64), chunk, val);
                     off += chunk;
                 }
@@ -1106,19 +2444,9 @@ where
                 4 => 0xFFFF_FFFFu64,
                 _ => u64::MAX,
             };
-            let actual_val = if is_write {
-                (value as u64) & mask
-            } else {
-                let mut buf = [0u8; 8];
-                let n = size.min(8);
-                if uc.mem_read(addr, &mut buf[..n]).is_ok() {
-                    u64::from_le_bytes(buf) & mask
-                } else {
-                    0
-                }
-            };
-
-            let tracer = get_tracer(uc.get_data_mut());
+            // `HookType::MEM_READ_AFTER` 直接在 `value` 中传入 `load_memop` 读回结果，
+            // 与 `HookType::MEM_WRITE` 统一零 FFI 掩码提取！
+            let actual_val = (value as u64) & mask;
             tracer.record_mem_access(is_write, addr, size, actual_val);
             true
         },

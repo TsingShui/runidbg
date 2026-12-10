@@ -668,6 +668,7 @@ fn write_mem_hex(emu: &mut AndroidEmulator, spec: &str) -> String {
         let page_start = addr & !0xfff;
         let page_end = (addr + bytes.len() as u64 + 0xfff) & !0xfff;
         let _ = emu.uc_mut().ctl_remove_cache(page_start, page_end);
+        emu.tracer_mut().invalidate_insn_range(addr, bytes.len());
         "OK".to_string()
     } else {
         "E0E".to_string()
@@ -811,7 +812,10 @@ fn step_once(emu: &mut AndroidEmulator) -> String {
     if pc == RET_MAGIC_ADDR {
         return "W00".to_string();
     }
-    match emu.uc_mut().emu_start(pc, RET_MAGIC_ADDR, 0, 1) {
+    emu.tracer_mut().mark_regs_dirty();
+    let res = emu.uc_mut().emu_start(pc, RET_MAGIC_ADDR, 0, 1);
+    emu.tracer_mut().mark_regs_dirty();
+    match res {
         Ok(()) => {
             let next_pc = emu.uc().reg_read(RegisterARM64::PC).unwrap_or(0);
             if next_pc == RET_MAGIC_ADDR {
@@ -839,7 +843,10 @@ fn continue_exec(emu: &mut AndroidEmulator, breakpoints: &Arc<Mutex<HashSet<u64>
 
     // 若当前 PC 恰好停在某个断点上，先单步越过当前指令再继续运行
     let resume_pc = if bps_snapshot.contains(&start_pc) {
-        if emu.uc_mut().emu_start(start_pc, RET_MAGIC_ADDR, 0, 1).is_err() {
+        emu.tracer_mut().mark_regs_dirty();
+        let step_res = emu.uc_mut().emu_start(start_pc, RET_MAGIC_ADDR, 0, 1);
+        emu.tracer_mut().mark_regs_dirty();
+        if step_res.is_err() {
             return "S0b".to_string();
         }
         let next = emu.uc().reg_read(RegisterARM64::PC).unwrap_or(RET_MAGIC_ADDR);
@@ -872,7 +879,9 @@ fn continue_exec(emu: &mut AndroidEmulator, breakpoints: &Arc<Mutex<HashSet<u64>
         None
     };
 
+    emu.tracer_mut().mark_regs_dirty();
     let res = emu.uc_mut().emu_start(resume_pc, RET_MAGIC_ADDR, 0, 0);
+    emu.tracer_mut().mark_regs_dirty();
     if let Some(h) = hook_id {
         let _ = emu.uc_mut().remove_hook(h);
     }

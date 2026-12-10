@@ -85,8 +85,30 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             if uc.get_data().tt_stopped_at_pc {
                 return;
             }
+            let before_epoch = uc.get_data().mem.layout_epoch();
             dispatch_trampoline_slot(uc, addr, &mut |s| (&mut s.trampolines, &mut s.mem, &mut s.vfs));
+            {
+                let d = uc.get_data_mut();
+                d.tracer.mark_regs_dirty();
+                if d.mem.layout_epoch() != before_epoch {
+                    d.tracer.invalidate_insn_cache();
+                }
+            }
             let (evs, len) = uc.get_data_mut().trampolines.drain_hle_events();
+            if len > 0 {
+                for ev in evs.iter().take(len).flatten() {
+                    if matches!(
+                        ev.kind,
+                        crate::tracer::ExtKind::HleMemcpy | crate::tracer::ExtKind::HleMemset
+                    ) && ev.dst != 0
+                        && ev.len > 0
+                    {
+                        uc.get_data_mut()
+                            .tracer
+                            .invalidate_insn_range(ev.dst, ev.len as usize);
+                    }
+                }
+            }
             if len > 0 && uc.get_data().tracer.is_active() {
                 let record_payload = uc.get_data().tracer.level() == TraceLevel::Full;
                 for ev in evs.into_iter().take(len).flatten() {
@@ -142,6 +164,7 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             crate::jni::env::dispatch_jni_slot_with_clock(uc, addr, &mut |s| {
                 (&mut s.jni, &mut s.mem, &mut s.vfs)
             });
+            uc.get_data_mut().tracer.mark_regs_dirty();
         },
     )?;
     Ok((tramp_id, jni_id))
@@ -424,6 +447,14 @@ impl AndroidEmulatorBuilder {
                 uc,
                 |s| (&mut s.mem, &mut s.vfs),
                 |uc, nr, args| {
+                    {
+                        let tracer = &mut uc.get_data_mut().tracer;
+                        tracer.mark_regs_dirty();
+                        // mmap(222) / munmap(215) / mremap(216) / mprotect(226) / read(63) / pread64(67) 可能变更可执行映射或代码内容
+                        if matches!(nr, 63 | 67 | 215 | 216 | 222 | 226) {
+                            tracer.invalidate_insn_cache();
+                        }
+                    }
                     let mut cb = uc.get_data_mut().syscall_interceptor.take()?;
                     let res = cb(uc, nr, args);
                     if uc.get_data().syscall_interceptor.is_none() {
@@ -449,8 +480,10 @@ impl AndroidEmulatorBuilder {
             linker,
             trampoline_hook_id,
             jni_hook_id,
-            trace_code_hook: None,
+            trace_code_hooks: Vec::new(),
             trace_mem_hook: None,
+            trace_hook_base_range: None,
+            trace_hook_filter_gen: 0,
             tt_recorder: None,
             exec_timeout_us: 0,
             max_instructions: 0,
@@ -475,8 +508,12 @@ pub struct AndroidEmulator {
     linker: DynamicLinker,
     trampoline_hook_id: Option<UcHookId>,
     jni_hook_id: Option<UcHookId>,
-    trace_code_hook: Option<UcHookId>,
+    trace_code_hooks: Vec<UcHookId>,
     trace_mem_hook: Option<UcHookId>,
+    /// 记录最近一次 `attach_tracer_with_active` 的 `(begin, end)` 与 `TraceFilter::generation`，
+    /// 当用户在 `set_tracer` 之后动态调用 `filter_mut().allow_range(...)` 时自动重同步 Unicorn 窄钩子
+    trace_hook_base_range: Option<(u64, u64)>,
+    trace_hook_filter_gen: u64,
     tt_recorder: Option<crate::timetravel::ActiveTimeTravelRecorder>,
     exec_timeout_us: u64,
     max_instructions: usize,
@@ -568,8 +605,12 @@ impl AndroidEmulator {
         );
 
         // 归还 mem 与 trampolines，确保后续执行 .init_array 时 Syscall/HLE Hook 可正常访问
-        self.engine.get_data_mut().mem = mem;
-        self.engine.get_data_mut().trampolines = trampolines;
+        {
+            let d = self.engine.get_data_mut();
+            d.mem = mem;
+            d.trampolines = trampolines;
+            d.tracer.invalidate_insn_cache();
+        }
 
         let module = load_res?;
 
@@ -832,6 +873,7 @@ impl AndroidEmulator {
                 .unwrap_or(self.cpu.errno_addr);
         }
         let _ = restore_generic_context(&mut self.engine, &main_ctx);
+        self.engine.get_data_mut().tracer.mark_regs_dirty();
         run_res
     }
 
@@ -927,6 +969,7 @@ impl AndroidEmulator {
             info
         };
         let _ = errno_addr;
+        self.engine.get_data_mut().tracer.mark_regs_dirty();
         if let Some(ctx) = saved_ctx {
             restore_generic_context(&mut self.engine, &ctx)?;
             if let Some(ret) = pending_ret {
@@ -1067,6 +1110,17 @@ impl AndroidEmulator {
         None
     }
 
+    fn sync_tracer_hooks_if_filter_changed(&mut self) -> EmuResult<()> {
+        if let Some((begin, end)) = self.trace_hook_base_range {
+            let cur_gen = self.engine.get_data().tracer.filter().generation();
+            if cur_gen != self.trace_hook_filter_gen {
+                let active = self.engine.get_data().tracer.is_active();
+                self.attach_tracer_with_active(begin, end, active)?;
+            }
+        }
+        Ok(())
+    }
+
     fn run_scheduled_step(
         &mut self,
         cur_pc: u64,
@@ -1074,9 +1128,18 @@ impl AndroidEmulator {
         max_insns: usize,
     ) -> EmuResult<SchedStepResult> {
         if !self.engine.uses_svc_trampolines() {
+            self.sync_tracer_hooks_if_filter_changed()?;
             let exec_res = {
                 let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
-                uc.emu_start(cur_pc, RET_MAGIC_ADDR, remaining_us, max_insns)
+                {
+                    let tracer = &mut uc.get_data_mut().tracer;
+                    tracer.mark_regs_dirty();
+                    // 每次进入 emu_start 前失效指令缓存，确保两次 call_* 之间宿主直接 `uc.mem_write` 打补丁不会读到陈旧 opcode
+                    tracer.invalidate_insn_cache();
+                }
+                let res = uc.emu_start(cur_pc, RET_MAGIC_ADDR, remaining_us, max_insns);
+                uc.get_data_mut().tracer.mark_regs_dirty();
+                res
             };
             if let Err(uc_err) = exec_res {
                 if let Some(ref rec) = self.tt_recorder {
@@ -1340,6 +1403,7 @@ impl AndroidEmulator {
         let _ = restore_generic_context(&mut self.engine, &outer_ctx);
         {
             let d = self.engine.get_data_mut();
+            d.tracer.mark_regs_dirty();
             d.trampolines.threads.in_scheduler_loop = true;
             d.trampolines.threads.current_tid = outer_tid;
             d.trampolines.threads.pending_yield = outer_pending_yield;
@@ -1574,20 +1638,40 @@ impl AndroidEmulator {
             }
             uc.get_data_mut().tracer.set_modules(merged);
         }
-        if let Some(old_h) = self.trace_code_hook.take() {
+        for old_h in self.trace_code_hooks.drain(..) {
             let _ = uc.remove_hook(old_h);
         }
-        let h = crate::tracer::engine::attach_code_hook_with_active(
-            uc,
-            begin,
-            end,
-            initial_active,
-            |s| &mut s.tracer,
-        )?;
-        self.trace_code_hook = Some(h);
+        let merged_filter_ranges = if begin == 0 && end == u64::MAX {
+            crate::tracer::engine::merge_allow_ranges_for_unicorn(
+                uc.get_data().tracer.filter().allow_ranges(),
+            )
+        } else {
+            Vec::new()
+        };
+        let (hook_ranges, stored_ranges) = if !merged_filter_ranges.is_empty() {
+            (merged_filter_ranges.clone(), merged_filter_ranges)
+        } else if (begin == 0 && end == u64::MAX) || begin > end {
+            (vec![(begin, end)], Vec::new())
+        } else {
+            (vec![(begin, end)], vec![(begin, end)])
+        };
+        uc.get_data_mut()
+            .tracer
+            .reset_hook_state_for_attach(initial_active, stored_ranges);
+        for &(hb, he) in &hook_ranges {
+            let h = crate::tracer::engine::attach_code_hook_range_raw(uc, hb, he, |s| &mut s.tracer)?;
+            self.trace_code_hooks.push(h);
+        }
+        self.trace_hook_base_range = Some((begin, end));
+        self.trace_hook_filter_gen = uc.get_data().tracer.filter().generation();
         for name in self.linker.load_order() {
             if let Some(m) = self.linker.get_module(name) {
                 let _ = uc.ctl_remove_cache(m.base_addr, m.base_addr.saturating_add(m.image_size));
+            }
+        }
+        for &(hb, he) in &hook_ranges {
+            if hb <= he && he.saturating_sub(hb) < 0x4000_0000 {
+                let _ = uc.ctl_remove_cache(hb, he.saturating_add(1));
             }
         }
         if uc.get_data().tracer.level() == TraceLevel::Full {
@@ -1658,13 +1742,15 @@ impl AndroidEmulator {
     /// 卸载 Trace Hook 并刷盘
     pub fn detach_tracer(&mut self) -> EmuResult<()> {
         if let Some(uc) = self.engine.as_unicorn_mut() {
-            if let Some(h) = self.trace_code_hook.take() {
+            for h in self.trace_code_hooks.drain(..) {
                 let _ = uc.remove_hook(h);
             }
             if let Some(mh) = self.trace_mem_hook.take() {
                 let _ = uc.remove_hook(mh);
             }
         }
+        self.trace_hook_base_range = None;
+        self.trace_hook_filter_gen = 0;
         let mods: Vec<crate::tracer::TraceModuleInfo> = self
             .linker
             .all_modules()
@@ -1708,9 +1794,15 @@ impl AndroidEmulator {
                 "时间旅行录制进行中禁止调用 restore_snapshot".to_string(),
             ));
         }
-        snapshot.restore_full_with_trampolines(&mut self.engine, |d| {
+        let res = snapshot.restore_full_with_trampolines(&mut self.engine, |d| {
             (&mut d.mem, &mut d.jni, &mut d.trampolines, &mut d.vfs)
-        })
+        });
+        {
+            let tracer = &mut self.engine.get_data_mut().tracer;
+            tracer.invalidate_insn_cache();
+            tracer.mark_regs_dirty();
+        }
+        res
     }
 
     /// 捕获完整可持久化磁带状态（稀疏 4KB 非零页 + 通用 ARM64 寄存器 + 全子系统元数据）
@@ -1825,6 +1917,11 @@ impl AndroidEmulator {
 
         // 6. 恢复完整通用 ARM64 寄存器（含 TPIDR_EL0 / NZCV / FPCR / FPSR / X0..X30 / Q0..Q31）
         restore_generic_context(&mut self.engine, &regs)?;
+        {
+            let tracer = &mut self.engine.get_data_mut().tracer;
+            tracer.invalidate_insn_cache();
+            tracer.mark_regs_dirty();
+        }
         Ok(())
     }
 

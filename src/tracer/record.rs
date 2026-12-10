@@ -171,6 +171,7 @@ const _: () = assert!(size_of::<ExtRecord>() == 32);
 #[derive(Debug, Default, Clone)]
 pub struct TraceFilter {
     allow_ranges: Vec<(u64, u64)>,
+    generation: u64,
 }
 
 impl TraceFilter {
@@ -181,7 +182,25 @@ impl TraceFilter {
     /// 添加允许记录的 `[start, end)` 地址区间（例如仅追踪目标 `.so` 代码段，跳过 libc 噪声）
     pub fn allow_range(&mut self, start: u64, end: u64) -> &mut Self {
         self.allow_ranges.push((start, end));
+        self.generation = self.generation.wrapping_add(1);
         self
+    }
+
+    /// 返回过滤器变更代际（供运行时检测挂钩后动态新增 `allow_range` 并自动重同步窄钩子）
+    #[inline(always)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 返回当前已注册的允许地址区间切片（半开区间 `[start, end)`）
+    #[inline(always)]
+    pub fn allow_ranges(&self) -> &[(u64, u64)] {
+        &self.allow_ranges
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.allow_ranges.is_empty()
     }
 
     #[inline(always)]

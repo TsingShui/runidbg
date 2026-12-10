@@ -2245,9 +2245,16 @@ impl TimeTravelPlayer {
 
             let res = {
                 let uc = self.emu.try_uc_mut().expect("Unicorn backend");
+                {
+                    let tracer = &mut uc.get_data_mut().tracer;
+                    tracer.mark_regs_dirty();
+                    tracer.invalidate_insn_cache();
+                }
                 let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
                 let _ = uc.remove_hook(hook_id);
-                uc.get_data_mut().tt_stopped_at_pc = false;
+                let d = uc.get_data_mut();
+                d.tt_stopped_at_pc = false;
+                d.tracer.mark_regs_dirty();
                 r
             };
             self.cur_insn = self.bus.cur_insn();
@@ -2653,12 +2660,19 @@ impl TimeTravelPlayer {
 
             let res = {
                 let uc = self.emu.try_uc_mut().expect("Unicorn backend");
+                {
+                    let tracer = &mut uc.get_data_mut().tracer;
+                    tracer.mark_regs_dirty();
+                    tracer.invalidate_insn_cache();
+                }
                 let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
                 let _ = uc.remove_hook(code_hook);
                 if let Some(mh) = mem_hook {
                     let _ = uc.remove_hook(mh);
                 }
-                uc.get_data_mut().tt_stopped_at_pc = false;
+                let d = uc.get_data_mut();
+                d.tt_stopped_at_pc = false;
+                d.tracer.mark_regs_dirty();
                 r
             };
             self.cur_insn = self.bus.cur_insn();
