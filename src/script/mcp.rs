@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -17,6 +18,52 @@ use crate::tracer::{
 };
 
 static MCP_SLICE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn create_unique_mcp_slice_dir() -> Result<PathBuf> {
+    let root = std::env::temp_dir().join("runidbg_mcp_slices");
+    fs::create_dir_all(&root)
+        .with_context(|| format!("创建临时切片根目录失败: {}", root.display()))?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = MCP_SLICE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = root.join(format!("slice_{pid}_{nanos}_{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("创建临时切片目录失败: {}", candidate.display()));
+            }
+        }
+    }
+    Err(anyhow!("无法创建唯一的临时切片目录（重试次数耗尽）"))
+}
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -1052,7 +1099,8 @@ impl McpServer {
             }
             "tt_open" => {
                 let raw_path = req_str(args, "path")?;
-                let path_json = serde_json::to_string(raw_path)?;
+                let resolved = self.resolve_mcp_path(raw_path)?;
+                let path_json = serde_json::to_string(&resolved.to_string_lossy())?;
                 let code = format!(
                     "(() => {{ \
                         const id = __mcp.nextTtId++; \
@@ -1063,9 +1111,6 @@ impl McpServer {
                 );
                 let val = self.eval_js_value(&code)?;
                 if let Some(tt_id) = val.get("ttId").and_then(Value::as_u64) {
-                    let resolved = fs::canonicalize(raw_path)
-                        .or_else(|_| self.resolve_mcp_path(raw_path))
-                        .unwrap_or_else(|_| PathBuf::from(raw_path));
                     self.tt_paths.insert(tt_id, resolved);
                 }
                 Ok(val)
@@ -1270,18 +1315,6 @@ impl McpServer {
                     }
                 }
 
-                let out_dir = match opt_str_strict(args, "outDir")?
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => self.resolve_mcp_output_path(raw)?,
-                    None => {
-                        let seq = MCP_SLICE_SEQ.fetch_add(1, Ordering::Relaxed);
-                        std::env::temp_dir()
-                            .join("runidbg_mcp_slices")
-                            .join(format!("slice_{}_{}", std::process::id(), seq))
-                    }
-                };
                 let out_rtrace = match opt_str_strict(args, "outRtrace")?
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1289,6 +1322,19 @@ impl McpServer {
                     Some(raw) => Some(self.resolve_mcp_output_path(raw)?),
                     None => None,
                 };
+                let mut temp_dir_guard: Option<TempDirGuard> = None;
+                let out_dir = match opt_str_strict(args, "outDir")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => self.resolve_mcp_output_path(raw)?,
+                    None => {
+                        let dir = create_unique_mcp_slice_dir()?;
+                        temp_dir_guard = Some(TempDirGuard::new(dir.clone()));
+                        dir
+                    }
+                };
+                let keep_raw_output = temp_dir_guard.is_none() || out_rtrace.is_none();
 
                 let slice_opts = TraceSliceOptions {
                     level,
@@ -1329,11 +1375,24 @@ impl McpServer {
                                 "droppedInsns": t.dropped_insns,
                                 "extRecords": t.ext_records,
                                 "droppedExt": t.dropped_ext,
-                                "idxPath": t.idx_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                                "extPath": t.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                                "idxPath": if keep_raw_output {
+                                    t.idx_path.as_ref().map(|p| p.to_string_lossy().into_owned())
+                                } else {
+                                    None
+                                },
+                                "extPath": if keep_raw_output {
+                                    t.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned())
+                                } else {
+                                    None
+                                },
                             })
                         })
                         .collect();
+                    if keep_raw_output {
+                        if let Some(mut guard) = temp_dir_guard {
+                            guard.disarm();
+                        }
+                    }
                     Ok(json!({
                         "startInsn": summary.start_insn,
                         "endInsn": summary.end_insn,
@@ -1342,7 +1401,11 @@ impl McpServer {
                         "perThread": true,
                         "idxPath": Value::Null,
                         "extPath": Value::Null,
-                        "outDir": summary.out_dir.to_string_lossy(),
+                        "outDir": if keep_raw_output {
+                            json!(summary.out_dir.to_string_lossy())
+                        } else {
+                            Value::Null
+                        },
                         "rtracePath": out_rtrace.as_ref().map(|p| p.to_string_lossy().into_owned()),
                         "recordedInsns": total_recorded,
                         "extRecords": total_ext,
@@ -1368,15 +1431,36 @@ impl McpServer {
                             &TraceArchivePackOptions::default(),
                         )?;
                     }
+                    if keep_raw_output {
+                        if let Some(mut guard) = temp_dir_guard {
+                            guard.disarm();
+                        }
+                    }
                     Ok(json!({
                         "startInsn": summary.start_insn,
                         "endInsn": summary.end_insn,
                         "level": level_name,
                         "traceSimd": trace_simd,
                         "perThread": false,
-                        "idxPath": summary.idx_path.to_string_lossy(),
-                        "extPath": summary.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        "outDir": out_dir.to_string_lossy(),
+                        "idxPath": if keep_raw_output {
+                            json!(summary.idx_path.to_string_lossy())
+                        } else {
+                            Value::Null
+                        },
+                        "extPath": if keep_raw_output {
+                            summary
+                                .ext_path
+                                .as_ref()
+                                .map(|p| json!(p.to_string_lossy()))
+                                .unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        },
+                        "outDir": if keep_raw_output {
+                            json!(out_dir.to_string_lossy())
+                        } else {
+                            Value::Null
+                        },
                         "rtracePath": out_rtrace.as_ref().map(|p| p.to_string_lossy().into_owned()),
                         "recordedInsns": summary.recorded_insns,
                         "extRecords": summary.ext_records,
@@ -3742,4 +3826,223 @@ pub fn start_mcp_http_server(
         server_thread: Some(server_thread),
         worker_thread: Some(worker_thread),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendWithData;
+    use crate::{AndroidEmulator, CpuBackend, RecordConfig};
+    use unicorn_engine::unicorn_const::Prot;
+
+    fn make_unit_rtape(tape_path: &Path) {
+        let mut emu = AndroidEmulator::builder().build().expect("build emu");
+        let code_base = 0x4000_0000u64;
+        {
+            let mut mem = std::mem::replace(
+                &mut emu.cpu_mut().get_data_mut().mem,
+                crate::memory::MemoryManager::new(0, 0),
+            );
+            mem.map_labeled(
+                emu.cpu_mut(),
+                code_base,
+                0x1000,
+                Prot::READ | Prot::EXEC,
+                "[test:code]",
+                0,
+            )
+            .unwrap();
+            emu.cpu_mut().get_data_mut().mem = mem;
+        }
+        let code = crate::good64::assemble("mov x0, #42\nadd x0, x0, #1\nret", code_base).unwrap();
+        emu.cpu_mut().mem_write(code_base, &code).unwrap();
+        emu.start_time_travel_record(RecordConfig {
+            keyframe_interval: 16,
+            max_insns: 0,
+            capture_jni: false,
+        })
+        .unwrap();
+        assert_eq!(emu.call_address(code_base, &[]).unwrap(), 43);
+        emu.stop_time_travel_record(tape_path).unwrap();
+    }
+
+    fn call_mcp_tool(server: &mut McpServer, name: &str, args: Value) -> Result<Value> {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": args
+            }
+        });
+        let raw = server
+            .handle_message(&req.to_string())
+            .expect("response expected");
+        let resp: Value = serde_json::from_str(&raw)?;
+        if let Some(err) = resp.get("error") {
+            return Err(anyhow!("mcp error: {err}"));
+        }
+        let result = &resp["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing text content: {resp}"))?;
+        if result["isError"].as_bool() == Some(true) {
+            return Err(anyhow!("tool error: {text}"));
+        }
+        Ok(serde_json::from_str(text)?)
+    }
+
+    #[test]
+    fn test_mcp_tt_open_cwd_and_slice_temp_guard() {
+        // 1. TempDirGuard drop vs disarm & unique creator
+        let d1 = create_unique_mcp_slice_dir().unwrap();
+        let d2 = create_unique_mcp_slice_dir().unwrap();
+        assert_ne!(d1, d2);
+        assert!(d1.is_dir());
+        assert!(d2.is_dir());
+        {
+            let _g1 = TempDirGuard::new(d1.clone());
+            let mut g2 = TempDirGuard::new(d2.clone());
+            g2.disarm();
+        }
+        assert!(!d1.exists(), "armed guard must remove temp dir on drop");
+        assert!(d2.is_dir(), "disarmed guard must preserve dir");
+        let _ = fs::remove_dir_all(&d2);
+
+        // 2. tt_open relative path resolution against --cwd & escape rejection
+        let base_dir = std::env::temp_dir().join(format!(
+            "runidbg_mcp_unit_cwd_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base_dir).unwrap();
+        let _base_guard = TempDirGuard::new(base_dir.clone());
+        let canon_base = fs::canonicalize(&base_dir).unwrap();
+        let sub_dir = base_dir.join("tapes");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let tape_path = sub_dir.join("unit.rtape");
+        make_unit_rtape(&tape_path);
+
+        let mut server = McpServer::new(&base_dir, None).expect("McpServer::new");
+
+        let opened = call_mcp_tool(
+            &mut server,
+            "tt_open",
+            json!({ "path": "tapes/unit.rtape" }),
+        )
+        .expect("tt_open relative to --cwd");
+        let tt_id = opened["ttId"].as_u64().expect("ttId");
+        let total_insns = opened["totalInsns"].as_u64().unwrap();
+        assert_eq!(
+            server.tt_paths.get(&tt_id).cloned(),
+            Some(fs::canonicalize(&tape_path).unwrap())
+        );
+
+        assert!(
+            call_mcp_tool(
+                &mut server,
+                "tt_open",
+                json!({ "path": "../definitely_outside.rtape" })
+            )
+            .is_err()
+        );
+
+        // 3. tt_trace_slice temp-dir cleanup when outDir is omitted
+        let slice_root = std::env::temp_dir().join("runidbg_mcp_slices");
+        let before: std::collections::HashSet<_> = fs::read_dir(&slice_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name()))
+            .collect();
+
+        // outDir omitted + outRtrace provided (single-thread)
+        let st_rtrace = canon_base.join("packed_st.rtrace");
+        let st_res = call_mcp_tool(
+            &mut server,
+            "tt_trace_slice",
+            json!({
+                "ttId": tt_id,
+                "startInsn": 0,
+                "endInsn": total_insns,
+                "outRtrace": "packed_st.rtrace"
+            }),
+        )
+        .expect("single-thread slice to outRtrace");
+        assert!(st_res["outDir"].is_null());
+        assert!(st_res["idxPath"].is_null());
+        assert!(st_res["extPath"].is_null());
+        assert_eq!(
+            st_res["rtracePath"].as_str(),
+            Some(st_rtrace.to_string_lossy().as_ref())
+        );
+        assert!(st_rtrace.is_file());
+
+        // outDir omitted + outRtrace provided (perThread: true)
+        let pt_rtrace = canon_base.join("packed_pt.rtrace");
+        let pt_res = call_mcp_tool(
+            &mut server,
+            "tt_trace_slice",
+            json!({
+                "ttId": tt_id,
+                "startInsn": 0,
+                "endInsn": total_insns,
+                "perThread": true,
+                "outRtrace": "packed_pt.rtrace"
+            }),
+        )
+        .expect("per-thread slice to outRtrace");
+        assert!(pt_res["outDir"].is_null());
+        assert!(pt_res["idxPath"].is_null());
+        assert!(pt_res["extPath"].is_null());
+        assert_eq!(
+            pt_res["rtracePath"].as_str(),
+            Some(pt_rtrace.to_string_lossy().as_ref())
+        );
+        for t in pt_res["threads"].as_array().expect("threads") {
+            assert!(t["idxPath"].is_null());
+            assert!(t["extPath"].is_null());
+        }
+        assert!(pt_rtrace.is_file());
+
+        // Error case with outDir omitted must clean up its temp dir
+        assert!(
+            call_mcp_tool(
+                &mut server,
+                "tt_trace_slice",
+                json!({
+                    "path": base_dir.join("missing.rtape").to_string_lossy(),
+                    "startInsn": 0,
+                    "endInsn": 1
+                })
+            )
+            .is_err()
+        );
+
+        let after: std::collections::HashSet<_> = fs::read_dir(&slice_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name()))
+            .collect();
+        let leaked: Vec<_> = after.difference(&before).collect();
+        assert!(leaked.is_empty(), "temp slice dirs leaked: {leaked:?}");
+
+        // outDir omitted + outRtrace omitted: disarmed on success, dir preserved for caller
+        let keep_res = call_mcp_tool(
+            &mut server,
+            "tt_trace_slice",
+            json!({
+                "ttId": tt_id,
+                "startInsn": 0,
+                "endInsn": total_insns
+            }),
+        )
+        .expect("slice without outDir or outRtrace");
+        let kept_dir = PathBuf::from(keep_res["outDir"].as_str().expect("kept outDir"));
+        assert!(kept_dir.is_dir());
+        assert!(keep_res["idxPath"].is_string());
+        assert!(keep_res["rtracePath"].is_null());
+        let _ = fs::remove_dir_all(&kept_dir);
+    }
 }

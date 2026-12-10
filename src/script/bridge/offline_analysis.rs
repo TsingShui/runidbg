@@ -2049,26 +2049,6 @@ pub(super) fn register_offline_analysis<'js>(
                   opts: Object<'js>|
                   -> rquickjs::Result<Object<'js>> {
                 let idx_p = std::path::PathBuf::from(&idx_path);
-                if idx_p.is_dir() && idx_p.join("threads.json").is_file() {
-                    let out_p = match out_opt {
-                        Some(s) => {
-                            if s.trim().is_empty() {
-                                return Err(throw_err(
-                                    &ctx,
-                                    "Trace.pack 参数 outPath 不能为空字符串",
-                                ));
-                            }
-                            std::path::PathBuf::from(s)
-                        }
-                        None => default_thread_dir_rtrace_path(&idx_p),
-                    };
-                    let pack_opts = parse_pack_options(&ctx, &opts, "Trace.pack")?;
-                    let info = TraceArchive::pack_thread_dir(&idx_p, &out_p, &pack_opts)
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    let obj = archive_info_to_js(&ctx, &info)?;
-                    obj.set("outPath", out_p.to_string_lossy().as_ref())?;
-                    return Ok(obj);
-                }
                 let no_ext: bool = match opts.get::<_, Value<'js>>("noExt") {
                     Ok(v) if !v.is_undefined() && !v.is_null() => v.as_bool().ok_or_else(|| {
                         throw_err(&ctx, "Trace.pack 参数 noExt 必须为布尔值")
@@ -2088,6 +2068,32 @@ pub(super) fn register_offline_analysis<'js>(
                     }
                     _ => None,
                 };
+                if idx_p.is_dir() {
+                    if no_ext || explicit_ext.is_some() {
+                        return Err(throw_err(
+                            &ctx,
+                            "Trace.pack 多线程目录模式会自动收集各线程伴生 .ext，不支持 noExt=true 或 extPath",
+                        ));
+                    }
+                    let out_p = match out_opt {
+                        Some(s) => {
+                            if s.trim().is_empty() {
+                                return Err(throw_err(
+                                    &ctx,
+                                    "Trace.pack 参数 outPath 不能为空字符串",
+                                ));
+                            }
+                            std::path::PathBuf::from(s)
+                        }
+                        None => default_thread_dir_rtrace_path(&idx_p),
+                    };
+                    let pack_opts = parse_pack_options(&ctx, &opts, "Trace.pack")?;
+                    let info = TraceArchive::pack_thread_dir(&idx_p, &out_p, &pack_opts)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let obj = archive_info_to_js(&ctx, &info)?;
+                    obj.set("outPath", out_p.to_string_lossy().as_ref())?;
+                    return Ok(obj);
+                }
                 if no_ext && explicit_ext.is_some() {
                     return Err(throw_err(&ctx, "Trace.pack 参数 extPath 与 noExt=true 互斥"));
                 }
@@ -2176,14 +2182,29 @@ pub(super) fn register_offline_analysis<'js>(
                   opts: Object<'js>|
                   -> rquickjs::Result<Object<'js>> {
                 let rp = std::path::PathBuf::from(&rtrace_path);
-                let dir = out_dir_opt
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        rp.parent()
+                let dir = match out_dir_opt {
+                    Some(s) => std::path::PathBuf::from(s),
+                    None => {
+                        let parent = rp
+                            .parent()
                             .filter(|p| !p.as_os_str().is_empty())
                             .map(std::path::PathBuf::from)
-                            .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    });
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        if TraceArchive::inspect(&rp)
+                            .map_err(|e| throw_err(&ctx, e))?
+                            .is_multi_thread
+                        {
+                            let dir_name = rp
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !matches!(*s, "" | "." | ".."))
+                                .unwrap_or("unpacked_trace");
+                            parent.join(dir_name)
+                        } else {
+                            parent
+                        }
+                    }
+                };
                 let stem = match opts.get::<_, Value<'js>>("stem") {
                     Ok(v) if !v.is_undefined() && !v.is_null() => Some(
                         v.as_string()
@@ -2219,4 +2240,80 @@ pub(super) fn register_offline_analysis<'js>(
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::script::JsSession;
+    use crate::tracer::{BinaryTracer, TraceArchive};
+
+    #[test]
+    fn test_js_trace_pack_bare_dir_and_unpack_v2_default_dir() {
+        let work = std::env::temp_dir().join(format!(
+            "runidbg_js_pack_unpack_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bare_dir = work.join("bare_threads");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+
+        // Create two bare tid_*.idx files WITHOUT threads.json
+        for (tid, pc_base) in [(1001u64, 0x4000_0000u64), (1002u64, 0x4000_1000u64)] {
+            let idx_path = bare_dir.join(format!("tid_{tid}.idx"));
+            let mut tracer = BinaryTracer::new_mmap(&idx_path, 16).unwrap();
+            tracer.record_fast(pc_base, 0xd503_201f);
+            tracer.flush().unwrap();
+        }
+        assert!(!bare_dir.join("threads.json").exists());
+
+        let session = JsSession::new(&[], &work, true).expect("JsSession::new");
+        let bare_json = serde_json::to_string(&bare_dir.to_string_lossy()).unwrap();
+        let ext_dummy_json =
+            serde_json::to_string(&bare_dir.join("tid_1001.ext").to_string_lossy()).unwrap();
+        let script = format!(
+            r#"
+            function assertThrows(fn, label) {{
+                let threw = false;
+                try {{ fn(); }} catch (e) {{ threw = true; }}
+                if (!threw) throw new Error("expected throw: " + label);
+            }}
+            const dir = {bare_json};
+            assertThrows(() => Trace.pack(dir, null, {{ noExt: true }}), "pack dir with noExt");
+            assertThrows(() => Trace.pack(dir, null, {{ extPath: {ext_dummy_json} }}), "pack dir with extPath");
+
+            const packed = Trace.pack(dir);
+            if (!packed.isMultiThread) throw new Error("expected multi-thread v2 archive");
+            if (packed.threads.length !== 2) throw new Error("expected 2 threads, got " + packed.threads.length);
+            "#
+        );
+        session.eval_source(&script).expect("js pack assertions");
+
+        let packed_path = work.join("bare_threads.rtrace");
+        assert!(packed_path.is_file());
+        assert!(TraceArchive::inspect(&packed_path).unwrap().is_multi_thread);
+
+        // When outDir is omitted, v2 unpack must unpack into <parent>/<stem>/, NOT directly into <parent>/
+        let unpack_host = work.join("unpack_host");
+        std::fs::create_dir_all(&unpack_host).unwrap();
+        let renamed_arc = unpack_host.join("my_bundle.rtrace");
+        std::fs::copy(&packed_path, &renamed_arc).unwrap();
+        let renamed_json = serde_json::to_string(&renamed_arc.to_string_lossy()).unwrap();
+        session
+            .eval_source(&format!(
+                r#"
+                const unpacked = Trace.unpack({renamed_json});
+                if (!unpacked.info.isMultiThread) throw new Error("expected multi-thread unpack");
+                "#
+            ))
+            .expect("unpack v2 with default outDir");
+        assert!(!unpack_host.join("threads.json").exists());
+        assert!(unpack_host.join("my_bundle").join("threads.json").is_file());
+        assert!(unpack_host.join("my_bundle").join("tid_1001.idx").is_file());
+        assert!(unpack_host.join("my_bundle").join("tid_1002.idx").is_file());
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }

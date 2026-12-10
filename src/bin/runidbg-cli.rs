@@ -705,7 +705,7 @@ fn tape_slice_command(args: &[String]) -> Result<()> {
         );
     }
     let mut player = runidbg_arm64_emu_tracer::TimeTravelPlayer::from_tape(tape)?;
-    let start = start_opt.unwrap_or(0);
+    let start = start_opt.unwrap_or_else(|| player.start_insn());
     let end = end_opt.unwrap_or_else(|| player.total_insns());
     if start > end {
         bail!("tape slice 区间非法: --start ({start}) > --end ({end})");
@@ -1916,7 +1916,20 @@ fn decompile_command(args: &[String]) -> Result<()> {
     }
     let mut opened_refs: Vec<(String, TraceReader)> = Vec::with_capacity(ref_trace_paths.len());
     for rp in &ref_trace_paths {
-        let rr = open_trace_reader(rp, None, None)
+        let ref_tid = if tid.is_some() {
+            let is_multi = if rp.is_dir() {
+                TraceReader::list_threads(rp).is_ok_and(|ts| ts.len() > 1)
+            } else if runidbg_arm64_emu_tracer::tracer::TraceArchive::is_rtrace_file(rp) {
+                runidbg_arm64_emu_tracer::tracer::TraceArchive::inspect(rp)
+                    .is_ok_and(|info| info.is_multi_thread && info.threads.len() > 1)
+            } else {
+                false
+            };
+            if is_multi { tid } else { None }
+        } else {
+            None
+        };
+        let rr = open_trace_reader(rp, None, ref_tid)
             .with_context(|| format!("打开参考轨迹失败: {}", rp.display()))?;
         let label = rp
             .file_name()
@@ -4224,6 +4237,75 @@ mod tests {
             &tid_str,
         ]))
         .unwrap();
+        // decompile --tid with --verify-trace against a single-thread .idx ref falls back seamlessly
+        decompile_command(&s(&[
+            default_mt_arc.to_str().unwrap(),
+            "--addr",
+            &addr_str,
+            "--len",
+            "8",
+            "--tid",
+            &tid_str,
+            "--verify-trace",
+            st_idx.to_str().unwrap(),
+        ]))
+        .unwrap();
+        // decompile --tid with --verify-trace against a multi-thread dir forwards --tid
+        let two_tid_dir = work.0.join("two_tid_ref");
+        fs::create_dir_all(&two_tid_dir).unwrap();
+        fs::copy(
+            mt_dir.join(format!("tid_{primary_tid}.idx")),
+            two_tid_dir.join(format!("tid_{primary_tid}.idx")),
+        )
+        .unwrap();
+        fs::copy(
+            mt_dir.join(format!("tid_{primary_tid}.ext")),
+            two_tid_dir.join(format!("tid_{primary_tid}.ext")),
+        )
+        .unwrap();
+        fs::copy(
+            mt_dir.join(format!("tid_{primary_tid}.idx")),
+            two_tid_dir.join("tid_99999.idx"),
+        )
+        .unwrap();
+        decompile_command(&s(&[
+            default_mt_arc.to_str().unwrap(),
+            "--addr",
+            &addr_str,
+            "--len",
+            "8",
+            "--tid",
+            &tid_str,
+            "--verify-trace",
+            two_tid_dir.to_str().unwrap(),
+        ]))
+        .unwrap();
+        // Multi-thread ref lacking the requested --tid must fail rather than silently opening another tid
+        let mismatch_tid_dir = work.0.join("mismatch_tid_ref");
+        fs::create_dir_all(&mismatch_tid_dir).unwrap();
+        fs::copy(
+            mt_dir.join(format!("tid_{primary_tid}.idx")),
+            mismatch_tid_dir.join("tid_88888.idx"),
+        )
+        .unwrap();
+        fs::copy(
+            mt_dir.join(format!("tid_{primary_tid}.idx")),
+            mismatch_tid_dir.join("tid_99999.idx"),
+        )
+        .unwrap();
+        assert!(decompile_command(&s(&[
+            default_mt_arc.to_str().unwrap(),
+            "--addr",
+            &addr_str,
+            "--len",
+            "8",
+            "--tid",
+            &tid_str,
+            "--verify-trace",
+            mismatch_tid_dir.to_str().unwrap(),
+        ]))
+        .is_err());
+
         vm_command(&s(&[mt_dir.to_str().unwrap(), "--tid", &tid_str])).unwrap();
         triage_command(&s(&[
             mt_dir.to_str().unwrap(),

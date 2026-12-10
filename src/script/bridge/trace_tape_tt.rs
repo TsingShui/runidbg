@@ -86,10 +86,10 @@ pub(super) fn register_trace_tape_tt<'js>(
                         v if v.is_undefined() || v.is_null() => u64::MAX,
                         v => js_addr_to_u64_strict(&ctx, &v)?,
                     };
-                    if begin > finish {
+                    if begin >= finish {
                         return Err(throw_err(
                             &ctx,
-                            format!("trace.start 地址范围无效: start (0x{begin:x}) > end (0x{finish:x})"),
+                            format!("trace.start 地址范围无效: start (0x{begin:x}) >= end (0x{finish:x})"),
                         ));
                     }
                     const MAX_JS_TRACE_CAPACITY: u64 = 100_000_000;
@@ -1213,10 +1213,10 @@ pub(super) fn register_trace_tape_tt<'js>(
                         } else {
                             u64::MAX
                         };
-                        if lo > hi {
+                        if lo >= hi {
                             return Err(throw_err(
                                 &ctx,
-                                format!("tt.traceSlice 地址范围无效: start (0x{lo:x}) > end (0x{hi:x})"),
+                                format!("tt.traceSlice 地址范围无效: start (0x{lo:x}) >= end (0x{hi:x})"),
                             ));
                         }
                         filter.allow_range(lo, hi);
@@ -1247,11 +1247,11 @@ pub(super) fn register_trace_tape_tt<'js>(
                             let hi_v: Value<'js> = pair.get(1)?;
                             let lo = js_addr_to_u64_strict(&ctx, &lo_v)?;
                             let hi = js_addr_to_u64_strict(&ctx, &hi_v)?;
-                            if lo > hi {
+                            if lo >= hi {
                                 return Err(throw_err(
                                     &ctx,
                                     format!(
-                                        "tt.traceSlice allowRanges[{i}] 无效: start (0x{lo:x}) > end (0x{hi:x})"
+                                        "tt.traceSlice allowRanges[{i}] 无效: start (0x{lo:x}) >= end (0x{hi:x})"
                                     ),
                                 ));
                             }
@@ -1532,4 +1532,80 @@ pub(super) fn register_trace_tape_tt<'js>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::backend::BackendWithData;
+    use crate::script::JsSession;
+    use crate::{AndroidEmulator, CpuBackend, RecordConfig};
+    use unicorn_engine::unicorn_const::Prot;
+
+    #[test]
+    fn test_js_empty_half_open_filter_ranges_rejected() {
+        let work = std::env::temp_dir().join(format!(
+            "runidbg_js_range_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&work).unwrap();
+        let tape_path = work.join("tiny.rtape");
+
+        // Record a tiny tape for tt.traceSlice validation
+        {
+            let mut emu = AndroidEmulator::builder().build().expect("build emu");
+            let code_base = 0x4000_0000u64;
+            {
+                let mut mem = std::mem::replace(
+                    &mut emu.cpu_mut().get_data_mut().mem,
+                    crate::memory::MemoryManager::new(0, 0),
+                );
+                mem.map_labeled(
+                    emu.cpu_mut(),
+                    code_base,
+                    0x1000,
+                    Prot::READ | Prot::EXEC,
+                    "[test:code]",
+                    0,
+                )
+                .unwrap();
+                emu.cpu_mut().get_data_mut().mem = mem;
+            }
+            let code = crate::good64::assemble("mov x0, #7\nret", code_base).unwrap();
+            emu.cpu_mut().mem_write(code_base, &code).unwrap();
+            emu.start_time_travel_record(RecordConfig {
+                keyframe_interval: 16,
+                max_insns: 0,
+                capture_jni: false,
+            })
+            .unwrap();
+            assert_eq!(emu.call_address(code_base, &[]).unwrap(), 7);
+            emu.stop_time_travel_record(&tape_path).unwrap();
+        }
+
+        let session = JsSession::new(&[], &work, true).expect("JsSession::new");
+        let tape_json = serde_json::to_string(&tape_path.to_string_lossy()).unwrap();
+        let script = format!(
+            r#"
+            function assertThrows(fn, label) {{
+                let threw = false;
+                try {{ fn(); }} catch (e) {{ threw = true; }}
+                if (!threw) throw new Error("expected throw: " + label);
+            }}
+            const emu = Emu.create();
+            assertThrows(() => emu.trace.start({{ start: 0x1000, end: 0x1000 }}), "trace.start start==end");
+            assertThrows(() => emu.trace.start({{ start: 0x2000, end: 0x1000 }}), "trace.start start>end");
+
+            const tt = Emu.openTimeTravel({tape_json});
+            assertThrows(() => tt.traceSlice({{ startInsn: 0, endInsn: 2, start: 0x1000, end: 0x1000 }}), "tt.traceSlice start==end");
+            assertThrows(() => tt.traceSlice({{ startInsn: 0, endInsn: 2, allowRanges: [[0x1000, 0x1000]] }}), "tt.traceSlice allowRanges start==end");
+            tt.close();
+            "#
+        );
+        session.eval_source(&script).expect("js range assertions");
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }
