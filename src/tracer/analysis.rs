@@ -11,7 +11,7 @@ use goblin::elf::Elf;
 
 use crate::error::{EmuError, EmuResult};
 use crate::loader::elf::prepare_elf_bytes;
-use crate::tracer::reader::TraceReader;
+use crate::tracer::reader::{DecodedInsnCache, TraceReader};
 use crate::tracer::record::{ExtKind, ExtRecord, EXT_MEM_FLAG_FROM_HLE};
 
 // ============================================================================
@@ -2003,124 +2003,13 @@ fn is_control_flow_boundary(op: u32) -> bool {
     (op & 0xFFE0_001F) == 0xD400_0001 // SVC
 }
 
+/// 借助函数局部 `DecodedInsnCache` 精确判断指令是否改写了通用寄存器 `reg`（避免循环体重复调用 `bad64::decode`）
 #[inline]
-fn bad64_gpr_index(r: bad64::Reg) -> Option<u8> {
-    let name = r.name();
-    let bytes = name.as_bytes();
-    if bytes.len() < 2 {
-        return None;
-    }
-    match bytes[0] {
-        b'x' | b'X' | b'w' | b'W' => {
-            let num: u8 = name[1..].parse().ok()?;
-            (num < 31).then_some(num)
-        }
-        _ => None,
-    }
-}
-
-/// 借助 `bad64` 精确判断冷路径指令是否改写了通用寄存器 `reg`（正确处理 CBZ/TBZ/PAC 分支/LDP/独占存储/CAS/LSE 原子指令/前后端写回）
-fn insn_writes_gpr(op: u32, pc: u64, reg: u8) -> bool {
+fn insn_writes_gpr(cache: &mut DecodedInsnCache, op: u32, pc: u64, reg: u8) -> bool {
     if reg >= 31 {
         return false;
     }
-    let Ok(insn) = bad64::decode(op, pc) else {
-        return true;
-    };
-    let mnem = insn.op().mnem();
-    let ops = insn.operands();
-    if ops.is_empty() {
-        return false;
-    }
-    // 独占存储 (`stxr`/`stlxr`/`stxp`/`stlxp`) 会将状态码写入 ops[0]；其余 `st*` 仅可能通过前/后索引写回基址
-    let is_store_exclusive = mnem.starts_with("stxr")
-        || mnem.starts_with("stlxr")
-        || mnem.starts_with("stxp")
-        || mnem.starts_with("stlxp");
-    let is_plain_store = mnem.starts_with("st") && !is_store_exclusive;
-    let is_no_dest = matches!(
-        mnem,
-        "cmp"
-            | "cmn"
-            | "tst"
-            | "ccmp"
-            | "ccmn"
-            | "cbz"
-            | "cbnz"
-            | "tbz"
-            | "tbnz"
-            | "prfm"
-            | "b"
-            | "br"
-            | "blr"
-            | "ret"
-            | "bl"
-            | "braa"
-            | "brab"
-            | "braaz"
-            | "brabz"
-            | "blraa"
-            | "blrab"
-            | "blraaz"
-            | "blrabz"
-            | "retaa"
-            | "retab"
-    ) || mnem.starts_with("b.");
-
-    // 检查前/后索引访存写回基址寄存器
-    for o in ops {
-        match o {
-            bad64::Operand::MemPreIdx { reg: mr, .. }
-            | bad64::Operand::MemPostIdxImm { reg: mr, .. }
-                if bad64_gpr_index(*mr) == Some(reg) =>
-            {
-                return true;
-            }
-            bad64::Operand::MemPostIdxReg(regs) if bad64_gpr_index(regs[0]) == Some(reg) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    if is_plain_store || is_no_dest {
-        return false;
-    }
-    // LSE 原子读改写指令 (`swp*` / `ldadd*` / `ldclr*` / `ldeor*` / `ldset*` / `ldsmax*` / `ldsmin*` / `ldumax*` / `ldumin*`)
-    // 格式为 `op Xs, Xt, [Xn]`，将旧值写入 ops[1] (`Xt`)
-    let is_lse_rmw = mnem.starts_with("swp")
-        || mnem.starts_with("ldadd")
-        || mnem.starts_with("ldclr")
-        || mnem.starts_with("ldeor")
-        || mnem.starts_with("ldset")
-        || mnem.starts_with("ldsmax")
-        || mnem.starts_with("ldsmin")
-        || mnem.starts_with("ldumax")
-        || mnem.starts_with("ldumin");
-    if is_lse_rmw {
-        if let Some(bad64::Operand::Reg { reg: r, .. }) = ops.get(1) {
-            return bad64_gpr_index(*r) == Some(reg);
-        }
-        return false;
-    }
-    // LDP / LDNP / LDXP / LDAXP / CASP* 等双目标指令同时写 ops[0] 与 ops[1]；CAS* 写 ops[0]
-    let dest_count = if mnem.starts_with("ldp")
-        || mnem.starts_with("ldnp")
-        || mnem.starts_with("ldxp")
-        || mnem.starts_with("ldaxp")
-        || mnem.starts_with("casp")
-    {
-        2.min(ops.len())
-    } else {
-        1
-    };
-    for o in &ops[..dest_count] {
-        if let bad64::Operand::Reg { reg: r, .. } = o {
-            if bad64_gpr_index(*r) == Some(reg) {
-                return true;
-            }
-        }
-    }
-    false
+    (cache.gpr_write_mask_x0_30(op, pc) & (1u32 << reg)) != 0
 }
 
 /// 匹配 `mov x0, Xsrc`（含 `orr x0, xzr, Xsrc` 与 `add x0, Xsrc, #0`）
@@ -2143,6 +2032,7 @@ fn is_mov_to_x0_from(op: u32, src_reg: u8) -> bool {
 /// 的 `MEM_READ` 具体地址与 `cur_x0`（去 TBI 标签）比对完成精确匹配；同时按 `X2` 版本常量区分 `JavaVM::GetEnv` 与 `JNIEnv::FindClass`。
 fn detect_jni_vtable_call(
     reader: &TraceReader,
+    decode_cache: &mut DecodedInsnCache,
     blr_idx: usize,
     target_reg: u8,
     cur_x0: Option<u64>,
@@ -2171,7 +2061,7 @@ fn detect_jni_vtable_call(
                 break;
             }
         }
-        if insn_writes_gpr(rec.opcode, rec.pc, target_reg) {
+        if insn_writes_gpr(decode_cache, rec.opcode, rec.pc, target_reg) {
             return None;
         }
     }
@@ -2192,7 +2082,7 @@ fn detect_jni_vtable_call(
                 break;
             }
         }
-        if insn_writes_gpr(rec.opcode, rec.pc, vtable_reg) {
+        if insn_writes_gpr(decode_cache, rec.opcode, rec.pc, vtable_reg) {
             return None;
         }
     }
@@ -2203,7 +2093,7 @@ fn detect_jni_vtable_call(
         let mut x0_clobbered = false;
         for k in (vtable_idx + 1)..blr_idx {
             if let Some(r) = reader.get(k) {
-                if insn_writes_gpr(r.opcode, r.pc, 0) {
+                if insn_writes_gpr(decode_cache, r.opcode, r.pc, 0) {
                     x0_clobbered = true;
                     break;
                 }
@@ -2225,7 +2115,7 @@ fn detect_jni_vtable_call(
                 saw_mov_to_x0 = true;
                 break;
             }
-            if insn_writes_gpr(r.opcode, r.pc, 0) {
+            if insn_writes_gpr(decode_cache, r.opcode, r.pc, 0) {
                 break;
             }
         }
@@ -2233,7 +2123,7 @@ fn detect_jni_vtable_call(
             if let Some(r) = reader.get(k) {
                 if is_mov_to_x0_from(r.opcode, env_reg) {
                     saw_mov_to_x0 = true;
-                } else if saw_mov_to_x0 && insn_writes_gpr(r.opcode, r.pc, 0) {
+                } else if saw_mov_to_x0 && insn_writes_gpr(decode_cache, r.opcode, r.pc, 0) {
                     saw_mov_to_x0 = false;
                 }
             }
@@ -2300,7 +2190,7 @@ fn detect_jni_vtable_call(
                 }
                 continue;
             }
-            if insn_writes_gpr(rop, r.pc, 2) {
+            if insn_writes_gpr(decode_cache, rop, r.pc, 2) {
                 x2_fresh = true;
                 break;
             }
@@ -2479,6 +2369,7 @@ pub fn identify_trace_functions(
     let mut funcs: HashMap<u64, FuncAcc> = HashMap::new();
     let mut ext_calls: HashMap<(String, &'static str), ExternalCallStat> = HashMap::new();
     let mut stack: Vec<ActiveFrame> = Vec::with_capacity(64);
+    let mut decode_cache = DecodedInsnCache::new();
 
     // 压入顶层入口函数帧
     if let Some(first_rec) = reader.get(start_idx) {
@@ -2789,11 +2680,25 @@ pub fn identify_trace_functions(
                         }
                     });
                 let jni_match = if next_pc.is_none_or(|np| np == expected_ret) {
-                    detect_jni_vtable_call(reader, idx, rn, cur_regs[0], cur_regs[2])
-                        .map(|m| (m, false))
+                    detect_jni_vtable_call(
+                        reader,
+                        &mut decode_cache,
+                        idx,
+                        rn,
+                        cur_regs[0],
+                        cur_regs[2],
+                    )
+                    .map(|m| (m, false))
                 } else if is_ext_single_insn_stub {
-                    detect_jni_vtable_call(reader, idx, rn, cur_regs[0], cur_regs[2])
-                        .map(|m| (m, true))
+                    detect_jni_vtable_call(
+                        reader,
+                        &mut decode_cache,
+                        idx,
+                        rn,
+                        cur_regs[0],
+                        cur_regs[2],
+                    )
+                    .map(|m| (m, true))
                 } else {
                     None
                 };

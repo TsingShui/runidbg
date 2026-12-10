@@ -6,14 +6,17 @@ use std::ptr;
 
 use memmap2::Mmap;
 
-use crate::error::EmuResult;
+use crate::error::{EmuError, EmuResult};
 use crate::tracer::analysis::{
     decode_modules_meta, identify_trace_functions, resolve_addr_in_modules,
     resolve_sibling_modules_path, scan_trace_strings, FuncIdentifyOptions, FuncIdentifyReport,
     ResolvedAddr, StringScanOptions, SymbolResolver, TraceModuleInfo, TraceStringHit,
 };
-use crate::tracer::archive::TraceArchive;
-use crate::tracer::record::{format_ext_record, ExtKind, ExtRecord, HleTraceEvent, TraceRecord};
+use crate::tracer::archive::{discover_thread_dir, thread_entry_has_ext, TraceArchive};
+use crate::tracer::record::{
+    format_ascii_hint, format_ext_record, format_reg_name, ExtKind, ExtRecord, HleTraceEvent,
+    TraceRecord,
+};
 
 /// 按约定自动定位与 raw `.idx` 轨迹同目录伴生的 `.ext` 扩展流文件：
 /// 严格按文件头魔数 (`RTRC`) 判断是否为 `.rtrace` 压缩归档（而非仅看扩展名，兼容 `emu.trace.start({ output: "foo.rtrace" })` 产出的 raw `.idx` + `foo.rtrace.ext`）。
@@ -219,7 +222,243 @@ impl std::ops::Deref for TraceBuffer {
     }
 }
 
-/// 离线零拷贝 Trace 读取器（同时透明支持 `.idx`/`.ext` 与单文件压缩 `.rtrace` 归档）
+/// 离线多线程 Trace 列表条目（供 `TraceReader::list_threads` 返回）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceThreadEntry {
+    pub tid: u64,
+    pub total_insns: u64,
+    pub has_ext: bool,
+    pub idx_path: Option<PathBuf>,
+    pub ext_path: Option<PathBuf>,
+}
+
+const DECODED_INSN_CACHE_SIZE: usize = 16_384;
+const DECODED_INSN_CACHE_MASK: usize = DECODED_INSN_CACHE_SIZE - 1;
+
+#[derive(Clone)]
+struct DecodedInsnSlot {
+    pc: u64,
+    opcode: u32,
+    valid: bool,
+    decoded: Option<bad64::Instruction>,
+    disasm: Option<String>,
+    gpr_write_mask: Option<u32>,
+}
+
+impl DecodedInsnSlot {
+    const EMPTY: Self = Self {
+        pc: 0,
+        opcode: 0,
+        valid: false,
+        decoded: None,
+        disasm: None,
+        gpr_write_mask: None,
+    };
+}
+
+/// 离线分析热循环专用的直接映射 `(pc, opcode) -> bad64::Instruction` 解码缓存（16,384 槽，堆分配、函数局部持有）。
+///
+/// 避免在 `dump` / `identify_trace_functions` / `insn_writes_gpr` 等热点循环中对相同循环体反复调用 `bad64::decode`，
+/// 同时不在 `TraceReader` 上引入 `RefCell`，保持 `TraceReader` 严格 `Send + Sync`。
+pub(crate) struct DecodedInsnCache {
+    slots: Box<[DecodedInsnSlot]>,
+}
+
+impl DecodedInsnCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: vec![DecodedInsnSlot::EMPTY; DECODED_INSN_CACHE_SIZE].into_boxed_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn slot_index(pc: u64) -> usize {
+        (((pc >> 2) ^ (pc >> 16)) as usize) & DECODED_INSN_CACHE_MASK
+    }
+
+    #[inline]
+    fn ensure_slot(&mut self, opcode: u32, pc: u64) -> &mut DecodedInsnSlot {
+        let idx = Self::slot_index(pc);
+        let slot = &mut self.slots[idx];
+        if !slot.valid || slot.pc != pc || slot.opcode != opcode {
+            slot.pc = pc;
+            slot.opcode = opcode;
+            slot.valid = true;
+            slot.decoded = bad64::decode(opcode, pc).ok();
+            slot.disasm = None;
+            slot.gpr_write_mask = None;
+        }
+        slot
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn decode(&mut self, opcode: u32, pc: u64) -> Option<&bad64::Instruction> {
+        self.ensure_slot(opcode, pc).decoded.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn disasm(&mut self, opcode: u32, pc: u64) -> &str {
+        let slot = self.ensure_slot(opcode, pc);
+        slot.disasm.get_or_insert_with(|| match &slot.decoded {
+            Some(insn) => insn.to_string(),
+            None => format!(".word 0x{opcode:08x}"),
+        })
+    }
+
+    /// 格式化单条离线反汇编行（复用缓存的 `bad64` 反汇编结果）
+    pub(crate) fn format_instruction_with_options(
+        &mut self,
+        pc: u64,
+        opcode: u32,
+        reg_delta: Option<(u8, u64)>,
+        show_opcode: bool,
+    ) -> String {
+        let disasm = self.disasm(opcode, pc);
+        let op_part = if show_opcode {
+            format!(" [{opcode:08x}]")
+        } else {
+            String::new()
+        };
+        if let Some((reg_id, reg_val)) = reg_delta {
+            let reg_name = format_reg_name(reg_id);
+            let hint = format_ascii_hint(reg_val, 8).unwrap_or_default();
+            format!("0x{pc:016x}{op_part}: {disasm:<32} ; {reg_name} <- 0x{reg_val:016x}{hint}")
+        } else {
+            format!("0x{pc:016x}{op_part}: {disasm}")
+        }
+    }
+
+    /// 缓存计算通用寄存器写掩码（bit 0..=30 = X0..=X30），供 `analysis.rs` 的 `insn_writes_gpr` 热循环复用
+    #[inline]
+    pub(crate) fn gpr_write_mask_x0_30(&mut self, opcode: u32, pc: u64) -> u32 {
+        let slot = self.ensure_slot(opcode, pc);
+        if let Some(mask) = slot.gpr_write_mask {
+            return mask;
+        }
+        let mask = compute_cached_gpr_write_mask(slot.decoded.as_ref());
+        slot.gpr_write_mask = Some(mask);
+        mask
+    }
+}
+
+#[inline]
+fn cached_bad64_gpr_index(r: bad64::Reg) -> Option<u8> {
+    let name = r.name();
+    let bytes = name.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    match bytes[0] {
+        b'x' | b'X' | b'w' | b'W' => {
+            let num: u8 = name[1..].parse().ok()?;
+            (num < 31).then_some(num)
+        }
+        _ => None,
+    }
+}
+
+fn compute_cached_gpr_write_mask(decoded: Option<&bad64::Instruction>) -> u32 {
+    let Some(insn) = decoded else {
+        return 0x7FFF_FFFF;
+    };
+    let mnem = insn.op().mnem();
+    let ops = insn.operands();
+    if ops.is_empty() {
+        return 0;
+    }
+    let is_store_exclusive = mnem.starts_with("stxr")
+        || mnem.starts_with("stlxr")
+        || mnem.starts_with("stxp")
+        || mnem.starts_with("stlxp");
+    let is_plain_store = mnem.starts_with("st") && !is_store_exclusive;
+    let is_no_dest = matches!(
+        mnem,
+        "cmp"
+            | "cmn"
+            | "tst"
+            | "ccmp"
+            | "ccmn"
+            | "cbz"
+            | "cbnz"
+            | "tbz"
+            | "tbnz"
+            | "prfm"
+            | "b"
+            | "br"
+            | "blr"
+            | "ret"
+            | "bl"
+            | "braa"
+            | "brab"
+            | "braaz"
+            | "brabz"
+            | "blraa"
+            | "blrab"
+            | "blraaz"
+            | "blrabz"
+            | "retaa"
+            | "retab"
+    ) || mnem.starts_with("b.");
+
+    let mut mask = 0u32;
+    for o in ops {
+        match o {
+            bad64::Operand::MemPreIdx { reg: mr, .. }
+            | bad64::Operand::MemPostIdxImm { reg: mr, .. } => {
+                if let Some(r) = cached_bad64_gpr_index(*mr) {
+                    mask |= 1u32 << r;
+                }
+            }
+            bad64::Operand::MemPostIdxReg(regs) => {
+                if let Some(r) = cached_bad64_gpr_index(regs[0]) {
+                    mask |= 1u32 << r;
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_plain_store || is_no_dest {
+        return mask;
+    }
+    let is_lse_rmw = mnem.starts_with("swp")
+        || mnem.starts_with("ldadd")
+        || mnem.starts_with("ldclr")
+        || mnem.starts_with("ldeor")
+        || mnem.starts_with("ldset")
+        || mnem.starts_with("ldsmax")
+        || mnem.starts_with("ldsmin")
+        || mnem.starts_with("ldumax")
+        || mnem.starts_with("ldumin");
+    if is_lse_rmw {
+        if let Some(bad64::Operand::Reg { reg: r, .. }) = ops.get(1) {
+            if let Some(idx) = cached_bad64_gpr_index(*r) {
+                mask |= 1u32 << idx;
+            }
+        }
+        return mask;
+    }
+    let dest_count = if mnem.starts_with("ldp")
+        || mnem.starts_with("ldnp")
+        || mnem.starts_with("ldxp")
+        || mnem.starts_with("ldaxp")
+        || mnem.starts_with("casp")
+    {
+        2.min(ops.len())
+    } else {
+        1
+    };
+    for o in &ops[..dest_count] {
+        if let bad64::Operand::Reg { reg: r, .. } = o {
+            if let Some(idx) = cached_bad64_gpr_index(*r) {
+                mask |= 1u32 << idx;
+            }
+        }
+    }
+    mask
+}
+
+/// 离线零拷贝 Trace 读取器（同时透明支持 `.idx`/`.ext`、多线程目录与单文件压缩 `.rtrace` v1/v2 归档）
 pub struct TraceReader {
     idx_buf: TraceBuffer,
     idx_count: usize,
@@ -234,6 +473,9 @@ pub struct TraceReader {
     modules: Vec<TraceModuleInfo>,
 }
 
+const fn assert_reader_send_sync<T: Send + Sync>() {}
+const _: () = assert_reader_send_sync::<TraceReader>();
+
 fn map_file_or_empty(path: &Path) -> EmuResult<TraceBuffer> {
     let file = File::open(path)?;
     if file.metadata()?.len() == 0 {
@@ -244,9 +486,12 @@ fn map_file_or_empty(path: &Path) -> EmuResult<TraceBuffer> {
 }
 
 impl TraceReader {
-    /// 打开 `trace.idx`（及可选 `trace.ext`）或单文件压缩 `.rtrace` 归档（按 `RTRC` 魔数自动识别）
+    /// 打开 `trace.idx`（及可选 `trace.ext`）、多线程 Trace 目录或单文件压缩 `.rtrace` v1/v2 归档（按 `RTRC` 魔数自动识别）
     pub fn open(idx_path: impl AsRef<Path>, ext_path: Option<&Path>) -> EmuResult<Self> {
         let idx_path = idx_path.as_ref();
+        if idx_path.is_dir() {
+            return Self::open_with_tid(idx_path, ext_path, None);
+        }
         let (idx_buf, ext_buf, from_archive, archive_base_addr, archive_note, modules) =
             if TraceArchive::is_rtrace_file(idx_path) {
                 let (idx_bytes, ext_bytes_opt, info) = TraceArchive::load_buffers(idx_path)?;
@@ -286,6 +531,141 @@ impl TraceReader {
             archive_note,
             modules,
         ))
+    }
+
+    /// 打开多线程目录（含 `threads.json`）、`.rtrace` v2 多线程归档、`.rtrace` v1 归档或裸 `.idx` 文件中的指定线程
+    pub fn open_with_tid(
+        path: impl AsRef<Path>,
+        ext_path: Option<&Path>,
+        tid: Option<u64>,
+    ) -> EmuResult<Self> {
+        let path = path.as_ref();
+        if path.is_dir() {
+            let (_, discovered) = discover_thread_dir(path)?;
+            if discovered.is_empty() {
+                return Err(EmuError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("目录 {} 中未找到任何线程 Trace 文件", path.display()),
+                )));
+            }
+            let target = match tid {
+                None => &discovered[0],
+                Some(want) => discovered.iter().find(|d| d.tid == want).ok_or_else(|| {
+                    EmuError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("目录 {} 中未找到线程 tid={want}", path.display()),
+                    ))
+                })?,
+            };
+            let chosen_ext = ext_path.or(target.ext_path.as_deref());
+            return Self::open(&target.idx_path, chosen_ext);
+        }
+
+        if TraceArchive::is_rtrace_file(path) {
+            let (idx_bytes, ext_bytes_opt, info) = TraceArchive::load_thread_buffers(path, tid)?;
+            let ext_buf = if let Some(ep) = ext_path {
+                Some(map_file_or_empty(ep)?)
+            } else {
+                ext_bytes_opt.map(TraceBuffer::Owned)
+            };
+            let base_opt = (info.base_addr != 0).then_some(info.base_addr);
+            return Ok(Self::from_buffers(
+                TraceBuffer::Owned(idx_bytes),
+                ext_buf,
+                true,
+                base_opt,
+                info.note,
+                info.modules,
+            ));
+        }
+
+        if let Some(want) = tid {
+            if want != 0 {
+                return Err(EmuError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("单线程 .idx 文件仅包含主线程 tid=0，未找到 tid={want}"),
+                )));
+            }
+        }
+        Self::open(path, ext_path)
+    }
+
+    /// 列出多线程目录、`.rtrace` v2/v1 归档或单文件 `.idx` 中的全部可用线程列表
+    pub fn list_threads(path: impl AsRef<Path>) -> EmuResult<Vec<TraceThreadEntry>> {
+        let path = path.as_ref();
+        if path.is_dir() {
+            let (_, discovered) = discover_thread_dir(path)?;
+            let mut out = Vec::with_capacity(discovered.len());
+            for d in discovered {
+                let total_insns = match d.total_insns_hint {
+                    Some(v) => v,
+                    None => {
+                        let buf = map_file_or_empty(&d.idx_path)?;
+                        let slots = buf.len() / size_of::<TraceRecord>();
+                        let mut cnt = 0u64;
+                        for i in 0..slots {
+                            let rec = read_packed::<TraceRecord>(&buf, i);
+                            if rec.pc == 0 && rec.opcode == 0 {
+                                break;
+                            }
+                            cnt += 1;
+                        }
+                        cnt
+                    }
+                };
+                out.push(TraceThreadEntry {
+                    tid: d.tid,
+                    total_insns,
+                    has_ext: d.ext_path.is_some(),
+                    idx_path: Some(d.idx_path),
+                    ext_path: d.ext_path,
+                });
+            }
+            return Ok(out);
+        }
+
+        if TraceArchive::is_rtrace_file(path) {
+            let info = TraceArchive::inspect(path)?;
+            if info.is_multi_thread {
+                return Ok(info
+                    .threads
+                    .iter()
+                    .map(|t| TraceThreadEntry {
+                        tid: t.tid,
+                        total_insns: t.total_insns,
+                        has_ext: thread_entry_has_ext(t, info.has_ext, info.compressed),
+                        idx_path: None,
+                        ext_path: None,
+                    })
+                    .collect());
+            }
+            return Ok(vec![TraceThreadEntry {
+                tid: 0,
+                total_insns: info.idx_insns as u64,
+                has_ext: info.has_ext,
+                idx_path: None,
+                ext_path: None,
+            }]);
+        }
+
+        let buf = map_file_or_empty(path)?;
+        let slots = buf.len() / size_of::<TraceRecord>();
+        let mut cnt = 0u64;
+        for i in 0..slots {
+            let rec = read_packed::<TraceRecord>(&buf, i);
+            if rec.pc == 0 && rec.opcode == 0 {
+                break;
+            }
+            cnt += 1;
+        }
+        let ext_path = resolve_sibling_ext_path(path);
+        Ok(vec![TraceThreadEntry {
+            tid: 0,
+            total_insns: cnt,
+            has_ext: ext_path.is_some(),
+            idx_path: Some(path.to_path_buf()),
+            ext_path,
+        }])
     }
 
     /// 直接从内存 `TraceRecord` / `ExtRecord` 切片构造离线读取器（零临时文件，适用于 `InMemory` 单线程或每线程追踪）
@@ -829,17 +1209,93 @@ impl TraceReader {
         Self::decode_hle_slice(&exts)
     }
 
-    /// 获取指令 `idx` 关联的全部格式化扩展行（含 `[MEM R/W]` 与合并后的 `[HLE ...]`）
+    /// 获取指令记录 `rec` 产生的 NEON/SIMD (`Q0..=Q31`) 寄存器增量列表 `(reg_idx, value_u128)`
+    pub fn simd_deltas_for(&self, rec: &TraceRecord) -> Vec<(u8, u128)> {
+        if (rec._reserved[0] & 1) == 0 {
+            return Vec::new();
+        }
+        let seq = rec.seq_low32;
+        let mut out = Vec::new();
+        for ext in self.ext_for_seq(seq) {
+            if ext.kind == ExtKind::SimdRegDelta as u8 {
+                let lo = ext.addr;
+                let hi = ext.value;
+                let val = u128::from(lo) | (u128::from(hi) << 64);
+                out.push((ext.size_or_reg, val));
+            }
+        }
+        out
+    }
+
+    /// 获取指令记录 `rec` 产生的 `PSTATE.NZCV` 条件标志位增量值（高 4 位 `val & 0xF000_0000`）
+    pub fn nzcv_delta_for(&self, rec: &TraceRecord) -> Option<u32> {
+        if (rec._reserved[0] & 1) == 0 {
+            return None;
+        }
+        let seq = rec.seq_low32;
+        for ext in self.ext_for_seq(seq) {
+            if ext.kind == ExtKind::NzcvDelta as u8 {
+                return Some((ext.value & 0xF000_0000) as u32);
+            }
+        }
+        None
+    }
+
+    /// 获取指令 `idx` 关联的全部格式化扩展行（含 `[MEM R/W]`、`[SIMD]`、`[NZCV]` 与合并后的 `[HLE ...]`）
     pub fn mem_and_hle_lines_for(&self, idx: usize) -> Vec<String> {
         let mut lines: Vec<String> = self
             .mem_events_for(idx)
             .into_iter()
             .map(|e| format_ext_record(&e))
             .collect();
+        if let Some(rec) = self.get(idx) {
+            if (rec._reserved[0] & 1) != 0 {
+                for ext in self.ext_for_seq(rec.seq_low32) {
+                    if ext.kind == ExtKind::SimdRegDelta as u8
+                        || ext.kind == ExtKind::NzcvDelta as u8
+                    {
+                        lines.push(format_ext_record(&ext));
+                    }
+                }
+            }
+        }
         for h in self.hle_events_for(idx) {
             lines.push(h.format_line());
         }
         lines
+    }
+
+    /// 使用函数局部 `DecodedInsnCache` 离线反汇编并格式化 `[start, start + limit)` 区间（含 GPR/SIMD/NZCV/MEM/HLE 扩展行）
+    pub fn dump(&self, start: usize, limit: usize, show_opcode: bool) -> String {
+        use std::fmt::Write as _;
+        if start >= self.idx_count || limit == 0 {
+            return String::new();
+        }
+        let end = start.saturating_add(limit).min(self.idx_count);
+        let mut cache = DecodedInsnCache::new();
+        let mut out = String::with_capacity((end - start).min(4096) * 80);
+        for idx in start..end {
+            let Some(rec) = self.get(idx) else {
+                break;
+            };
+            let pc = rec.pc;
+            let op = rec.opcode;
+            let deltas = self.reg_deltas_for(idx);
+            let primary = deltas.first().copied();
+            let line = cache.format_instruction_with_options(pc, op, primary, show_opcode);
+            let _ = writeln!(out, "#{idx:06} {line}");
+            for &(reg_id, reg_val) in deltas.iter().skip(1) {
+                let name = format_reg_name(reg_id);
+                let hint = format_ascii_hint(reg_val, 8).unwrap_or_default();
+                let _ = writeln!(out, "    [REG] {name} <- 0x{reg_val:016x}{hint}");
+            }
+            if self.has_ext() {
+                for ext_line in self.mem_and_hle_lines_for(idx) {
+                    let _ = writeln!(out, "{ext_line}");
+                }
+            }
+        }
+        out
     }
 
     /// 搜索主索引寄存器值匹配的指令记录（原始未偏移接口，保留兼容性）
@@ -3804,4 +4260,34 @@ fn classify_byte_series(vals: &[u8]) -> BatchDiffByteClass {
         return BatchDiffByteClass::Enum(uniq);
     }
     BatchDiffByteClass::Dynamic
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decoded_insn_cache_hits_misses_and_smc_overwrite() {
+        let mut cache = DecodedInsnCache::new();
+        let pc = 0x40_1000u64;
+        // ADD x0, x1, x2 => 0x8B02_0020
+        let add_op = 0x8B02_0020u32;
+        assert!(cache.decode(add_op, pc).is_some());
+        let d1 = cache.disasm(add_op, pc).to_string();
+        assert!(d1.starts_with("add"), "unexpected disasm: {d1}");
+        // Repeated call hits cache
+        assert_eq!(cache.disasm(add_op, pc), d1);
+        assert_eq!(cache.gpr_write_mask_x0_30(add_op, pc), 1u32 << 0);
+
+        // Same PC with different opcode (SMC): cache must invalidate slot and decode new insn
+        // SUB x5, x6, x7 => 0xCB07_00C5
+        let sub_op = 0xCB07_00C5u32;
+        let d2 = cache.disasm(sub_op, pc).to_string();
+        assert!(d2.starts_with("sub"), "unexpected SMC disasm: {d2}");
+        assert_eq!(cache.gpr_write_mask_x0_30(sub_op, pc), 1u32 << 5);
+
+        let line = cache.format_instruction_with_options(pc, sub_op, Some((5, 0x1234)), true);
+        assert!(line.contains("[cb0700c5]"));
+        assert!(line.contains("X5 <- 0x0000000000001234"));
+    }
 }

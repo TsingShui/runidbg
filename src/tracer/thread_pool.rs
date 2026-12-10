@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{EmuError, EmuResult};
 use crate::tracer::analysis::{write_modules_sidecar, TraceModuleInfo};
-use crate::tracer::engine::{BinaryTracer, TraceSwitch};
+use crate::tracer::engine::{BinaryTracer, SharedCodeCacheHandle, TraceSwitch};
 use crate::tracer::reader::TraceReader;
 use crate::tracer::record::{TraceFilter, TraceLevel};
 
@@ -100,6 +100,8 @@ pub struct ThreadTracePool {
     modules: Vec<TraceModuleInfo>,
     hook_ranges: Vec<(u64, u64)>,
     record_entry_regs: bool,
+    trace_simd: bool,
+    shared_code_cache: SharedCodeCacheHandle,
     active_tid: u64,
     detached: bool,
     inactive: BTreeMap<u64, BinaryTracer>,
@@ -126,6 +128,8 @@ impl ThreadTracePool {
             modules,
             hook_ranges: Vec::new(),
             record_entry_regs: false,
+            trace_simd: false,
+            shared_code_cache: SharedCodeCacheHandle::new(),
             active_tid: initial_tid,
             detached: false,
             inactive: BTreeMap::new(),
@@ -152,6 +156,21 @@ impl ThreadTracePool {
     #[inline]
     pub fn level(&self) -> TraceLevel {
         self.level
+    }
+
+    /// 启用或关闭池内全部线程的 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 追踪
+    pub fn set_trace_simd(&mut self, active_tracer: &mut BinaryTracer, enable: bool) {
+        self.trace_simd = enable;
+        active_tracer.set_trace_simd(enable);
+        for tracer in self.inactive.values_mut() {
+            tracer.set_trace_simd(enable);
+        }
+    }
+
+    /// 查询当前池是否启用 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 追踪
+    #[inline]
+    pub fn trace_simd(&self) -> bool {
+        self.trace_simd
     }
 
     /// 返回目录模式下 `threads.json` 清单路径（内存模式返回 `None`）
@@ -208,9 +227,11 @@ impl ThreadTracePool {
         };
         *tracer.filter_mut() = self.filter.clone();
         tracer.set_switch(self.switch.clone());
+        tracer.set_shared_code_cache(self.shared_code_cache.clone());
         tracer.set_modules(self.modules.clone());
         tracer.set_hook_ranges(self.hook_ranges.clone());
         tracer.set_record_entry_regs(self.record_entry_regs);
+        tracer.set_trace_simd(self.trace_simd);
         Ok(tracer)
     }
 
@@ -224,12 +245,16 @@ impl ThreadTracePool {
             return Ok(());
         }
         self.record_entry_regs = active_tracer.record_entry_regs();
+        self.trace_simd = active_tracer.trace_simd();
         merge_module_list(&mut self.modules, active_tracer.modules());
 
-        let next_tracer = match self.inactive.remove(&target_tid) {
+        let mut next_tracer = match self.inactive.remove(&target_tid) {
             Some(existing) => existing,
             None => self.create_tracer_for_tid(target_tid)?,
         };
+        if next_tracer.trace_simd() != self.trace_simd {
+            next_tracer.set_trace_simd(self.trace_simd);
+        }
         let prev_tid = self.active_tid;
         let prev_tracer = std::mem::replace(active_tracer, next_tracer);
         self.inactive.insert(prev_tid, prev_tracer);
@@ -237,18 +262,16 @@ impl ThreadTracePool {
         Ok(())
     }
 
-    /// 将指令缓存失效传播至池内所有非活跃线程
+    /// O(1) 失效共享指令与基本块缓存（直接作用于池共享缓存，保留 `slab_reset_pending` 不变量）
+    #[inline]
     pub fn invalidate_all_insn_caches(&mut self) {
-        for tracer in self.inactive.values_mut() {
-            tracer.invalidate_insn_cache();
-        }
+        self.shared_code_cache.invalidate_all();
     }
 
-    /// 将区间自修改代码失效传播至池内所有非活跃线程
+    /// O(1) 按地址区间失效共享指令与基本块缓存（直接作用于池共享缓存，保留 `slab_reset_pending` 不变量）
+    #[inline]
     pub fn invalidate_all_insn_range(&mut self, addr: u64, size: usize) {
-        for tracer in self.inactive.values_mut() {
-            tracer.invalidate_insn_range(addr, size);
-        }
+        self.shared_code_cache.invalidate_range(addr, size);
     }
 
     /// 标记池内所有非活跃线程寄存器增量状态为脏
@@ -366,11 +389,14 @@ impl ThreadTracePool {
         if let Err(e) = active_tracer.finalize() {
             first_err.get_or_insert(e);
         }
+        active_tracer.detach_shared_code_cache();
         for tracer in self.inactive.values_mut() {
             if let Err(e) = tracer.finalize() {
                 first_err.get_or_insert(e);
             }
+            tracer.detach_shared_code_cache();
         }
+        self.shared_code_cache = SharedCodeCacheHandle::new();
         self.detached = true;
         let summaries = self.summaries(active_tracer);
         if let Some(dir) = self.mode.dir() {
@@ -385,7 +411,11 @@ impl ThreadTracePool {
     }
 
     /// 将全部线程（含当前活跃线程）的所有 `BinaryTracer` 移出为按 `tid` 有序的 `BTreeMap`
-    pub fn into_map(mut self, active_tracer: BinaryTracer) -> BTreeMap<u64, BinaryTracer> {
+    pub fn into_map(mut self, mut active_tracer: BinaryTracer) -> BTreeMap<u64, BinaryTracer> {
+        active_tracer.detach_shared_code_cache();
+        for tracer in self.inactive.values_mut() {
+            tracer.detach_shared_code_cache();
+        }
         self.inactive.insert(self.active_tid, active_tracer);
         self.inactive
     }
@@ -493,4 +523,97 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shared_code_cache_o1_invalidation_pending_block_and_detach() {
+        let (mut pool, mut active) = ThreadTracePool::new(
+            ThreadTraceMode::in_memory(64),
+            TraceLevel::Fast,
+            TraceFilter::new(),
+            TraceSwitch::new(true),
+            Vec::new(),
+            100,
+        )
+        .unwrap();
+
+        // Propagate trace_simd to active, inactive, and future threads
+        assert!(!pool.trace_simd());
+        pool.set_trace_simd(&mut active, true);
+        assert!(pool.trace_simd());
+        assert!(active.trace_simd());
+
+        pool.switch_active_tracer(&mut active, 200).unwrap();
+        assert!(active.trace_simd());
+        let t100 = pool.get_inactive(100).unwrap();
+        assert!(
+            active.code_cache_handle().ptr_eq(t100.code_cache_handle()),
+            "all tracers in pool must share the exact same SharedCodeCacheHandle"
+        );
+
+        // Pending fast block invariant: invalidating shared cache via pool must NOT clear slab while pending
+        active.test_set_pending_fast_block_for_slab(0x4000, &[0xD503_201F, 0xD65F_03C0]);
+        let (slab_len, reset_pending, pending_cnt) = active.test_cache_slab_state();
+        assert_eq!(slab_len, 2);
+        assert!(!reset_pending);
+        assert_eq!(pending_cnt, 1);
+
+        pool.invalidate_all_insn_range(0x4000, 4);
+        let (slab_len, reset_pending, pending_cnt) = active.test_cache_slab_state();
+        assert_eq!(slab_len, 2, "slab must stay intact while pending_fast_block is active");
+        assert!(reset_pending, "slab_reset_pending must be set");
+        assert_eq!(pending_cnt, 1);
+
+        // Clearing pending block completes the deferred slab reset
+        active.clear_pending_fast_block();
+        let (slab_len, reset_pending, pending_cnt) = active.test_cache_slab_state();
+        assert_eq!(slab_len, 0);
+        assert!(!reset_pending);
+        assert_eq!(pending_cnt, 0);
+
+        // Verify into_map detaches every tracer so no two owned tracers share an UnsafeCell
+        pool.switch_active_tracer(&mut active, 300).unwrap();
+        let map = pool.into_map(active);
+        assert_eq!(map.len(), 3);
+        let handles: Vec<_> = map.values().map(|t| t.code_cache_handle()).collect();
+        for i in 0..handles.len() {
+            for j in (i + 1)..handles.len() {
+                assert!(
+                    !handles[i].ptr_eq(handles[j]),
+                    "detached tracers from into_map must not share UnsafeCell code cache"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_finalize_all_detaches_shared_code_cache() {
+        let (mut pool, mut active) = ThreadTracePool::new(
+            ThreadTraceMode::in_memory(32),
+            TraceLevel::RegDelta,
+            TraceFilter::new(),
+            TraceSwitch::new(true),
+            Vec::new(),
+            10,
+        )
+        .unwrap();
+        pool.switch_active_tracer(&mut active, 20).unwrap();
+        assert!(
+            active
+                .code_cache_handle()
+                .ptr_eq(pool.get_inactive(10).unwrap().code_cache_handle())
+        );
+
+        let _ = pool.finalize_all(&mut active, &[]).unwrap();
+        assert!(
+            !active
+                .code_cache_handle()
+                .ptr_eq(pool.get_inactive(10).unwrap().code_cache_handle()),
+            "finalize_all must detach shared code cache on all tracers"
+        );
+    }
 }

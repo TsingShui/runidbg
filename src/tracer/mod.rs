@@ -17,8 +17,9 @@ pub use analysis::{
     StringSortBy, SymbolResolver, TraceModuleInfo, TraceStringHit,
 };
 pub use archive::{
-    TraceArchive, TraceArchiveInfo, TraceArchivePackOptions, TraceArchiveUnpackResult,
-    RTRACE_MAGIC, RTRACE_VERSION,
+    LoadedArchiveBuffers, TraceArchive, TraceArchiveInfo, TraceArchivePackOptions,
+    TraceArchiveSummary, TraceArchiveThreadEntry, TraceArchiveUnpackResult,
+    RTRACE_FLAG_MULTI_THREAD, RTRACE_MAGIC, RTRACE_VERSION, RTRACE_VERSION_MULTI,
 };
 pub use decompile::{
     load_elf_rodata_segments, resolve_elf_rodata_base, DecompileOptions, DecompileReport,
@@ -33,6 +34,7 @@ pub use reader::{
     batch_diff_traces, resolve_sibling_ext_path, BatchDiffByteClass, BatchDiffByteStat,
     BatchDiffOptions, BatchDiffReport, CallTreeNode, CryptoHitGroup, DiffTaintByteSpan,
     DiffTaintReport, MemPatternHit, TraceDiffEntry, TraceDiffSummary, TraceQueryHit, TraceReader,
+    TraceThreadEntry,
 };
 pub use record::{
     decode_instruction_with_options, decode_instruction_with_reg, format_ascii_hint, ExtKind,

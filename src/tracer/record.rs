@@ -32,6 +32,12 @@ pub enum ExtKind {
     /// 外部熵源/时钟源 HLE 事件（`rand`/`arc4random`/`lrand48`/`time`/`getrandom`/`gettimeofday`/`clock_gettime`）：
     /// `size_or_reg=subop`, `_pad[0]=len_u8`, `addr=dst_buf_or_0`, `value=ret_val_or_sec`, `pc=caller_pc`
     HleSource = 9,
+    /// NEON/SIMD 128-bit 向量寄存器增量事件（`Q0..=Q31`）：
+    /// `size_or_reg=0..=31`, `addr=lo_u64`, `value=hi_u64`, `pc=pc`
+    SimdRegDelta = 10,
+    /// ARM64 条件标志位 `NZCV` 增量事件：
+    /// `size_or_reg=0`, `addr=0`, `value=nzcv_u64 & 0xF000_0000`, `pc=pc`
+    NzcvDelta = 11,
 }
 
 impl ExtKind {
@@ -46,6 +52,8 @@ impl ExtKind {
             7 => Some(Self::HleFree),
             8 => Some(Self::HleMeta),
             9 => Some(Self::HleSource),
+            10 => Some(Self::SimdRegDelta),
+            11 => Some(Self::NzcvDelta),
             _ => None,
         }
     }
@@ -368,6 +376,17 @@ pub fn format_ext_record(ext: &ExtRecord) -> String {
             } else {
                 format!("    [HLE {tag}] ret=0x{value:016x}")
             }
+        }
+        Some(ExtKind::SimdRegDelta) => {
+            format!("    [SIMD] q{size_or_reg}=0x{value:016x}_{addr:016x}")
+        }
+        Some(ExtKind::NzcvDelta) => {
+            let val32 = (value & 0xF000_0000) as u32;
+            let n = if (val32 & (1 << 31)) != 0 { 'N' } else { '-' };
+            let z = if (val32 & (1 << 30)) != 0 { 'Z' } else { '-' };
+            let c = if (val32 & (1 << 29)) != 0 { 'C' } else { '-' };
+            let v = if (val32 & (1 << 28)) != 0 { 'V' } else { '-' };
+            format!("    [NZCV] 0x{val32:08x} ({n}{z}{c}{v})")
         }
         None => format!("    [EXT?] kind={} val=0x{value:016x}", ext.kind),
     }
