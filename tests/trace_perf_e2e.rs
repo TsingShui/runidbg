@@ -398,6 +398,7 @@ fn run_zstd_case(
 }
 
 #[test]
+#[ignore = "heavy perf benchmark; run with cargo test -- --ignored"]
 fn workload_a_zstd_compress_decompress_trace_perf() {
     if !Path::new("samples/libzstd-jni-1.5.7-28.so").exists() {
         return;
@@ -573,6 +574,7 @@ fn run_mmkv_case(case_name: &'static str, level: TraceLevel, rounds: usize) -> B
 }
 
 #[test]
+#[ignore = "heavy perf benchmark; run with cargo test -- --ignored"]
 fn workload_b1_mmkv_aes_cfb_trace_perf() {
     if !Path::new("samples/libmmkv.so").exists() {
         return;
@@ -774,6 +776,7 @@ fn run_metasec_case(
 }
 
 #[test]
+#[ignore = "heavy perf benchmark; run with cargo test -- --ignored"]
 fn workload_b2_metasec_obfuscated_sign_trace_perf() {
     if !Path::new("samples/metasec/libmetasec_ov.so").exists() {
         return;

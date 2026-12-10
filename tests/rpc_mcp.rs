@@ -1231,3 +1231,171 @@ fn test_mcp_tt_trace_slice_threads_and_run_threads() {
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn test_mcp_emu_trace_call_per_thread_dir_and_simd() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut server = McpServer::new(&root, None).expect("McpServer::new");
+
+    let created = mcp_call(&mut server, 1, "emu_create", json!({}));
+    let emu_id = created["emuId"].as_u64().expect("emuId");
+
+    let loaded = mcp_call(
+        &mut server,
+        2,
+        "emu_load",
+        json!({ "emuId": emu_id, "path": "samples/libstatic-webp.so" }),
+    );
+    let mod_id = loaded["modId"].as_u64().expect("modId");
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "runidbg_mcp_trace_call_pt_simd_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create temp work_dir");
+    let trace_dir = work_dir.join("pt_simd_trace");
+    let trace_dir_str = trace_dir.to_string_lossy().into_owned();
+
+    // Patch WebPGetDecoderVersion via JS Emu.asm with NEON + flag-setting instructions:
+    //   movi v0.16b, #0x42
+    //   movi v1.16b, #0x11
+    //   eor v2.16b, v0.16b, v1.16b   ; 0x42 ^ 0x11 = 0x53 in every byte of Q2
+    //   subs x1, x0, x0              ; Z=1, C=1
+    //   mov x0, #0x1337
+    //   ret
+    let _ = mcp_call(
+        &mut server,
+        3,
+        "emu_eval_js",
+        json!({
+            "code": format!(
+                "(() => {{ \
+                    const e = __mcp.emus[{emu_id}]; \
+                    const addr = __mcp.mods[{mod_id}].mod.symbol('WebPGetDecoderVersion'); \
+                    const bytes = Emu.asm([ \
+                        'movi v0.16b, #0x42', \
+                        'movi v1.16b, #0x11', \
+                        'eor v2.16b, v0.16b, v1.16b', \
+                        'subs x1, x0, x0', \
+                        'mov x0, #0x1337', \
+                        'ret', \
+                    ].join('\\n'), addr); \
+                    e.mem.patch(addr, bytes); \
+                    return addr; \
+                }})()"
+            )
+        }),
+    );
+
+    // 1. MCP emu_trace_call with perThread: true + dir + traceSimd: true
+    let traced = mcp_call(
+        &mut server,
+        4,
+        "emu_trace_call",
+        json!({
+            "emuId": emu_id,
+            "modId": mod_id,
+            "target": "WebPGetDecoderVersion",
+            "level": "full",
+            "perThread": true,
+            "dir": trace_dir_str,
+            "traceSimd": true
+        }),
+    );
+    assert_eq!(traced["retval"], json!(0x1337));
+    assert_eq!(traced["trace"]["perThread"], json!(true));
+    assert!(traced["trace"]["records"].as_u64().unwrap() >= 6);
+    assert!(traced["trace"]["extRecords"].as_u64().unwrap() >= 4);
+    let traced_threads = traced["trace"]["threads"].as_array().expect("trace.threads");
+    assert_eq!(traced_threads.len(), 1);
+    let main_tid = traced_threads[0]["tid"].as_u64().expect("main tid");
+
+    // 2. Verify on-disk per-thread files (threads.json + tid_<tid>.idx/.ext)
+    assert!(trace_dir.join("threads.json").is_file());
+    assert!(trace_dir.join(format!("tid_{main_tid}.idx")).is_file());
+    assert!(trace_dir.join(format!("tid_{main_tid}.ext")).is_file());
+
+    // 3. Verify trace_threads MCP tool discovers the per-thread directory
+    let listed = mcp_call(
+        &mut server,
+        5,
+        "trace_threads",
+        json!({ "path": trace_dir_str }),
+    );
+    assert_eq!(listed["count"], json!(1));
+    assert_eq!(listed["threads"][0]["tid"], json!(main_tid));
+    assert_eq!(listed["threads"][0]["hasExt"], json!(true));
+
+    // 4. Verify trace_inspect MCP tool surfaces SIMD & NZCV lines and structured fields
+    let inspected = mcp_call(
+        &mut server,
+        6,
+        "trace_inspect",
+        json!({
+            "idxPath": trace_dir_str,
+            "tid": main_tid,
+            "action": "dump",
+            "limit": 20
+        }),
+    );
+    assert!(inspected["returned"].as_u64().unwrap() >= 6);
+    let lines = inspected["lines"].as_array().expect("lines array");
+    assert!(
+        lines.iter().any(|l| l.as_str().unwrap_or("").contains("[SIMD]")),
+        "expected [SIMD] line in dump: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.as_str().unwrap_or("").contains("[NZCV]")),
+        "expected [NZCV] line in dump: {lines:?}"
+    );
+    let simd_deltas = inspected["simdDeltas"].as_array().expect("simdDeltas");
+    assert!(
+        simd_deltas.iter().any(|d| d["regId"] == json!(2)
+            && d["reg"] == json!("q2")
+            && d["valueHex"] == json!("0x5353535353535353_5353535353535353")),
+        "expected Q2=0x53..53 in simdDeltas, got: {simd_deltas:?}"
+    );
+    let nzcv = inspected["nzcv"].as_array().expect("nzcv");
+    assert!(
+        nzcv.iter().any(|n| n["nzcv"] == json!(0x6000_0000u64) && n["flags"] == json!("-ZC-")),
+        "expected NZCV -ZC- in nzcv, got: {nzcv:?}"
+    );
+
+    // 5. Cross-check via QuickJS Trace.listThreads + Trace.open(dir, { tid })
+    let js_check = mcp_call(
+        &mut server,
+        7,
+        "emu_eval_js",
+        json!({
+            "code": format!(
+                "(() => {{ \
+                    const dir = {dir_json}; \
+                    const list = Trace.listThreads(dir); \
+                    const r = Trace.open(dir, {{ tid: list[0].tid }}); \
+                    let q2Hex = null; \
+                    let sawZc = false; \
+                    for (let i = 0; i < r.totalInsns; i++) {{ \
+                        for (const s of r.simdDeltas(i)) {{ \
+                            if (s.reg === 2) q2Hex = s.hex128; \
+                        }} \
+                        const nz = r.nzcvDelta(i); \
+                        if (nz && nz.z && nz.c) sawZc = true; \
+                    }} \
+                    r.close(); \
+                    return {{ count: list.length, tid: list[0].tid, q2Hex, sawZc }}; \
+                }})()",
+                dir_json = serde_json::to_string(&trace_dir_str).unwrap()
+            )
+        }),
+    );
+    assert_eq!(js_check["result"]["count"], json!(1));
+    assert_eq!(js_check["result"]["tid"], json!(main_tid));
+    assert_eq!(
+        js_check["result"]["q2Hex"],
+        json!("0x53535353535353535353535353535353")
+    );
+    assert_eq!(js_check["result"]["sawZc"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

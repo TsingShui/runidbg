@@ -749,6 +749,7 @@ fn hash_core_regs(emu: &AndroidEmulator) -> (u64, u64, u64, u64) {
 // ============================================================================
 
 #[test]
+#[ignore = "heavy perf benchmark; run with cargo test -- --ignored"]
 fn l2a_fast_benchmarks_and_hash_parity() {
     if Path::new("samples/libzstd-jni-1.5.7-28.so").exists() {
         #[cfg(not(debug_assertions))]
@@ -1668,6 +1669,7 @@ fn l2b_per_thread_independent_tracers_in_memory_and_directory() {
 // ============================================================================
 
 #[test]
+#[ignore = "heavy perf benchmark; run with cargo test -- --ignored"]
 fn l2c_ttd_zstd_record_seek_and_slice_benchmark() {
     let so_path = Path::new("samples/libzstd-jni-1.5.7-28.so");
     if !so_path.exists() {
