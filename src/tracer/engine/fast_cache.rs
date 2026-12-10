@@ -1,7 +1,7 @@
 use std::cell::UnsafeCell;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use crate::tracer::record::{TraceFilter, TraceRecord, TraceStats};
 
@@ -262,41 +262,33 @@ impl SharedCodeCache {
     }
 }
 
-/// 零锁、零热路径原子开销的共享指令缓存句柄。
+/// 零锁、零热路径原子开销的单线程共享指令缓存句柄（严格 `!Send + !Sync`）。
 ///
 /// 安全性不变量：
-/// - 共享同一 `SharedCodeCacheHandle` 的全部 `BinaryTracer` 均隶属于单个单线程 `AndroidEmulator` /
-///   `ThreadTracePool`，在执行回调及管理调用中严格顺序访问；
-/// - 任何从 `ThreadTracePool` 卸载或拆出独立所有权的 `BinaryTracer`（如 `finalize_all` / `into_map`）
-///   都会调用 `BinaryTracer::detach_shared_code_cache()` 替换为全新私有的空 `SharedCodeCacheHandle`，
-///   确保绝不会有两个独立拥有的 `BinaryTracer` 在不同线程间共享同一 `UnsafeCell`。
+/// - 底层采用 `Rc<UnsafeCell<SharedCodeCache>>`，编译期强制不可跨线程发送或共享；
+/// - 所有 `get()` / `get_mut()` 调用均为短生命周期、互不重叠的单线程顺序借用；
+/// - `ThreadTracePool` 在 `finalize_all` / `into_map` / `Drop` 时调用 `detach_shared_code_cache()` 脱离共享句柄。
 #[derive(Clone)]
 pub(crate) struct SharedCodeCacheHandle {
-    inner: Arc<UnsafeCell<SharedCodeCache>>,
+    inner: Rc<UnsafeCell<SharedCodeCache>>,
 }
 
-// SAFETY: 见上方安全性不变量说明。
-unsafe impl Send for SharedCodeCacheHandle {}
-// SAFETY: 见上方安全性不变量说明。
-unsafe impl Sync for SharedCodeCacheHandle {}
-
 impl SharedCodeCacheHandle {
-    #[allow(clippy::arc_with_non_send_sync)]
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(UnsafeCell::new(SharedCodeCache::new())),
+            inner: Rc::new(UnsafeCell::new(SharedCodeCache::new())),
         }
     }
 
     #[inline(always)]
-    pub(crate) fn get(&self) -> &SharedCodeCache {
-        // SAFETY: 同一句柄下的所有访问均单线程顺序执行，且 `&self` 仅提供只读视图。
+    pub(super) fn get(&self) -> &SharedCodeCache {
+        // SAFETY: `SharedCodeCacheHandle` 为 `!Send + !Sync`，且所有调用方仅在短作用域内顺序借用，不与 `get_mut()` 重叠。
         unsafe { &*self.inner.get() }
     }
 
     #[inline(always)]
-    pub(crate) fn get_mut(&mut self) -> &mut SharedCodeCache {
-        // SAFETY: 同一句柄下的所有访问均单线程顺序执行，`&mut self` 保证当前独占可变访问。
+    pub(super) fn get_mut(&mut self) -> &mut SharedCodeCache {
+        // SAFETY: `SharedCodeCacheHandle` 为 `!Send + !Sync`，且所有调用方仅在短作用域内独占可变借用，不与其他借用重叠。
         unsafe { &mut *self.inner.get() }
     }
 
@@ -324,7 +316,7 @@ impl SharedCodeCacheHandle {
 
     #[cfg(test)]
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
+        Rc::ptr_eq(&self.inner, &other.inner)
     }
 }
 

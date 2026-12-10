@@ -600,7 +600,8 @@ pub(crate) fn decode_arm64_write_masks(opcode: u32, pc: u64) -> (u32, u32, bool)
         | Op::NGCS
         | Op::ANDS
         | Op::ORRS
-        | Op::BICS => {
+        | Op::BICS
+        | Op::FJCVTZS => {
             if let Some(op0) = ops.first() {
                 (operand_gpr_bit(op0), 0, true)
             } else {
@@ -711,7 +712,6 @@ pub(crate) fn decode_arm64_write_masks(opcode: u32, pc: u64) -> (u32, u32, bool)
         | Op::FCVTNU
         | Op::FCVTPS
         | Op::FCVTPU
-        | Op::FJCVTZS
         | Op::SCVTF
         | Op::UCVTF
         | Op::UMOV

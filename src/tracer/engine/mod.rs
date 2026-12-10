@@ -5,19 +5,14 @@ mod sink_switch;
 mod tracer;
 
 pub use hooks::{attach_code_hook, attach_mem_trace_hook};
-#[allow(unused_imports)]
 pub(crate) use hooks::{
-    attach_block_hook_range_raw, attach_code_hook_range_raw, attach_code_hook_with_active,
-    attach_mem_trace_hook_with_active, merge_allow_ranges_for_unicorn,
-    widen_ranges_to_page_start_for_block_hook,
+    attach_block_hook_range_raw, attach_code_hook_range_raw, attach_mem_trace_hook_with_active,
+    merge_allow_ranges_for_unicorn, widen_ranges_to_page_start_for_block_hook,
 };
 pub use sink_switch::TraceSwitch;
 pub use tracer::BinaryTracer;
 
-#[allow(unused_imports)]
-pub(crate) use arm64_write_mask::decode_arm64_write_masks;
-#[allow(unused_imports)]
-pub(crate) use fast_cache::{SharedCodeCache, SharedCodeCacheHandle};
+pub(crate) use fast_cache::SharedCodeCacheHandle;
 
 /// 单次 HLE `memcpy`/`memmove`/`memset` 拆分为 `ExtKind::MemWrite` 载荷记录的最大字节数（4 KiB = 最多 512 条 ExtRecord），
 /// 完整覆盖字符串/密钥/结构体/协议载荷，同时防止超大 `memset`/`memcpy` 冲爆 `.ext` 缓冲。
@@ -26,12 +21,13 @@ pub const MAX_HLE_MEM_WRITE_PAYLOAD_BYTES: usize = 4096;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::arm64_write_mask::decode_arm64_write_masks;
     use super::fast_cache::FULL_REG_MASK;
-    use crate::tracer::record::{ExtKind, TraceLevel};
-    use unicorn_engine::Unicorn;
+    use super::*;
     use crate::tracer::reader::TraceReader;
+    use crate::tracer::record::{ExtKind, TraceLevel};
     use unicorn_engine::unicorn_const::{Arch, Mode, Prot};
+    use unicorn_engine::Unicorn;
 
     #[test]
     fn test_decode_arm64_write_masks_simd_and_nzcv() {
@@ -83,6 +79,8 @@ mod tests {
         assert_eq!(decode_arm64_write_masks(0x1E61_2000, pc), (0, 0, true));
         // CFINV => 0xD500_401F
         assert_eq!(decode_arm64_write_masks(0xD500_401F, pc), (0, 0, true));
+        // FJCVTZS w0, d1 => 0x1E7E_0020 (writes W0 + NZCV)
+        assert_eq!(decode_arm64_write_masks(0x1E7E_0020, pc), (1 << 0, 0, true));
         // MSR NZCV, x0 => 0xD51B_4200
         assert_eq!(
             decode_arm64_write_masks(0xD51B_4200, pc),
@@ -191,6 +189,71 @@ mod tests {
         assert!(
             dump.contains("[NZCV] 0x60000000 (-ZC-)"),
             "dump missing NZCV line:\n{dump}"
+        );
+    }
+
+    #[test]
+    fn test_finalize_preserves_fast_slab_across_filter_generation_change() {
+        let mut tracer = BinaryTracer::new_in_memory_with_level(32, TraceLevel::Fast);
+        tracer.set_active(true);
+        tracer.test_set_pending_fast_block_for_slab(0x4000, &[0xD503_201F, 0xD65F_03C0]);
+        // Mutating TraceFilter bumps generation() after block was queued in fast_opcode_slab
+        tracer.filter_mut().allow_range(0x4000, 0x4008);
+
+        // finalize() passes handle=null to commit_fast_range; slab must NOT be cleared before reading!
+        tracer.finalize().unwrap();
+        assert_eq!(tracer.records().len(), 2);
+        let pc0 = tracer.records()[0].pc;
+        let op0 = tracer.records()[0].opcode;
+        let pc1 = tracer.records()[1].pc;
+        let op1 = tracer.records()[1].opcode;
+        assert_eq!((pc0, op0), (0x4000, 0xD503_201F));
+        assert_eq!((pc1, op1), (0x4004, 0xD65F_03C0));
+        // Deferred slab reset must have completed after commit
+        assert_eq!(tracer.test_cache_slab_state(), (0, false, 0));
+    }
+
+    #[test]
+    fn test_set_level_resets_initialized_and_simd_baseline() {
+        let code_base = 0x20_0000u64;
+        let code_words: [u32; 5] = [
+            0x4F02_E440, // 0: movi v0.16b, #0x42
+            0xD280_0020, // 1: movz x0, #1
+            0x4F02_E461, // 2: movi v1.16b, #0x43 (executed during Fast)
+            0xD280_0040, // 3: movz x0, #2       (executed during Fast)
+            0xD503_201F, // 4: nop               (executed after switching back to RegDelta)
+        ];
+        let mut code_bytes = Vec::with_capacity(code_words.len() * 4);
+        for w in code_words {
+            code_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let mut tracer = BinaryTracer::new_in_memory_with_level(64, TraceLevel::RegDelta);
+        tracer.set_trace_simd(true);
+        let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::ARM, tracer).unwrap();
+        uc.mem_map(code_base, 0x1000, Prot::ALL).unwrap();
+        uc.mem_write(code_base, &code_bytes).unwrap();
+        attach_code_hook(&mut uc, code_base, code_base + 20 - 1, |t| t).unwrap();
+
+        // Execute insns 0..2 in RegDelta
+        uc.emu_start(code_base, code_base + 8, 0, 0).unwrap();
+        // Switch RegDelta -> Fast, execute insns 2..4 (modifies V1 and X0)
+        uc.get_data_mut().set_level(TraceLevel::Fast);
+        uc.emu_start(code_base + 8, code_base + 16, 0, 0).unwrap();
+        // Switch Fast -> RegDelta, execute insn 4 (nop): must NOT emit stale X0 or V1 deltas!
+        uc.get_data_mut().set_level(TraceLevel::RegDelta);
+        uc.emu_start(code_base + 16, code_base + 20, 0, 0).unwrap();
+
+        let t = uc.get_data();
+        assert_eq!(t.records().len(), 5);
+        let r4 = t.records()[4];
+        let r4_diff = r4.reg_diff_mask;
+        assert_eq!(r4_diff, 0, "switching RegDelta -> Fast -> RegDelta must not emit stale GPR delta");
+        let reader = TraceReader::from_records(t.records(), Some(t.ext_records()), Vec::new());
+        let r3 = reader.get(3).unwrap();
+        assert!(
+            reader.simd_deltas_for(&r3).is_empty(),
+            "switching RegDelta -> Fast -> RegDelta must not emit stale SIMD delta onto Fast instruction"
         );
     }
 }

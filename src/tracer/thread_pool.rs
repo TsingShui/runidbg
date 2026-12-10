@@ -109,7 +109,7 @@ pub struct ThreadTracePool {
 
 impl ThreadTracePool {
     /// 创建每线程 Trace 池并构建初始线程 (`initial_tid`) 的首个 `BinaryTracer`
-    pub fn new(
+    pub(crate) fn new(
         mode: ThreadTraceMode,
         level: TraceLevel,
         filter: TraceFilter,
@@ -227,16 +227,16 @@ impl ThreadTracePool {
         };
         *tracer.filter_mut() = self.filter.clone();
         tracer.set_switch(self.switch.clone());
-        tracer.set_shared_code_cache(self.shared_code_cache.clone());
         tracer.set_modules(self.modules.clone());
         tracer.set_hook_ranges(self.hook_ranges.clone());
+        tracer.set_shared_code_cache(self.shared_code_cache.clone());
         tracer.set_record_entry_regs(self.record_entry_regs);
         tracer.set_trace_simd(self.trace_simd);
         Ok(tracer)
     }
 
     /// 上下文切换时将 `EmuState.tracer` 与 `target_tid` 对应的 `BinaryTracer` 执行 O(1) 交换
-    pub fn switch_active_tracer(
+    pub(crate) fn switch_active_tracer(
         &mut self,
         active_tracer: &mut BinaryTracer,
         target_tid: u64,
@@ -413,11 +413,12 @@ impl ThreadTracePool {
     /// 将全部线程（含当前活跃线程）的所有 `BinaryTracer` 移出为按 `tid` 有序的 `BTreeMap`
     pub fn into_map(mut self, mut active_tracer: BinaryTracer) -> BTreeMap<u64, BinaryTracer> {
         active_tracer.detach_shared_code_cache();
-        for tracer in self.inactive.values_mut() {
+        let mut map = std::mem::take(&mut self.inactive);
+        for tracer in map.values_mut() {
             tracer.detach_shared_code_cache();
         }
-        self.inactive.insert(self.active_tid, active_tracer);
-        self.inactive
+        map.insert(self.active_tid, active_tracer);
+        map
     }
 
     /// 直接打开指定线程 `tid` 的 `TraceReader`（同时支持 `InMemory` 零临时文件读取与 `Directory` 磁盘读取）
@@ -494,6 +495,14 @@ impl ThreadTracePool {
         let manifest_path = dir.join("threads.json");
         std::fs::write(manifest_path, json)?;
         Ok(())
+    }
+}
+
+impl Drop for ThreadTracePool {
+    fn drop(&mut self) {
+        for tracer in self.inactive.values_mut() {
+            tracer.detach_shared_code_cache();
+        }
     }
 }
 
@@ -615,5 +624,41 @@ mod tests {
                 .ptr_eq(pool.get_inactive(10).unwrap().code_cache_handle()),
             "finalize_all must detach shared code cache on all tracers"
         );
+    }
+
+    #[test]
+    fn test_drop_pool_and_deferred_slab_reset_invariants() {
+        // TraceReader remains Send + Sync
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TraceReader>();
+
+        let (mut pool, mut active) = ThreadTracePool::new(
+            ThreadTraceMode::in_memory(64),
+            TraceLevel::Fast,
+            TraceFilter::new(),
+            TraceSwitch::new(true),
+            Vec::new(),
+            1,
+        )
+        .unwrap();
+
+        // Thread 1 holds a pending fast block; switch to thread 2 which also holds a pending fast block
+        active.test_set_pending_fast_block_for_slab(0x4000, &[0xD503_201F, 0xD65F_03C0]);
+        pool.switch_active_tracer(&mut active, 2).unwrap();
+        active.test_set_pending_fast_block_for_slab(0x5000, &[0xD503_201F]);
+        assert_eq!(active.test_cache_slab_state(), (3, false, 2));
+
+        // Invalidate shared cache -> deferred reset while pending_block_count == 2
+        pool.invalidate_all_insn_range(0x4000, 4);
+        assert_eq!(active.test_cache_slab_state(), (3, true, 2));
+
+        // Thread 2 calls set_level(RegDelta) -> must NOT clear slab_reset_pending while thread 1 still pending
+        active.set_level(TraceLevel::RegDelta);
+        assert_eq!(active.test_cache_slab_state(), (3, true, 1));
+
+        // Dropping the pool detaches inactive thread 1, decrementing pending_block_count to 0
+        // and completing the deferred slab reset on the shared cache!
+        drop(pool);
+        assert_eq!(active.test_cache_slab_state(), (0, false, 0));
     }
 }

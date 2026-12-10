@@ -958,6 +958,11 @@ impl TraceArchive {
         let (hdr, meta, threads, _) = read_and_validate_header_meta_toc(&mut reader, file_len)?;
 
         if hdr.version == RTRACE_VERSION_MULTI {
+            if stem_override.is_some() {
+                return Err(invalid_data(
+                    ".rtrace v2 多线程归档解包固定输出 threads.json 与 tid_<tid>.idx/.ext，不支持指定 stem_override",
+                ));
+            }
             let compressed = (hdr.flags & RTRACE_FLAG_DEFLATE) != 0;
             let has_ext = (hdr.flags & RTRACE_FLAG_HAS_EXT) != 0;
 
@@ -1615,6 +1620,18 @@ fn read_and_validate_header_meta_toc<R: Read>(
                 ".rtrace v2 线程 tid={tid} ext_raw_len ({t_ext_raw}) 未对齐 ExtRecord"
             )));
         }
+        let expected_insns = t_idx_raw / (size_of::<TraceRecord>() as u64);
+        if t_total_insns != expected_insns {
+            return Err(invalid_data(format!(
+                ".rtrace v2 线程 tid={tid} total_insns ({t_total_insns}) 与 idx_raw_len 计算值 ({expected_insns}) 不一致"
+            )));
+        }
+        let expected_ext = t_ext_raw / (size_of::<ExtRecord>() as u64);
+        if t_ext_records != expected_ext {
+            return Err(invalid_data(format!(
+                ".rtrace v2 线程 tid={tid} ext_records ({t_ext_records}) 与 ext_raw_len 计算值 ({expected_ext}) 不一致"
+            )));
+        }
         if !has_ext && (t_ext_raw != 0 || t_ext_comp != 0 || t_ext_crc != 0 || t_ext_records != 0)
         {
             return Err(invalid_data(format!(
@@ -1624,6 +1641,11 @@ fn read_and_validate_header_meta_toc<R: Read>(
         if !compressed && (t_idx_comp != t_idx_raw || t_ext_comp != t_ext_raw) {
             return Err(invalid_data(format!(
                 ".rtrace v2 未压缩模式下线程 tid={tid} 的 comp_len 必须等于 raw_len"
+            )));
+        }
+        if compressed && (t_idx_comp == 0 || (t_ext_raw > 0 && t_ext_comp == 0)) {
+            return Err(invalid_data(format!(
+                ".rtrace v2 压缩模式下线程 tid={tid} 的有效流 comp_len 不能为 0"
             )));
         }
 
@@ -1821,11 +1843,16 @@ pub(crate) fn discover_thread_dir(
             } else {
                 None
             };
+            let insns_hint = if entry.recorded_insns > 0 {
+                entry.recorded_insns
+            } else {
+                entry.total_insns
+            };
             out.push(DiscoveredThreadFile {
                 tid: entry.tid,
                 idx_path,
                 ext_path,
-                total_insns_hint: Some(entry.recorded_insns.max(entry.total_insns)),
+                total_insns_hint: Some(insns_hint),
             });
         }
         out.sort_unstable_by_key(|d| d.tid);
@@ -1903,6 +1930,7 @@ struct ParsedManifestThread {
 fn parse_threads_manifest_json(
     text: &str,
 ) -> EmuResult<(Option<String>, Vec<ParsedManifestThread>)> {
+    const MAX_JSON_DEPTH: usize = 64;
     let bytes = text.as_bytes();
     let mut pos = 0usize;
 
@@ -1912,7 +1940,20 @@ fn parse_threads_manifest_json(
         }
     }
 
-    fn parse_str(b: &[u8], pos: &mut usize) -> EmuResult<String> {
+    fn parse_hex4(b: &[u8], pos: &mut usize) -> EmuResult<u32> {
+        if *pos + 4 > b.len() {
+            return Err(invalid_data("threads.json 解析失败：无效 \\u 转义"));
+        }
+        let hex = std::str::from_utf8(&b[*pos..*pos + 4])
+            .map_err(|_| invalid_data("threads.json 无效 UTF-8"))?;
+        let code = u32::from_str_radix(hex, 16)
+            .map_err(|_| invalid_data("threads.json 无效 \\u 十六进制"))?;
+        *pos += 4;
+        Ok(code)
+    }
+
+    fn parse_str(text: &str, pos: &mut usize) -> EmuResult<String> {
+        let b = text.as_bytes();
         skip_ws(b, pos);
         if *pos >= b.len() || b[*pos] != b'"' {
             return Err(invalid_data("threads.json 解析失败：期望字符串"));
@@ -1940,15 +1981,33 @@ fn parse_threads_manifest_json(
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            if *pos + 4 > b.len() {
-                                return Err(invalid_data("threads.json 解析失败：无效 \\u 转义"));
-                            }
-                            let hex = std::str::from_utf8(&b[*pos..*pos + 4])
-                                .map_err(|_| invalid_data("threads.json 无效 UTF-8"))?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| invalid_data("threads.json 无效 \\u 十六进制"))?;
-                            *pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
+                            let code = parse_hex4(b, pos)?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if *pos + 6 > b.len() || b[*pos] != b'\\' || b[*pos + 1] != b'u' {
+                                    return Err(invalid_data(
+                                        "threads.json 解析失败：孤立 UTF-16 高代理项",
+                                    ));
+                                }
+                                *pos += 2;
+                                let low = parse_hex4(b, pos)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(invalid_data(
+                                        "threads.json 解析失败：无效 UTF-16 低代理项",
+                                    ));
+                                }
+                                let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                let ch = char::from_u32(combined).ok_or_else(|| {
+                                    invalid_data("threads.json 解析失败：无效 Unicode 代理对")
+                                })?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(invalid_data(
+                                    "threads.json 解析失败：孤立 UTF-16 低代理项",
+                                ));
+                            } else {
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    invalid_data("threads.json 解析失败：无效 \\u 码点")
+                                })?;
                                 out.push(ch);
                             }
                         }
@@ -1956,14 +2015,15 @@ fn parse_threads_manifest_json(
                     }
                 }
                 other => {
-                    // 保留多字节 UTF-8 字符
+                    // 保留多字节 UTF-8 字符（直接切片 &text[start..]，O(1)）
                     if other < 0x80 {
                         out.push(other as char);
                     } else {
                         let start = *pos - 1;
-                        let s = std::str::from_utf8(&b[start..])
-                            .map_err(|_| invalid_data("threads.json 非法 UTF-8"))?;
-                        let ch = s.chars().next().ok_or_else(|| invalid_data("threads.json 非法 UTF-8"))?;
+                        let ch = text
+                            .get(start..)
+                            .and_then(|s| s.chars().next())
+                            .ok_or_else(|| invalid_data("threads.json 非法 UTF-8"))?;
                         out.push(ch);
                         *pos = start + ch.len_utf8();
                     }
@@ -1988,24 +2048,29 @@ fn parse_threads_manifest_json(
             .map_err(|_| invalid_data(format!("threads.json 无效整数: {s}")))
     }
 
-    fn parse_opt_str(b: &[u8], pos: &mut usize) -> EmuResult<Option<String>> {
+    fn parse_opt_str(text: &str, pos: &mut usize) -> EmuResult<Option<String>> {
+        let b = text.as_bytes();
         skip_ws(b, pos);
         if b[*pos..].starts_with(b"null") {
             *pos += 4;
             Ok(None)
         } else {
-            Ok(Some(parse_str(b, pos)?))
+            Ok(Some(parse_str(text, pos)?))
         }
     }
 
-    fn skip_json_value(b: &[u8], pos: &mut usize) -> EmuResult<()> {
+    fn skip_json_value(text: &str, pos: &mut usize, depth: usize) -> EmuResult<()> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(invalid_data("threads.json 嵌套深度超出安全上限"));
+        }
+        let b = text.as_bytes();
         skip_ws(b, pos);
         if *pos >= b.len() {
             return Err(invalid_data("threads.json 意外结束"));
         }
         match b[*pos] {
             b'"' => {
-                let _ = parse_str(b, pos)?;
+                let _ = parse_str(text, pos)?;
                 Ok(())
             }
             b'{' => {
@@ -2016,13 +2081,13 @@ fn parse_threads_manifest_json(
                     return Ok(());
                 }
                 loop {
-                    let _ = parse_str(b, pos)?;
+                    let _ = parse_str(text, pos)?;
                     skip_ws(b, pos);
                     if *pos >= b.len() || b[*pos] != b':' {
                         return Err(invalid_data("threads.json 期望 ':'"));
                     }
                     *pos += 1;
-                    skip_json_value(b, pos)?;
+                    skip_json_value(text, pos, depth + 1)?;
                     skip_ws(b, pos);
                     if *pos < b.len() && b[*pos] == b',' {
                         *pos += 1;
@@ -2042,7 +2107,7 @@ fn parse_threads_manifest_json(
                     return Ok(());
                 }
                 loop {
-                    skip_json_value(b, pos)?;
+                    skip_json_value(text, pos, depth + 1)?;
                     skip_ws(b, pos);
                     if *pos < b.len() && b[*pos] == b',' {
                         *pos += 1;
@@ -2055,8 +2120,15 @@ fn parse_threads_manifest_json(
                 }
             }
             _ => {
-                while *pos < b.len() && !matches!(b[*pos], b',' | b'}' | b']') && !b[*pos].is_ascii_whitespace() {
+                let start = *pos;
+                while *pos < b.len()
+                    && !matches!(b[*pos], b',' | b'}' | b']')
+                    && !b[*pos].is_ascii_whitespace()
+                {
                     *pos += 1;
+                }
+                if *pos == start {
+                    return Err(invalid_data("threads.json 期望有效 JSON 值"));
                 }
                 Ok(())
             }
@@ -2075,9 +2147,10 @@ fn parse_threads_manifest_json(
     loop {
         skip_ws(bytes, &mut pos);
         if pos < bytes.len() && bytes[pos] == b'}' {
+            pos += 1;
             break;
         }
-        let key = parse_str(bytes, &mut pos)?;
+        let key = parse_str(text, &mut pos)?;
         skip_ws(bytes, &mut pos);
         if pos >= bytes.len() || bytes[pos] != b':' {
             return Err(invalid_data("threads.json 期望 ':'"));
@@ -2085,7 +2158,7 @@ fn parse_threads_manifest_json(
         pos += 1;
         match key.as_str() {
             "level" => {
-                level = parse_opt_str(bytes, &mut pos)?;
+                level = parse_opt_str(text, &mut pos)?;
             }
             "threads" => {
                 skip_ws(bytes, &mut pos);
@@ -2114,7 +2187,7 @@ fn parse_threads_manifest_json(
                             pos += 1;
                             break;
                         }
-                        let fk = parse_str(bytes, &mut pos)?;
+                        let fk = parse_str(text, &mut pos)?;
                         skip_ws(bytes, &mut pos);
                         if pos >= bytes.len() || bytes[pos] != b':' {
                             return Err(invalid_data("threads.json 线程对象期望 ':'"));
@@ -2122,11 +2195,11 @@ fn parse_threads_manifest_json(
                         pos += 1;
                         match fk.as_str() {
                             "tid" => tid = Some(parse_u64(bytes, &mut pos)?),
-                            "idx_path" => idx_path = parse_opt_str(bytes, &mut pos)?,
-                            "ext_path" => ext_path = parse_opt_str(bytes, &mut pos)?,
+                            "idx_path" => idx_path = parse_opt_str(text, &mut pos)?,
+                            "ext_path" => ext_path = parse_opt_str(text, &mut pos)?,
                             "total_insns" => total_insns = parse_u64(bytes, &mut pos)?,
                             "recorded_insns" => recorded_insns = parse_u64(bytes, &mut pos)?,
-                            _ => skip_json_value(bytes, &mut pos)?,
+                            _ => skip_json_value(text, &mut pos, 0)?,
                         }
                         skip_ws(bytes, &mut pos);
                         if pos < bytes.len() && bytes[pos] == b',' {
@@ -2157,16 +2230,22 @@ fn parse_threads_manifest_json(
                     }
                 }
             }
-            _ => skip_json_value(bytes, &mut pos)?,
+            _ => skip_json_value(text, &mut pos, 0)?,
         }
         skip_ws(bytes, &mut pos);
         if pos < bytes.len() && bytes[pos] == b',' {
             pos += 1;
         } else if pos < bytes.len() && bytes[pos] == b'}' {
+            pos += 1;
             break;
         } else {
             return Err(invalid_data("threads.json 顶层对象格式错误"));
         }
+    }
+
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(invalid_data("threads.json 顶层对象后存在多余内容"));
     }
 
     Ok((level, threads))
@@ -2503,6 +2582,9 @@ mod tests {
         assert!(unpack_dir.join("tid_1001.modules").is_file());
         assert_eq!(unp.idx_path, unpack_dir.join("tid_1001.idx"));
         assert_eq!(unp.ext_path, Some(unpack_dir.join("tid_1001.ext")));
+        // Unpack v2 with stem_override must be rejected with a clear error
+        assert!(TraceArchive::unpack(&v2_path, &unpack_dir, Some("custom_stem"), true).is_err());
+
         // Second unpack without overwrite must fail
         assert!(TraceArchive::unpack(&v2_path, &unpack_dir, None, false).is_err());
         // With overwrite=true must succeed
@@ -2588,6 +2670,157 @@ mod tests {
 
         // Ensure BinaryTracer type import is exercised
         let _ = BinaryTracer::new_in_memory(1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_v2_toc_consistency_validation_and_manifest_hardening() {
+        use crate::tracer::reader::resolve_sibling_ext_path;
+
+        let root = make_temp_dir("hardening");
+
+        // 1. resolve_sibling_ext_path must return None for directories even if <dir>.ext exists
+        let dir_cand = root.join("multi_dir");
+        fs::create_dir_all(&dir_cand).unwrap();
+        fs::write(root.join("multi_dir.ext"), b"dummy").unwrap();
+        assert_eq!(resolve_sibling_ext_path(&dir_cand), None);
+
+        // 2. discover_thread_dir prefers recorded_insns over total_insns (fallback only when 0)
+        fs::write(dir_cand.join("tid_1.idx"), [0u8; 32]).unwrap();
+        fs::write(dir_cand.join("tid_2.idx"), [0u8; 32]).unwrap();
+        fs::write(
+            dir_cand.join("threads.json"),
+            r#"{
+                "version": 1,
+                "level": "fast",
+                "threads": [
+                    {"tid": 1, "idx_path": "tid_1.idx", "ext_path": null, "total_insns": 999, "recorded_insns": 42},
+                    {"tid": 2, "idx_path": "tid_2.idx", "ext_path": null, "total_insns": 7, "recorded_insns": 0}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (_, discovered) = discover_thread_dir(&dir_cand).unwrap();
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].total_insns_hint, Some(42));
+        assert_eq!(discovered[1].total_insns_hint, Some(7));
+
+        // 3. parse_threads_manifest_json hardening tests
+        // (a) UTF-16 surrogate pair + non-ASCII UTF-8
+        let (lvl, ts) = parse_threads_manifest_json(
+            r#"{"level": "reg_delta", "extra": "中文_\uD83D\uDE00", "threads": [{"tid": 5, "idx_path": "路径_\uD83D\uDE00.idx", "ext_path": null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(lvl.as_deref(), Some("reg_delta"));
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].idx_path.as_deref(), Some("路径_😀.idx"));
+
+        // (b) Unpaired high/low surrogates rejected
+        assert!(parse_threads_manifest_json(r#"{"level": "\uD83D", "threads": []}"#).is_err());
+        assert!(parse_threads_manifest_json(r#"{"level": "\uDE00", "threads": []}"#).is_err());
+        assert!(
+            parse_threads_manifest_json(r#"{"level": "\uD83D\u0041", "threads": []}"#).is_err()
+        );
+
+        // (c) Deeply nested JSON (depth > 64) rejected
+        let mut deep = String::from(r#"{"x":"#);
+        for _ in 0..70 {
+            deep.push('[');
+        }
+        deep.push('0');
+        for _ in 0..70 {
+            deep.push(']');
+        }
+        deep.push_str(r#","threads":[]}"#);
+        assert!(parse_threads_manifest_json(&deep).is_err());
+
+        // (d) Empty value {"unknown": } rejected
+        assert!(parse_threads_manifest_json(r#"{"unknown": }"#).is_err());
+
+        // (e) Trailing garbage rejected
+        assert!(parse_threads_manifest_json(r#"{"threads": []} garbage"#).is_err());
+
+        // 4. v2 TOC consistency checks (recompute valid TOC & header CRCs so we specifically test the invariants)
+        let build_v2_bytes = |entry: TraceArchiveThreadEntry, compressed: bool, has_ext: bool| {
+            let meta_bytes = Vec::new();
+            let toc_bytes = encode_v2_toc(std::slice::from_ref(&entry));
+            let mut flags = RTRACE_FLAG_MULTI_THREAD;
+            if compressed {
+                flags |= RTRACE_FLAG_DEFLATE;
+            }
+            if has_ext {
+                flags |= RTRACE_FLAG_HAS_EXT;
+            }
+            let hdr = encode_header_with_extra(
+                &ParsedHeader {
+                    version: RTRACE_VERSION_MULTI,
+                    flags,
+                    base_addr: 0,
+                    idx_raw_len: entry.idx_raw_len,
+                    idx_comp_len: entry.idx_comp_len,
+                    idx_crc32: entry.idx_crc32,
+                    ext_crc32: entry.ext_crc32,
+                    ext_raw_len: entry.ext_raw_len,
+                    ext_comp_len: entry.ext_comp_len,
+                    meta_len: 0,
+                },
+                &meta_bytes,
+                &toc_bytes,
+            );
+            let mut out = Vec::new();
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&toc_bytes);
+            out.resize(
+                out.len() + (entry.idx_comp_len + entry.ext_comp_len) as usize,
+                0,
+            );
+            out
+        };
+
+        let base_entry = TraceArchiveThreadEntry {
+            tid: 1,
+            idx_raw_len: size_of::<TraceRecord>() as u64,
+            idx_comp_len: 4,
+            idx_crc32: 0,
+            ext_raw_len: size_of::<ExtRecord>() as u64,
+            ext_comp_len: 4,
+            ext_crc32: 0,
+            total_insns: 1,
+            ext_records: 1,
+        };
+        // Sanity: valid TOC passes header/TOC validation
+        let valid_bytes = build_v2_bytes(base_entry.clone(), true, true);
+        let mut cursor = io::Cursor::new(&valid_bytes);
+        assert!(read_and_validate_header_meta_toc(&mut cursor, valid_bytes.len() as u64).is_ok());
+
+        // (a) Mismatched total_insns rejected
+        let mut bad_insns = base_entry.clone();
+        bad_insns.total_insns = 99;
+        let bytes_a = build_v2_bytes(bad_insns, true, true);
+        let mut cur_a = io::Cursor::new(&bytes_a);
+        assert!(read_and_validate_header_meta_toc(&mut cur_a, bytes_a.len() as u64).is_err());
+
+        // (b) Mismatched ext_records rejected
+        let mut bad_ext = base_entry.clone();
+        bad_ext.ext_records = 77;
+        let bytes_b = build_v2_bytes(bad_ext, true, true);
+        let mut cur_b = io::Cursor::new(&bytes_b);
+        assert!(read_and_validate_header_meta_toc(&mut cur_b, bytes_b.len() as u64).is_err());
+
+        // (c) Compressed with idx_comp_len == 0 rejected
+        let mut bad_comp_idx = base_entry.clone();
+        bad_comp_idx.idx_comp_len = 0;
+        let bytes_c = build_v2_bytes(bad_comp_idx, true, true);
+        let mut cur_c = io::Cursor::new(&bytes_c);
+        assert!(read_and_validate_header_meta_toc(&mut cur_c, bytes_c.len() as u64).is_err());
+
+        // (d) Compressed with ext_raw_len > 0 && ext_comp_len == 0 rejected
+        let mut bad_comp_ext = base_entry;
+        bad_comp_ext.ext_comp_len = 0;
+        let bytes_d = build_v2_bytes(bad_comp_ext, true, true);
+        let mut cur_d = io::Cursor::new(&bytes_d);
+        assert!(read_and_validate_header_meta_toc(&mut cur_d, bytes_d.len() as u64).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

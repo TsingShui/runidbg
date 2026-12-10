@@ -164,8 +164,20 @@ unsafe fn uc_read_nzcv(handle: *mut uc_engine) -> u32 {
     (nzcv & 0xF000_0000) as u32
 }
 
+/// 16 字节对齐栈缓冲，供 Unicorn 128-bit `Q0..=Q31` FFI 读写，避免 1 字节对齐 `[u8; 16]` 引发未对齐访问 UB
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct AlignedQ([u64; 2]);
+
+impl AlignedQ {
+    #[inline(always)]
+    const fn to_u128(self) -> u128 {
+        (self.0[0] as u128) | ((self.0[1] as u128) << 64)
+    }
+}
+
 #[inline(always)]
-unsafe fn uc_read_all_32_simd(handle: *mut uc_engine, out: &mut [[u8; 16]; 32]) {
+unsafe fn uc_read_all_32_simd(handle: *mut uc_engine, out: &mut [AlignedQ; 32]) {
     let mut ptrs = [ptr::null_mut::<c_void>(); 32];
     let base = out.as_mut_ptr();
     let mut i = 0usize;
@@ -178,20 +190,20 @@ unsafe fn uc_read_all_32_simd(handle: *mut uc_engine, out: &mut [[u8; 16]; 32]) 
 
 #[inline(always)]
 unsafe fn uc_read_one_simd(handle: *mut uc_engine, reg_idx: usize) -> u128 {
-    let mut buf = [0u8; 16];
+    let mut buf = AlignedQ::default();
     let _ = uc_reg_read(
         handle,
         *TRACKED_SIMD_REG_IDS.get_unchecked(reg_idx),
-        buf.as_mut_ptr().cast::<c_void>(),
+        (&raw mut buf).cast::<c_void>(),
     );
-    u128::from_le_bytes(buf)
+    buf.to_u128()
 }
 
 #[inline(always)]
 unsafe fn uc_read_masked_simd_small(
     handle: *mut uc_engine,
     mut mask: u32,
-    vals_out: &mut [[u8; 16]; 4],
+    vals_out: &mut [AlignedQ; 4],
     idxs_out: &mut [u8; 4],
 ) -> usize {
     let mut reg_ids = [0i32; 4];
@@ -479,19 +491,20 @@ impl BinaryTracer {
     #[inline]
     pub(crate) fn set_shared_code_cache(&mut self, cache: SharedCodeCacheHandle) {
         if !self.pending_fast_block.is_empty() {
-            self.code_cache.dec_pending_blocks();
             self.pending_fast_block = FastBlockEntry::EMPTY;
+            self.code_cache.dec_pending_blocks();
+            self.code_cache.get_mut().finish_deferred_slab_reset();
         }
         self.code_cache = cache;
     }
 
-    /// 脱离共享代码缓存并替换为全新私有的空缓存句柄（在 `ThreadTracePool` 卸载/拆出独立 Tracer 时调用，
-    /// 保证不存在两个独立拥有的 `BinaryTracer` 跨线程共享底层 `UnsafeCell`）
+    /// 脱离共享代码缓存并替换为全新私有的空缓存句柄（在 `ThreadTracePool` 卸载/拆出独立 Tracer 时调用）
     #[inline]
     pub(crate) fn detach_shared_code_cache(&mut self) {
         if !self.pending_fast_block.is_empty() {
-            self.code_cache.dec_pending_blocks();
             self.pending_fast_block = FastBlockEntry::EMPTY;
+            self.code_cache.dec_pending_blocks();
+            self.code_cache.get_mut().finish_deferred_slab_reset();
         }
         self.code_cache = SharedCodeCacheHandle::new();
     }
@@ -562,6 +575,24 @@ impl BinaryTracer {
         prev
     }
 
+    /// 取出挂起基本块但暂不递减 `pending_block_count`：
+    /// 保证在随后 `commit_fast_range` 读取 `fast_opcode_slab` 期间，即使 `TraceFilter::generation` 变化触发
+    /// `invalidate_fast_blocks_only()` 也不会提前清空 Slab；调用方在提交完毕后必须配对调用 `release_pending_fast_block()`。
+    #[inline(always)]
+    fn take_pending_fast_block_unreleased(&mut self) -> FastBlockEntry {
+        let prev = self.pending_fast_block;
+        if !prev.is_empty() {
+            self.pending_fast_block = FastBlockEntry::EMPTY;
+        }
+        prev
+    }
+
+    #[inline(always)]
+    fn release_pending_fast_block(&mut self) {
+        self.code_cache.dec_pending_blocks();
+        self.finish_deferred_slab_reset();
+    }
+
     #[inline(always)]
     fn set_pending_fast_block(&mut self, entry: FastBlockEntry) {
         let was_empty = self.pending_fast_block.is_empty();
@@ -630,8 +661,10 @@ impl BinaryTracer {
                 }
             }
             self.take_pending_fast_block();
-            self.code_cache.get_mut().slab_reset_pending = false;
+            self.finish_deferred_slab_reset();
             self.skip_queue_once_pc = u64::MAX;
+            self.initialized = false;
+            self.simd_initialized = false;
             // Fast <-> RegDelta/Full 切换时刷新指令与基本块缓存以便按需计算精确写掩码
             self.invalidate_insn_cache();
             self.mark_regs_dirty();
@@ -720,7 +753,7 @@ impl BinaryTracer {
         hook_ranges: Vec<(u64, u64)>,
     ) {
         self.take_pending_fast_block();
-        self.code_cache.get_mut().slab_reset_pending = false;
+        self.finish_deferred_slab_reset();
         self.skip_queue_once_pc = u64::MAX;
         if self.level == TraceLevel::Fast {
             self.ensure_fast_block_cache();
@@ -918,39 +951,10 @@ impl BinaryTracer {
         }
 
         let base_off = slab_off as usize;
-        let slab = &self.code_cache.get().fast_opcode_slab;
-        match &self.fast_range_set {
-            FastRangeSet::All => {
-                let ops = &slab[base_off..base_off + n_insns];
-                push_fast_records_bulk(
-                    &mut self.sink,
-                    &mut self.stats,
-                    &mut self.last_seq_low32,
-                    &mut self.last_pc,
-                    start_pc,
-                    ops,
-                );
-            }
-            FastRangeSet::Empty => {}
-            FastRangeSet::Single(lo, hi) => {
-                let (lo, hi) = (*lo, *hi);
-                if let Some((sub_start, skip, count)) =
-                    clamp_block_to_single_range(start_pc, commit_end_pc, lo, hi)
-                {
-                    let ops = &slab[base_off + skip..base_off + skip + count];
-                    push_fast_records_bulk(
-                        &mut self.sink,
-                        &mut self.stats,
-                        &mut self.last_seq_low32,
-                        &mut self.last_pc,
-                        sub_start,
-                        ops,
-                    );
-                }
-            }
-            FastRangeSet::Multi(ranges) => {
-                let last_pc = commit_end_pc - 4;
-                if ranges.iter().any(|&(lo, hi)| start_pc >= lo && last_pc <= hi) {
+        {
+            let slab = &self.code_cache.get().fast_opcode_slab;
+            match &self.fast_range_set {
+                FastRangeSet::All => {
                     let ops = &slab[base_off..base_off + n_insns];
                     push_fast_records_bulk(
                         &mut self.sink,
@@ -960,26 +964,57 @@ impl BinaryTracer {
                         start_pc,
                         ops,
                     );
-                } else {
-                    for &(lo, hi) in ranges {
-                        if lo > last_pc {
-                            break;
-                        }
-                        if hi < start_pc {
-                            continue;
-                        }
-                        if let Some((sub_start, skip, count)) =
-                            clamp_block_to_single_range(start_pc, commit_end_pc, lo, hi)
-                        {
-                            let ops = &slab[base_off + skip..base_off + skip + count];
-                            push_fast_records_bulk(
-                                &mut self.sink,
-                                &mut self.stats,
-                                &mut self.last_seq_low32,
-                                &mut self.last_pc,
-                                sub_start,
-                                ops,
-                            );
+                }
+                FastRangeSet::Empty => {}
+                FastRangeSet::Single(lo, hi) => {
+                    let (lo, hi) = (*lo, *hi);
+                    if let Some((sub_start, skip, count)) =
+                        clamp_block_to_single_range(start_pc, commit_end_pc, lo, hi)
+                    {
+                        let ops = &slab[base_off + skip..base_off + skip + count];
+                        push_fast_records_bulk(
+                            &mut self.sink,
+                            &mut self.stats,
+                            &mut self.last_seq_low32,
+                            &mut self.last_pc,
+                            sub_start,
+                            ops,
+                        );
+                    }
+                }
+                FastRangeSet::Multi(ranges) => {
+                    let last_pc = commit_end_pc - 4;
+                    if ranges.iter().any(|&(lo, hi)| start_pc >= lo && last_pc <= hi) {
+                        let ops = &slab[base_off..base_off + n_insns];
+                        push_fast_records_bulk(
+                            &mut self.sink,
+                            &mut self.stats,
+                            &mut self.last_seq_low32,
+                            &mut self.last_pc,
+                            start_pc,
+                            ops,
+                        );
+                    } else {
+                        for &(lo, hi) in ranges {
+                            if lo > last_pc {
+                                break;
+                            }
+                            if hi < start_pc {
+                                continue;
+                            }
+                            if let Some((sub_start, skip, count)) =
+                                clamp_block_to_single_range(start_pc, commit_end_pc, lo, hi)
+                            {
+                                let ops = &slab[base_off + skip..base_off + skip + count];
+                                push_fast_records_bulk(
+                                    &mut self.sink,
+                                    &mut self.stats,
+                                    &mut self.last_seq_low32,
+                                    &mut self.last_pc,
+                                    sub_start,
+                                    ops,
+                                );
+                            }
                         }
                     }
                 }
@@ -1041,7 +1076,7 @@ impl BinaryTracer {
         let cur_sw_state = self.switch.load_state_relaxed();
         let active = (cur_sw_state & 1) != 0;
 
-        let prev = self.take_pending_fast_block();
+        let prev = self.take_pending_fast_block_unreleased();
         if !prev.is_empty() {
             if active {
                 let cur_epoch = cur_sw_state >> 1;
@@ -1053,15 +1088,18 @@ impl BinaryTracer {
                 {
                     let n_insns = prev.insn_count();
                     let off = prev.slab_off as usize;
-                    let ops = &self.code_cache.get().fast_opcode_slab[off..off + n_insns];
-                    push_fast_records_bulk(
-                        &mut self.sink,
-                        &mut self.stats,
-                        &mut self.last_seq_low32,
-                        &mut self.last_pc,
-                        prev.pc,
-                        ops,
-                    );
+                    {
+                        let ops = &self.code_cache.get().fast_opcode_slab[off..off + n_insns];
+                        push_fast_records_bulk(
+                            &mut self.sink,
+                            &mut self.stats,
+                            &mut self.last_seq_low32,
+                            &mut self.last_pc,
+                            prev.pc,
+                            ops,
+                        );
+                    }
+                    self.code_cache.dec_pending_blocks();
                 } else {
                     self.commit_fast_range(
                         handle,
@@ -1071,10 +1109,10 @@ impl BinaryTracer {
                         prev.has_cache_sync(),
                         cur_epoch,
                     );
-                    self.finish_deferred_slab_reset();
+                    self.release_pending_fast_block();
                 }
             } else {
-                self.finish_deferred_slab_reset();
+                self.release_pending_fast_block();
             }
         }
 
@@ -1091,14 +1129,23 @@ impl BinaryTracer {
         let n_insns = size >> 2;
         let idx = (((addr >> 2) ^ (addr >> 15)) as usize) & FAST_BLOCK_CACHE_MASK;
         if active {
-            let cache = self.code_cache.get();
-            if !cache.fast_block_cache.is_empty() {
-                // SAFETY: `fast_block_cache.len() == FAST_BLOCK_CACHE_SIZE` 且 `idx <= FAST_BLOCK_CACHE_MASK`
-                let entry = unsafe { *cache.fast_block_cache.get_unchecked(idx) };
-                if entry.pc == addr && (entry.len_and_flags & FAST_BLOCK_LEN_MASK) == n_insns {
-                    self.set_pending_fast_block(entry);
-                    return;
+            let hit = {
+                let cache = self.code_cache.get();
+                if !cache.fast_block_cache.is_empty() {
+                    // SAFETY: `fast_block_cache.len() == FAST_BLOCK_CACHE_SIZE` 且 `idx <= FAST_BLOCK_CACHE_MASK`
+                    let entry = unsafe { *cache.fast_block_cache.get_unchecked(idx) };
+                    if entry.pc == addr && (entry.len_and_flags & FAST_BLOCK_LEN_MASK) == n_insns {
+                        Some(entry)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(entry) = hit {
+                self.set_pending_fast_block(entry);
+                return;
             }
         }
         self.queue_fast_block_slow(handle, addr, size, active, idx);
@@ -1109,7 +1156,7 @@ impl BinaryTracer {
     /// - `is_fault == false`（`RET_MAGIC_ADDR` / `max_insns` / `emu_stop`）：`end_pc` 为下一条未执行指令 -> 截断至 `end_pc`（不含 `end_pc`）。
     #[inline]
     pub(crate) fn flush_pending_at_emu_exit(&mut self, handle: *mut uc_engine, is_fault: bool) {
-        let prev = self.take_pending_fast_block();
+        let prev = self.take_pending_fast_block_unreleased();
         if prev.is_empty() {
             return;
         }
@@ -1137,14 +1184,14 @@ impl BinaryTracer {
                 cur_sw_state >> 1,
             );
         }
-        self.finish_deferred_slab_reset();
+        self.release_pending_fast_block();
     }
 
     /// `UC_HOOK_INTR`（ARM64 `SVC #0`）边界刷新挂起基本块：
     /// Unicorn 在触发 `EXCP_SWI` 前已将 `PC` 更新为 `svc_pc + 4`（即 TB 尾部），可完整精确提交至含 `SVC` 本身。
     #[inline]
     pub(crate) fn flush_pending_at_interrupt(&mut self, handle: *mut uc_engine) {
-        let prev = self.take_pending_fast_block();
+        let prev = self.take_pending_fast_block_unreleased();
         if prev.is_empty() {
             return;
         }
@@ -1167,7 +1214,7 @@ impl BinaryTracer {
                 cur_sw_state >> 1,
             );
         }
-        self.finish_deferred_slab_reset();
+        self.release_pending_fast_block();
     }
 
     /// 在指令级回调（HLE / JNI 跳板）入口处按 `pc` 刷新挂起基本块：
@@ -1210,7 +1257,7 @@ impl BinaryTracer {
             return;
         }
         // `pc` 在挂起块外：上一 TB 已完整执行完毕，立即提交
-        self.take_pending_fast_block();
+        let prev = self.take_pending_fast_block_unreleased();
         let cur_sw_state = self.switch.load_state_relaxed();
         if (cur_sw_state & 1) != 0 {
             self.commit_fast_range(
@@ -1222,7 +1269,7 @@ impl BinaryTracer {
                 cur_sw_state >> 1,
             );
         }
-        self.finish_deferred_slab_reset();
+        self.release_pending_fast_block();
     }
 
     /// 供 `switch_to_thread` / `pause_tracing` / `resume_tracing` / `detach_tracer` 等边界调用：
@@ -1267,13 +1314,13 @@ impl BinaryTracer {
         handle: *mut uc_engine,
         addr: u64,
     ) -> Option<u64> {
-        let prev = self.take_pending_fast_block();
+        let prev = self.take_pending_fast_block_unreleased();
         if prev.is_empty() {
             return None;
         }
         let prev_end = prev.end_pc();
         let cur_sw_state = self.switch.load_state_relaxed();
-        if addr >= prev.pc && addr < prev_end {
+        let res = if addr >= prev.pc && addr < prev_end {
             let aligned = addr & !3u64;
             if aligned > prev.pc && (cur_sw_state & 1) != 0 {
                 self.commit_fast_range(
@@ -1285,21 +1332,22 @@ impl BinaryTracer {
                     cur_sw_state >> 1,
                 );
             }
-            self.finish_deferred_slab_reset();
-            return Some(prev_end);
-        }
-        if (cur_sw_state & 1) != 0 {
-            self.commit_fast_range(
-                handle,
-                prev.pc,
-                prev_end,
-                prev.slab_off,
-                prev.has_cache_sync(),
-                cur_sw_state >> 1,
-            );
-        }
-        self.finish_deferred_slab_reset();
-        None
+            Some(prev_end)
+        } else {
+            if (cur_sw_state & 1) != 0 {
+                self.commit_fast_range(
+                    handle,
+                    prev.pc,
+                    prev_end,
+                    prev.slab_off,
+                    prev.has_cache_sync(),
+                    cur_sw_state >> 1,
+                );
+            }
+            None
+        };
+        self.release_pending_fast_block();
+        res
     }
 
     /// JS 指令级 Hook 回调返回后恢复挂起块后半段 `[addr, tb_end)`：
@@ -1349,7 +1397,7 @@ impl BinaryTracer {
         &mut self,
         handle: *mut uc_engine,
     ) -> Option<(u64, u64, u64)> {
-        let prev = self.take_pending_fast_block();
+        let prev = self.take_pending_fast_block_unreleased();
         if prev.is_empty() {
             return None;
         }
@@ -1361,11 +1409,9 @@ impl BinaryTracer {
         // 同一访存指令的第 2+ 次内存回调（如 STP/LDP 双次访存、非对齐跨界访存或叠加多个 hook.mem）：
         // 第 1 次回调已提交 [start, cur_pc + 4) 并把 pending 推进至 [cur_pc + 4, prev_end)，
         // 此处仅透传未执行尾部 [prev.pc, prev_end) 供回调返回后按需恢复，绝不提前提交！
-        if aligned.saturating_add(4) == prev.pc {
-            self.finish_deferred_slab_reset();
-            return (prev.pc < prev_end).then_some((cur_pc, prev.pc, prev_end));
-        }
-        if cur_pc >= prev.pc && cur_pc < prev_end {
+        let res = if aligned.saturating_add(4) == prev.pc {
+            (prev.pc < prev_end).then_some((cur_pc, prev.pc, prev_end))
+        } else if cur_pc >= prev.pc && cur_pc < prev_end {
             let commit_end = aligned.saturating_add(4).min(prev_end);
             if (cur_sw_state & 1) != 0 {
                 self.commit_fast_range(
@@ -1377,21 +1423,22 @@ impl BinaryTracer {
                     cur_sw_state >> 1,
                 );
             }
-            self.finish_deferred_slab_reset();
-            return (commit_end < prev_end).then_some((cur_pc, commit_end, prev_end));
-        }
-        if (cur_sw_state & 1) != 0 {
-            self.commit_fast_range(
-                handle,
-                prev.pc,
-                prev_end,
-                prev.slab_off,
-                prev.has_cache_sync(),
-                cur_sw_state >> 1,
-            );
-        }
-        self.finish_deferred_slab_reset();
-        None
+            (commit_end < prev_end).then_some((cur_pc, commit_end, prev_end))
+        } else {
+            if (cur_sw_state & 1) != 0 {
+                self.commit_fast_range(
+                    handle,
+                    prev.pc,
+                    prev_end,
+                    prev.slab_off,
+                    prev.has_cache_sync(),
+                    cur_sw_state >> 1,
+                );
+            }
+            None
+        };
+        self.release_pending_fast_block();
+        res
     }
 
     /// JS 内存 Hook 回调返回后恢复 `[next_pc, tb_end)`
@@ -1533,7 +1580,7 @@ impl BinaryTracer {
 
     /// 可选 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 增量采样（仅当 `trace_simd == true` 且存在 `ext_sink` 时调用）：
     /// - 归属给刚刚执行完毕的上一条指令 (`prev_seq32`, `prev_pc`)，并在值变化时标记上一条 `TraceRecord._reserved[0] |= 1`；
-    /// - 零堆分配栈上 `[u8; 16]` 缓冲采样，仅按 `prev_simd_write_mask` / `prev_writes_nzcv` 靶向读取。
+    /// - 零堆分配 16 字节对齐栈上 `AlignedQ` 缓冲采样，仅按 `prev_simd_write_mask` / `prev_writes_nzcv` 靶向读取。
     #[inline(never)]
     fn sample_simd_and_nzcv(
         &mut self,
@@ -1543,12 +1590,12 @@ impl BinaryTracer {
         pc_matches: bool,
     ) {
         if !self.simd_initialized {
-            let mut raw_q = [[0u8; 16]; 32];
+            let mut raw_q = [AlignedQ::default(); 32];
             // SAFETY: `handle` 为当前回调有效 `uc_engine*`
             unsafe { uc_read_all_32_simd(handle, &mut raw_q) };
             let prev_simd = self.prev_simd.get_or_insert_with(|| Box::new([0u128; 32]));
-            for (slot, bytes) in prev_simd.iter_mut().zip(raw_q.iter()) {
-                *slot = u128::from_le_bytes(*bytes);
+            for (slot, q) in prev_simd.iter_mut().zip(raw_q.iter()) {
+                *slot = q.to_u128();
             }
             // SAFETY: `handle` 为当前回调有效 `uc_engine*`
             self.prev_nzcv = unsafe { uc_read_nzcv(handle) };
@@ -1595,7 +1642,7 @@ impl BinaryTracer {
                 emitted = true;
             }
         } else if simd_mask != FULL_REG_MASK && simd_mask.count_ones() <= 4 {
-            let mut vals = [[0u8; 16]; 4];
+            let mut vals = [AlignedQ::default(); 4];
             let mut idxs = [0u8; 4];
             // SAFETY: `handle` 有效且 `simd_mask.count_ones() <= 4`
             let count =
@@ -1606,7 +1653,7 @@ impl BinaryTracer {
                 let prev_simd = self.prev_simd.get_or_insert_with(|| Box::new([0u128; 32]));
                 for k in 0..count {
                     let r = idxs[k] as usize;
-                    let cur = u128::from_le_bytes(vals[k]);
+                    let cur = vals[k].to_u128();
                     if cur != prev_simd[r] {
                         prev_simd[r] = cur;
                         deltas[n_deltas] = (r as u8, cur);
@@ -1627,15 +1674,15 @@ impl BinaryTracer {
                 emitted = true;
             }
         } else {
-            let mut raw_q = [[0u8; 16]; 32];
+            let mut raw_q = [AlignedQ::default(); 32];
             // SAFETY: `handle` 有效
             unsafe { uc_read_all_32_simd(handle, &mut raw_q) };
             let mut deltas = [(0u8, 0u128); 32];
             let mut n_deltas = 0usize;
             {
                 let prev_simd = self.prev_simd.get_or_insert_with(|| Box::new([0u128; 32]));
-                for (i, bytes) in raw_q.iter().enumerate() {
-                    let cur = u128::from_le_bytes(*bytes);
+                for (i, q) in raw_q.iter().enumerate() {
+                    let cur = q.to_u128();
                     if cur != prev_simd[i] {
                         prev_simd[i] = cur;
                         deltas[n_deltas] = (i as u8, cur);
@@ -2493,7 +2540,7 @@ impl BinaryTracer {
 
     /// 刷盘、解除内存映射并将 `.idx` / `.ext` 文件精确截断至实际写入字节数（消除尾部零填充）
     pub fn finalize(&mut self) -> EmuResult<()> {
-        let prev = self.take_pending_fast_block();
+        let prev = self.take_pending_fast_block_unreleased();
         if !prev.is_empty() {
             let cur_sw_state = self.switch.load_state_relaxed();
             if (cur_sw_state & 1) != 0 && prev.slab_off != u32::MAX {
@@ -2506,7 +2553,7 @@ impl BinaryTracer {
                     cur_sw_state >> 1,
                 );
             }
-            self.finish_deferred_slab_reset();
+            self.release_pending_fast_block();
         }
         if !self.truncation_warned && (self.stats.dropped_insns > 0 || self.stats.dropped_ext > 0) {
             self.truncation_warned = true;

@@ -8,7 +8,7 @@ use crate::tracer::archive::TraceArchive;
 /// 严格按文件头魔数 (`RTRC`) 判断是否为 `.rtrace` 压缩归档（而非仅看扩展名，兼容 `emu.trace.start({ output: "foo.rtrace" })` 产出的 raw `.idx` + `foo.rtrace.ext`）。
 /// 若为 `.idx` 扩展名，优先匹配 `<stem>.ext` 再回退 `<path>.ext`；其他扩展名（如 `.trace` / raw `.rtrace`）优先匹配 `<path>.ext` 再回退 `<stem>.ext`。
 pub fn resolve_sibling_ext_path(idx_path: &Path) -> Option<PathBuf> {
-    if TraceArchive::is_rtrace_file(idx_path) {
+    if idx_path.is_dir() || TraceArchive::is_rtrace_file(idx_path) {
         return None;
     }
     let is_idx_ext = idx_path
