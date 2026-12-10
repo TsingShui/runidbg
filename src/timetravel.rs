@@ -34,7 +34,9 @@ use crate::loader::trampoline::{TrampolineTapeState, TRAMPOLINE_BASE, TRAMPOLINE
 use crate::os::vfs::VfsTapeState;
 use crate::snapshot::EmuSnapshot;
 use crate::tape::{is_zero_page, ReplayEvent, Tape, TapeEventLog, TapeFullState, TapeMeta, TapeSummary};
-use crate::tracer::{BinaryTracer, TraceFilter, TraceLevel, TraceModuleInfo};
+use crate::tracer::{
+    BinaryTracer, ThreadTraceMode, ThreadTraceSummary, TraceFilter, TraceLevel, TraceModuleInfo,
+};
 
 /// 录制标志位
 pub const TT_FLAG_CAPTURE_CLOCK: u32 = 1 << 0;
@@ -138,6 +140,25 @@ pub struct WatchHit {
     pub value: i64,
 }
 
+/// 时间旅行按需切片 Trace 配置选项
+#[derive(Debug, Clone)]
+pub struct TraceSliceOptions {
+    pub level: TraceLevel,
+    pub filter: Option<TraceFilter>,
+    /// 是否启用可选 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 增量追踪（默认 `false`）
+    pub trace_simd: bool,
+}
+
+impl Default for TraceSliceOptions {
+    fn default() -> Self {
+        Self {
+            level: TraceLevel::Full,
+            filter: None,
+            trace_simd: false,
+        }
+    }
+}
+
 /// 时间旅行按需切片 Trace 落盘摘要（由 `TimeTravelPlayer::trace_slice_to_dir` 返回）
 #[derive(Debug, Clone)]
 pub struct TraceSliceSummary {
@@ -147,6 +168,15 @@ pub struct TraceSliceSummary {
     pub end_insn: u64,
     pub recorded_insns: u64,
     pub ext_records: u64,
+}
+
+/// 时间旅行按需每线程切片 Trace 落盘摘要（由 `TimeTravelPlayer::trace_slice_per_thread_to_dir` 返回）
+#[derive(Debug, Clone)]
+pub struct PerThreadTraceSliceSummary {
+    pub out_dir: PathBuf,
+    pub start_insn: u64,
+    pub end_insn: u64,
+    pub threads: Vec<ThreadTraceSummary>,
 }
 
 /// Unicorn ARM64 单翻译块指令数上限（`TCG_MAX_INSNS = 512`），用作小周期关键帧回退与块级快进阈值
@@ -2919,6 +2949,151 @@ impl TimeTravelPlayer {
         Ok(finished_tracer)
     }
 
+    /// 在 `[clamped_start, clamped_end)` 窗口上以每线程独立 `ThreadTracePool` 执行确定性切片追踪
+    fn run_per_thread_trace_slice(
+        &mut self,
+        clamped_start: u64,
+        clamped_end: u64,
+        mode: ThreadTraceMode,
+        opts: &TraceSliceOptions,
+    ) -> EmuResult<(BTreeMap<u64, BinaryTracer>, Vec<ThreadTraceSummary>)> {
+        self.seek_insn_internal(clamped_start, false)?;
+        self.emu.detach_tracer()?;
+        self.bus.clear_pending();
+
+        if clamped_start == clamped_end {
+            self.emu.enable_per_thread_tracer_with_active(
+                mode,
+                opts.level,
+                opts.filter.clone().unwrap_or_default(),
+                false,
+            )?;
+            self.emu.set_trace_simd(opts.trace_simd);
+            let summaries = self.emu.flush_per_thread_tracers()?;
+            let map = self.emu.take_per_thread_tracers();
+            return Ok((map, summaries));
+        }
+
+        let bus_h = Arc::clone(&self.bus);
+        let stopped_by_hook = Arc::new(AtomicBool::new(false));
+        let stopped_h = Arc::clone(&stopped_by_hook);
+        let stop_hook = {
+            let uc = self.emu.try_uc_mut().ok_or_else(|| {
+                EmuError::Backend("时间旅行切片追踪仅支持 Unicorn 后端".to_string())
+            })?;
+            uc.get_data_mut().tt_stopped_at_pc = false;
+            uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
+                if addr == RET_MAGIC_ADDR {
+                    return;
+                }
+                let cur = bus_h.cur_insn();
+                if cur >= clamped_end {
+                    stopped_h.store(true, Ordering::Relaxed);
+                    uc.get_data_mut().tt_stopped_at_pc = true;
+                    let _ = uc.emu_stop();
+                    return;
+                }
+                bus_h.fetch_add_insn();
+            })
+            .map_err(|e| EmuError::Backend(format!("挂载切片停止 Hook 失败: {e:?}")))?
+        };
+
+        if let Err(err) = self.emu.move_builtin_code_hooks_to_tail() {
+            if let Some(uc) = self.emu.try_uc_mut() {
+                let _ = uc.remove_hook(stop_hook);
+                uc.get_data_mut().tt_stopped_at_pc = false;
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = self.emu.enable_per_thread_tracer_with_active(
+            mode,
+            opts.level,
+            opts.filter.clone().unwrap_or_default(),
+            true,
+        ) {
+            if let Some(uc) = self.emu.try_uc_mut() {
+                let _ = uc.remove_hook(stop_hook);
+                uc.get_data_mut().tt_stopped_at_pc = false;
+            }
+            return Err(err);
+        }
+        self.emu.set_trace_simd(opts.trace_simd);
+
+        if let Some(uc) = self.emu.try_uc_mut() {
+            flush_exec_vma_caches(uc);
+        }
+
+        let loop_res = (|| -> EmuResult<()> {
+            while self.cur_insn < clamped_end {
+                let mut pc = self.emu.cpu().reg_read(RegisterARM64::PC)?;
+                if pc == RET_MAGIC_ADDR {
+                    if let Some(cb_idx) = self.tape.call_boundary_keyframe_at(self.cur_insn) {
+                        self.restore_keyframe(cb_idx)?;
+                        pc = self.emu.cpu().reg_read(RegisterARM64::PC)?;
+                        if pc == RET_MAGIC_ADDR {
+                            return Err(EmuError::Backend(format!(
+                                "时间旅行调用边界关键帧 #{cb_idx} (insn={}) 仍位于 RET_MAGIC_ADDR",
+                                self.cur_insn
+                            )));
+                        }
+                    } else {
+                        return Err(EmuError::Backend(format!(
+                            "时间旅行切片重放提前返回到 RET_MAGIC_ADDR @ insn={} (target={clamped_end})",
+                            self.cur_insn
+                        )));
+                    }
+                }
+
+                stopped_by_hook.store(false, Ordering::Relaxed);
+                let res = {
+                    let uc = self.emu.try_uc_mut().expect("Unicorn backend");
+                    {
+                        let d = uc.get_data_mut();
+                        d.tt_stopped_at_pc = false;
+                        d.tracer.clear_pending_fast_block();
+                        d.tracer.mark_regs_dirty();
+                        d.invalidate_all_tracer_insn_caches();
+                    }
+                    let r = uc.emu_start(pc, RET_MAGIC_ADDR, 0, 0);
+                    let handle = uc.get_handle();
+                    let d = uc.get_data_mut();
+                    d.tt_stopped_at_pc = false;
+                    let is_fault = r.is_err() && !stopped_by_hook.load(Ordering::Relaxed);
+                    d.tracer.flush_pending_at_emu_exit(handle, is_fault);
+                    d.tracer.mark_regs_dirty();
+                    r
+                };
+                self.cur_insn = self.bus.cur_insn();
+                if let Err(err) = res {
+                    if !stopped_by_hook.load(Ordering::Relaxed) {
+                        return Err(EmuError::Backend(format!(
+                            "时间旅行每线程切片重放异常 @ insn={} ([{clamped_start}, {clamped_end})): {err:?}",
+                            self.cur_insn
+                        )));
+                    }
+                }
+                if stopped_by_hook.load(Ordering::Relaxed) || self.cur_insn >= clamped_end {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Some(uc) = self.emu.try_uc_mut() {
+            let _ = uc.remove_hook(stop_hook);
+            let d = uc.get_data_mut();
+            d.tt_stopped_at_pc = false;
+            d.mark_all_tracers_regs_dirty();
+        }
+        let summaries = self.emu.flush_per_thread_tracers()?;
+        let map = self.emu.take_per_thread_tracers();
+        self.cur_insn = self.bus.cur_insn();
+
+        loop_res?;
+        Ok((map, summaries))
+    }
+
     /// 按需在内存中提取 `[start_insn, end_insn)` 时间旅行窗口的精确指令/寄存器/访存 Trace
     ///
     /// - 区间自动夹紧到 `[self.start_insn(), self.total_insns()]`；要求 `start_insn <= end_insn`。
@@ -2930,23 +3105,42 @@ impl TimeTravelPlayer {
         level: TraceLevel,
         filter: Option<TraceFilter>,
     ) -> EmuResult<BinaryTracer> {
+        self.trace_slice_in_memory_with_options(
+            start_insn,
+            end_insn,
+            &TraceSliceOptions {
+                level,
+                filter,
+                trace_simd: false,
+            },
+        )
+    }
+
+    /// 按需在内存中提取 `[start_insn, end_insn)` 时间旅行窗口（支持 `trace_simd` 等完整选项）
+    pub fn trace_slice_in_memory_with_options(
+        &mut self,
+        start_insn: u64,
+        end_insn: u64,
+        opts: &TraceSliceOptions,
+    ) -> EmuResult<BinaryTracer> {
         let (clamped_start, clamped_end) = self.validate_and_clamp_slice(start_insn, end_insn)?;
         let slice_len = usize::try_from(clamped_end - clamped_start).map_err(|_| {
             EmuError::Backend(format!(
                 "trace_slice 窗口过大超出内存寻址范围: [{clamped_start}, {clamped_end})"
             ))
         })?;
-        // 为 Full 模式及短切片 HLE memcpy / 多寄存器变更预留充足扩展流余量，防止截断
+        // 为 Full / SIMD 模式及短切片 HLE memcpy / 多寄存器变更预留充足扩展流余量，防止截断
         let cap = if slice_len == 0 {
             0
-        } else if level == TraceLevel::Full {
+        } else if opts.level == TraceLevel::Full || opts.trace_simd {
             slice_len.saturating_mul(2).saturating_add(4096)
         } else {
             slice_len.saturating_add(4096)
         };
-        let mut tracer = BinaryTracer::new_in_memory_with_level(cap, level);
-        if let Some(f) = filter {
-            *tracer.filter_mut() = f;
+        let mut tracer = BinaryTracer::new_in_memory_with_level(cap, opts.level);
+        tracer.set_trace_simd(opts.trace_simd);
+        if let Some(ref f) = opts.filter {
+            *tracer.filter_mut() = f.clone();
         }
         self.run_trace_slice(clamped_start, clamped_end, tracer)
     }
@@ -2963,6 +3157,26 @@ impl TimeTravelPlayer {
         filter: Option<TraceFilter>,
         out_dir: impl AsRef<Path>,
     ) -> EmuResult<TraceSliceSummary> {
+        self.trace_slice_to_dir_with_options(
+            start_insn,
+            end_insn,
+            &TraceSliceOptions {
+                level,
+                filter,
+                trace_simd: false,
+            },
+            out_dir,
+        )
+    }
+
+    /// 按需将 `[start_insn, end_insn)` 时间旅行窗口落盘到 `out_dir`（支持 `trace_simd` 等完整选项）
+    pub fn trace_slice_to_dir_with_options(
+        &mut self,
+        start_insn: u64,
+        end_insn: u64,
+        opts: &TraceSliceOptions,
+        out_dir: impl AsRef<Path>,
+    ) -> EmuResult<TraceSliceSummary> {
         let (clamped_start, clamped_end) = self.validate_and_clamp_slice(start_insn, end_insn)?;
         let out_dir = out_dir.as_ref();
         std::fs::create_dir_all(out_dir)?;
@@ -2973,7 +3187,7 @@ impl TimeTravelPlayer {
             ))
         })?;
         let idx_path = out_dir.join(format!("slice_{clamped_start}_{clamped_end}.idx"));
-        let (mut tracer, ext_path) = match level {
+        let (mut tracer, ext_path) = match opts.level {
             TraceLevel::Fast => {
                 let mut t = BinaryTracer::new_mmap(&idx_path, slice_len.max(1))?;
                 t.set_level(TraceLevel::Fast);
@@ -2983,12 +3197,13 @@ impl TimeTravelPlayer {
                 let ext_path = out_dir.join(format!("slice_{clamped_start}_{clamped_end}.ext"));
                 let idx_cap = slice_len.max(1);
                 let ext_cap = slice_len.saturating_mul(4).max(8192);
-                let t = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, idx_cap, ext_cap, level)?;
+                let t = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, idx_cap, ext_cap, opts.level)?;
                 (t, Some(ext_path))
             }
         };
-        if let Some(f) = filter {
-            *tracer.filter_mut() = f;
+        tracer.set_trace_simd(opts.trace_simd);
+        if let Some(ref f) = opts.filter {
+            *tracer.filter_mut() = f.clone();
         }
         let finished = self.run_trace_slice(clamped_start, clamped_end, tracer)?;
         Ok(TraceSliceSummary {
@@ -2998,6 +3213,67 @@ impl TimeTravelPlayer {
             end_insn: clamped_end,
             recorded_insns: finished.stats.recorded_insns,
             ext_records: finished.stats.recorded_ext,
+        })
+    }
+
+    /// 按需在内存中以每线程独立 `ThreadTracePool` 提取 `[start_insn, end_insn)` 时间旅行窗口
+    pub fn trace_slice_per_thread_in_memory(
+        &mut self,
+        start_insn: u64,
+        end_insn: u64,
+        opts: &TraceSliceOptions,
+    ) -> EmuResult<BTreeMap<u64, BinaryTracer>> {
+        let (clamped_start, clamped_end) = self.validate_and_clamp_slice(start_insn, end_insn)?;
+        let slice_len = usize::try_from(clamped_end - clamped_start).map_err(|_| {
+            EmuError::Backend(format!(
+                "trace_slice 窗口过大超出内存寻址范围: [{clamped_start}, {clamped_end})"
+            ))
+        })?;
+        let cap = if slice_len == 0 {
+            0
+        } else if opts.level == TraceLevel::Full || opts.trace_simd {
+            slice_len.saturating_mul(2).saturating_add(4096)
+        } else {
+            slice_len.saturating_add(4096)
+        };
+        let (map, _) = self.run_per_thread_trace_slice(
+            clamped_start,
+            clamped_end,
+            ThreadTraceMode::in_memory(cap),
+            opts,
+        )?;
+        Ok(map)
+    }
+
+    /// 按需以每线程独立 `ThreadTracePool` 将 `[start_insn, end_insn)` 落盘到 `out_dir`
+    /// （生成 `threads.json` + `tid_<tid>.idx`/`.ext` + 伴生 `.modules`）
+    pub fn trace_slice_per_thread_to_dir(
+        &mut self,
+        start_insn: u64,
+        end_insn: u64,
+        opts: &TraceSliceOptions,
+        out_dir: impl AsRef<Path>,
+    ) -> EmuResult<PerThreadTraceSliceSummary> {
+        let (clamped_start, clamped_end) = self.validate_and_clamp_slice(start_insn, end_insn)?;
+        let out_dir = out_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&out_dir)?;
+        let slice_len = usize::try_from(clamped_end - clamped_start).map_err(|_| {
+            EmuError::Backend(format!(
+                "trace_slice 窗口过大超出内存映射范围: [{clamped_start}, {clamped_end})"
+            ))
+        })?;
+        let cap = slice_len.saturating_add(4096).max(1);
+        let (_, threads) = self.run_per_thread_trace_slice(
+            clamped_start,
+            clamped_end,
+            ThreadTraceMode::directory_with_capacity(&out_dir, cap),
+            opts,
+        )?;
+        Ok(PerThreadTraceSliceSummary {
+            out_dir,
+            start_insn: clamped_start,
+            end_insn: clamped_end,
+            threads,
         })
     }
 

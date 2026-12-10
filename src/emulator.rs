@@ -78,17 +78,19 @@ pub struct EmuState {
 impl EmuState {
     #[inline]
     pub(crate) fn invalidate_all_tracer_insn_caches(&mut self) {
-        self.tracer.invalidate_insn_cache();
         if let Some(pool) = self.thread_trace_pool.as_mut() {
             pool.invalidate_all_insn_caches();
+        } else {
+            self.tracer.invalidate_insn_cache();
         }
     }
 
     #[inline]
     pub(crate) fn invalidate_all_tracer_insn_range(&mut self, addr: u64, size: usize) {
-        self.tracer.invalidate_insn_range(addr, size);
         if let Some(pool) = self.thread_trace_pool.as_mut() {
             pool.invalidate_all_insn_range(addr, size);
+        } else {
+            self.tracer.invalidate_insn_range(addr, size);
         }
     }
 
@@ -2100,6 +2102,28 @@ impl AndroidEmulator {
         };
         let active_tracer = std::mem::replace(&mut d.tracer, BinaryTracer::new_in_memory(0));
         pool.into_map(active_tracer)
+    }
+
+    /// 启用或关闭 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 扩展追踪（默认关闭，零开销）
+    ///
+    /// 若当前处于每线程独立 Trace 模式，自动同步至池内全部线程。
+    pub fn set_trace_simd(&mut self, enable: bool) {
+        let d = self.engine.get_data_mut();
+        if let Some(pool) = d.thread_trace_pool.as_mut() {
+            pool.set_trace_simd(&mut d.tracer, enable);
+        } else {
+            d.tracer.set_trace_simd(enable);
+        }
+    }
+
+    /// 查询当前 Tracer 是否启用 NEON/SIMD (`Q0..=Q31`) 与 `NZCV` 追踪
+    pub fn trace_simd(&self) -> bool {
+        let d = self.engine.get_data();
+        if let Some(pool) = d.thread_trace_pool.as_ref() {
+            pool.trace_simd()
+        } else {
+            d.tracer.trace_simd()
+        }
     }
 
     /// 暂停当前 Trace 录制（保留已录数据与 Hook，可随时 `resume_tracing()` 继续）
