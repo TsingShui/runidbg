@@ -402,11 +402,16 @@ impl AndroidEmulatorBuilder {
             fast_block_after_ttd_recorder: false,
         };
         let mut engine: CpuEngine<EmuState> = match self.backend {
-            BackendKind::Unicorn => CpuEngine::Unicorn(Unicorn::new_with_data(
-                Arch::ARM64,
-                Mode::LITTLE_ENDIAN,
-                placeholder,
-            )?),
+            BackendKind::Unicorn => {
+                let mut uc = Unicorn::new_with_data(
+                    Arch::ARM64,
+                    Mode::LITTLE_ENDIAN,
+                    placeholder,
+                )?;
+                // 启用 ARMv8.x MAX CPU 模型（支持 FEAT_LSE 原子指令等），与 Dynarmic 及 /proc/cpuinfo 对齐
+                let _ = uc.ctl_set_cpu_model(unicorn_engine::Arm64CpuModel::MAX as i32);
+                CpuEngine::Unicorn(uc)
+            }
             BackendKind::Dynarmic => {
                 #[cfg(feature = "dynarmic")]
                 {
@@ -1328,15 +1333,40 @@ impl AndroidEmulator {
                     d.tracer.clear_pending_fast_block();
                     d.tracer.mark_regs_dirty();
                 }
+                uc.get_data_mut().vfs.unhandled_intr = None;
                 let res = uc.emu_start(cur_pc, RET_MAGIC_ADDR, remaining_us, max_insns);
                 {
                     let handle = uc.get_handle();
-                    let tracer = &mut uc.get_data_mut().tracer;
-                    tracer.flush_pending_at_emu_exit(handle, res.is_err());
-                    tracer.mark_regs_dirty();
+                    let d = uc.get_data_mut();
+                    let is_fault = res.is_err() || d.vfs.unhandled_intr.is_some();
+                    d.tracer.flush_pending_at_emu_exit(handle, is_fault);
+                    d.tracer.mark_regs_dirty();
                 }
                 res
             };
+            if let Some((intno, fault_pc)) =
+                self.engine.get_data_mut().vfs.unhandled_intr.take()
+            {
+                if let Some(ref rec) = self.tt_recorder {
+                    rec.on_guest_crash();
+                }
+                let report = CrashReport::capture(
+                    &self.engine,
+                    &self.linker,
+                    &self.engine.get_data().mem,
+                    self.engine.get_data().vfs.breadcrumbs(),
+                    format!("Unicorn(UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x})"),
+                );
+                tracing::error!(
+                    target: "runidbg::crash",
+                    pc = format_args!("0x{:016x}", report.pc),
+                    location = %report.pc_location,
+                    reason = %report.reason,
+                    "\n{report}"
+                );
+                self.last_crash = Some(report.clone());
+                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
+            }
             if let Err(uc_err) = exec_res {
                 if let Some(ref rec) = self.tt_recorder {
                     rec.on_guest_crash();

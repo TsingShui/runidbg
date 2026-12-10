@@ -1986,3 +1986,42 @@ fn test_quickjs_per_thread_simd_rtrace_v2_and_tt_trace_slice() {
     JsRunner::run_source_with_args(script, &arg_strings)
         .expect("QuickJS end-to-end test for new APIs failed");
 }
+
+#[test]
+fn test_unicorn_lse_atomics_and_unhandled_udef_fast_crash() {
+    use runidbg_arm64_emu_tracer::error::EmuError;
+
+    // 1. Default AndroidEmulator (Unicorn Arm64CpuModel::MAX) executes ARMv8.1 LSE atomics cleanly
+    let mut emu = AndroidEmulator::builder().build().expect("build emu");
+    let code_base = 0x4700_0000u64;
+    let data_base = 0x4701_0000u64;
+    map_rwx_tracked(&mut emu, code_base, 0x4000, "lse_code");
+    map_rwx_tracked(&mut emu, data_base, 0x4000, "lse_data");
+    write_u64(&mut emu, data_base, 10);
+
+    // ldaddal x1, x2, [x0] (0xf8e1_0002), add x0, x2, #0, ret
+    let words: [u32; 3] = [0xf8e1_0002, 0xaa02_03e0, 0xd65f_03c0];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    emu.cpu_mut().mem_write(code_base, &bytes).unwrap();
+    let old_val = emu.call_address(code_base, &[data_base, 32]).expect("LSE ldaddal");
+    assert_eq!(old_val, 10);
+    assert_eq!(read_u64(&emu, data_base), 42);
+
+    // 2. Undefined instruction (UDF #0 = 0x0000_0000) fails fast with GuestCrash instead of spinning
+    let udef_pc = code_base + 0x100;
+    emu.cpu_mut().mem_write(udef_pc, &0u32.to_le_bytes()).unwrap();
+    let err = emu
+        .call_address(udef_pc, &[])
+        .expect_err("UDF #0 must fail fast with GuestCrash");
+    match err {
+        EmuError::GuestCrash(report) => {
+            assert!(
+                report.reason.contains("UNHANDLED_EXCP") || report.reason.contains("INSN_INVALID"),
+                "unexpected crash reason: {}",
+                report.reason
+            );
+            assert_eq!(report.pc, udef_pc);
+        }
+        other => panic!("expected GuestCrash for UDF #0, got {other:?}"),
+    }
+}

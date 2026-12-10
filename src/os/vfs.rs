@@ -153,6 +153,8 @@ pub struct VirtualFs {
     replay_host_files: HashMap<String, Vec<u8>>,
     /// Guest 主动触发的进程退出/中止标记（供 `abort()` / `exit()` / `SYS_exit*` / JNI `FatalError` 通知调度循环安全停止，区别于时间片耗尽或超时）
     pub stop_requested: bool,
+    /// Unicorn 非 SVC 异常中断（如 `EXCP_UDEF`）记录，避免 `add_intr_hook` 静默返回导致原地死循环
+    pub unhandled_intr: Option<(u32, u64)>,
 }
 
 impl Default for VirtualFs {
@@ -244,6 +246,7 @@ impl VirtualFs {
             tt_bus: None,
             replay_host_files: HashMap::new(),
             stop_requested: false,
+            unhandled_intr: None,
         }
     }
 
@@ -439,6 +442,7 @@ impl VirtualFs {
         self.popen_outputs = state.popen_outputs.into_iter().collect();
         self.auxv_overrides = state.auxv_overrides.into_iter().collect();
         self.stop_requested = false;
+        self.unhandled_intr = None;
     }
 
     pub fn breadcrumbs(&self) -> &BreadcrumbRing {

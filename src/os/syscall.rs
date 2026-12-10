@@ -181,6 +181,9 @@ where
 {
     let hook_id = uc.add_intr_hook(move |uc, intno| {
         if intno != ARM64_EXCP_SWI {
+            let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+            get_state(uc.get_data_mut()).1.unhandled_intr = Some((intno, pc));
+            let _ = uc.emu_stop();
             return;
         }
 
