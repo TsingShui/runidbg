@@ -68,6 +68,29 @@ const PC_REG_ID: i32 = RegisterARM64::PC as i32;
 const INSN_CACHE_SIZE: usize = 65_536;
 const INSN_CACHE_MASK: usize = INSN_CACHE_SIZE - 1;
 
+/// `TraceLevel::Fast` 基本块缓存槽位数（16,384 × 16B = 256 KiB，按需懒分配；单次查表命中整块连续机器码）
+const FAST_BLOCK_CACHE_SIZE: usize = 16_384;
+const FAST_BLOCK_CACHE_MASK: usize = FAST_BLOCK_CACHE_SIZE - 1;
+/// `TraceLevel::Fast` 机器码连续 Slab 上限（524,288 × 4B = 2 MiB，超出后安全重置）
+const MAX_FAST_OPCODE_SLAB: usize = 524_288;
+const FAST_BLOCK_FLAG_CACHE_SYNC: u32 = 1u32 << 31;
+const FAST_BLOCK_FLAG_WHOLE_ACCEPTED: u32 = 1u32 << 30;
+const FAST_BLOCK_FLAG_FAST_COMMIT: u32 =
+    FAST_BLOCK_FLAG_CACHE_SYNC | FAST_BLOCK_FLAG_WHOLE_ACCEPTED;
+const FAST_BLOCK_LEN_MASK: u32 = 0x3FFF_FFFF;
+
+#[cfg(target_endian = "little")]
+const _: () = {
+    assert!(std::mem::size_of::<TraceRecord>() == 32);
+    assert!(std::mem::offset_of!(TraceRecord, pc) == 0);
+    assert!(std::mem::offset_of!(TraceRecord, opcode) == 8);
+    assert!(std::mem::offset_of!(TraceRecord, reg_diff_mask) == 12);
+    assert!(std::mem::offset_of!(TraceRecord, primary_reg_id) == 16);
+    assert!(std::mem::offset_of!(TraceRecord, _reserved) == 17);
+    assert!(std::mem::offset_of!(TraceRecord, primary_reg_val) == 20);
+    assert!(std::mem::offset_of!(TraceRecord, seq_low32) == 28);
+};
+
 /// 保守全量寄存器写掩码：强制下一步执行单次零分配 32-reg `uc_reg_read_batch`
 const FULL_REG_MASK: u32 = u32::MAX;
 
@@ -89,6 +112,334 @@ impl InsnCacheEntry {
         opcode: 0,
         write_mask: FULL_REG_MASK,
     };
+}
+
+/// `TraceLevel::Fast` 基本块直接映射缓存槽与挂起待提交槽（紧凑 16 字节，零每指令 tag 校验）
+///
+/// - `len_and_flags == 0` 表示空槽位 / 无挂起块；
+/// - bits `0..30`: TB 指令数（`size >> 2`）；
+/// - bit `30` (`FAST_BLOCK_FLAG_WHOLE_ACCEPTED`): 整块完全落在 `FastRangeSet` 内，无需逐条/区间裁剪；
+/// - bit `31` (`FAST_BLOCK_FLAG_CACHE_SYNC`): 块内包含 `ISB`/`IC`/`DC` 缓存同步指令。
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct FastBlockEntry {
+    /// TB / 子段起始地址（`u64::MAX` 表示空槽位）
+    pc: u64,
+    /// 在 `fast_opcode_slab` 中的起始索引（`u32::MAX` 表示暂停态未填充）
+    slab_off: u32,
+    /// 低 30 位指令数 + bit30 整块放行标记 + bit31 缓存同步标记
+    len_and_flags: u32,
+}
+
+impl FastBlockEntry {
+    const EMPTY: Self = Self {
+        pc: u64::MAX,
+        slab_off: u32::MAX,
+        len_and_flags: 0,
+    };
+
+    #[inline(always)]
+    const fn is_empty(self) -> bool {
+        self.len_and_flags == 0
+    }
+
+    #[inline(always)]
+    const fn insn_count(self) -> usize {
+        (self.len_and_flags & FAST_BLOCK_LEN_MASK) as usize
+    }
+
+    #[inline(always)]
+    const fn end_pc(self) -> u64 {
+        self.pc.wrapping_add(((self.len_and_flags & FAST_BLOCK_LEN_MASK) as u64) << 2)
+    }
+
+    #[inline(always)]
+    const fn has_cache_sync(self) -> bool {
+        (self.len_and_flags & FAST_BLOCK_FLAG_CACHE_SYNC) != 0
+    }
+}
+
+/// 预计算的 `filter ∩ hook_ranges` 闭区间集合，支持 O(1) 整块 TB 放行与非对齐边界精确裁剪
+#[derive(Clone, Debug)]
+enum FastRangeSet {
+    All,
+    Empty,
+    Single(u64, u64),
+    Multi(Vec<(u64, u64)>),
+}
+
+impl FastRangeSet {
+    fn build(filter: &TraceFilter, hook_ranges: &[(u64, u64)]) -> Self {
+        let filter_raw = filter.allow_ranges();
+        let filter_all = filter_raw.is_empty();
+        let hook_all = hook_ranges.is_empty();
+
+        if filter_all && hook_all {
+            return Self::All;
+        }
+
+        let f_merged: Vec<(u64, u64)> = if filter_all {
+            vec![(0, u64::MAX)]
+        } else {
+            let m = merge_allow_ranges_for_unicorn(filter_raw);
+            if m.is_empty() {
+                return Self::Empty;
+            }
+            m
+        };
+
+        let h_merged: Vec<(u64, u64)> = if hook_all {
+            vec![(0, u64::MAX)]
+        } else {
+            let mut valid: Vec<(u64, u64)> = hook_ranges
+                .iter()
+                .copied()
+                .filter(|&(b, e)| b <= e)
+                .collect();
+            if valid.is_empty() {
+                vec![(0, u64::MAX)]
+            } else {
+                valid.sort_unstable();
+                let mut out: Vec<(u64, u64)> = Vec::with_capacity(valid.len());
+                let (mut cs, mut ce) = valid[0];
+                for (s, e) in valid.into_iter().skip(1) {
+                    if s <= ce.saturating_add(1) {
+                        ce = ce.max(e);
+                    } else {
+                        out.push((cs, ce));
+                        cs = s;
+                        ce = e;
+                    }
+                }
+                out.push((cs, ce));
+                out
+            }
+        };
+
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < f_merged.len() && j < h_merged.len() {
+            let (fs, fe) = f_merged[i];
+            let (hs, he) = h_merged[j];
+            let lo = fs.max(hs);
+            let hi = fe.min(he);
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+            if fe < he {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+
+        match out.len() {
+            0 => Self::Empty,
+            1 => {
+                let (lo, hi) = out[0];
+                if lo == 0 && hi == u64::MAX {
+                    Self::All
+                } else {
+                    Self::Single(lo, hi)
+                }
+            }
+            _ => Self::Multi(out),
+        }
+    }
+
+    #[inline(always)]
+    fn is_disjoint(&self, start_pc: u64, end_pc: u64) -> bool {
+        let last_pc = end_pc.wrapping_sub(4);
+        match self {
+            Self::All => false,
+            Self::Empty => true,
+            Self::Single(lo, hi) => last_pc < *lo || start_pc > *hi,
+            Self::Multi(ranges) => !ranges.iter().any(|&(lo, hi)| last_pc >= lo && start_pc <= hi),
+        }
+    }
+
+    #[inline(always)]
+    fn contains_whole(&self, start_pc: u64, end_pc: u64) -> bool {
+        let last_pc = end_pc.wrapping_sub(4);
+        match self {
+            Self::All => true,
+            Self::Empty => false,
+            Self::Single(lo, hi) => start_pc >= *lo && last_pc <= *hi,
+            Self::Multi(ranges) => ranges.iter().any(|&(lo, hi)| start_pc >= lo && last_pc <= hi),
+        }
+    }
+}
+
+/// 将半开 ARM64 指令段 `[start_pc, end_pc)` 裁剪到闭区间 `[lo, hi]`，返回 `(sub_start, skip_insns, count)`
+#[inline(always)]
+fn clamp_block_to_single_range(
+    start_pc: u64,
+    end_pc: u64,
+    lo: u64,
+    hi: u64,
+) -> Option<(u64, usize, usize)> {
+    let n_insns = ((end_pc - start_pc) >> 2) as usize;
+    if n_insns == 0 {
+        return None;
+    }
+    let last_pc = end_pc - 4;
+    if start_pc >= lo && last_pc <= hi {
+        return Some((start_pc, 0, n_insns));
+    }
+    if last_pc < lo || start_pc > hi {
+        return None;
+    }
+    let skip = if start_pc < lo {
+        (lo - start_pc).div_ceil(4) as usize
+    } else {
+        0
+    };
+    let max_idx = (((hi - start_pc) >> 2) as usize).min(n_insns - 1);
+    if skip > max_idx {
+        return None;
+    }
+    let count = max_idx - skip + 1;
+    let sub_start = start_pc.wrapping_add((skip as u64) << 2);
+    Some((sub_start, skip, count))
+}
+
+/// 按 4×u64 宽存储批量写出 `TraceLevel::Fast` 记录（AArch64 上编译为每条记录 2 条 `STP` 指令）
+#[inline(always)]
+unsafe fn write_fast_records_raw(
+    dst: *mut TraceRecord,
+    src: *const u32,
+    start_pc: u64,
+    seq_base: u32,
+    to_write: usize,
+    is_first_record: bool,
+) {
+    #[cfg(target_endian = "little")]
+    {
+        let out = dst.cast::<[u64; 4]>();
+        let mut pc = start_pc;
+        let mut seq = seq_base;
+        let mut i = 0usize;
+        while i < to_write {
+            let opcode = *src.add(i);
+            let words = [pc, u64::from(opcode), 0xFFu64, u64::from(seq) << 32];
+            ptr::write_unaligned(out.add(i), words);
+            pc = pc.wrapping_add(4);
+            seq = seq.wrapping_add(1);
+            i += 1;
+        }
+        if is_first_record {
+            ptr::write_unaligned(dst.cast::<u64>().add(2), 0x0001_00FFu64);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut pc = start_pc;
+        let mut seq = seq_base;
+        let mut i = 0usize;
+        while i < to_write {
+            let opcode = *src.add(i);
+            ptr::write_unaligned(
+                dst.add(i),
+                TraceRecord {
+                    pc,
+                    opcode,
+                    reg_diff_mask: 0,
+                    primary_reg_id: 0xFF,
+                    _reserved: [0, 0, 0],
+                    primary_reg_val: 0,
+                    seq_low32: seq,
+                },
+            );
+            pc = pc.wrapping_add(4);
+            seq = seq.wrapping_add(1);
+            i += 1;
+        }
+        if is_first_record {
+            let mut first = ptr::read_unaligned(dst);
+            first._reserved[1] = 1u8;
+            ptr::write_unaligned(dst, first);
+        }
+    }
+}
+
+/// 批量零分支向主索引流写入 `TraceLevel::Fast` 连续指令记录
+#[inline(always)]
+fn push_fast_records_bulk(
+    sink: &mut TraceSink,
+    stats: &mut TraceStats,
+    last_seq_low32: &mut u32,
+    last_pc: &mut u64,
+    start_pc: u64,
+    opcodes: &[u32],
+) {
+    let n = opcodes.len();
+    if n == 0 {
+        return;
+    }
+    let seq_base = stats.total_insns;
+    stats.total_insns += n as u64;
+    *last_seq_low32 = seq_base.wrapping_add((n - 1) as u64) as u32;
+    *last_pc = start_pc.wrapping_add(((n - 1) as u64) << 2);
+
+    let is_first_record = stats.recorded_insns == 0;
+    match sink {
+        TraceSink::Mmap {
+            mmap,
+            max_records,
+            written,
+            ..
+        } => {
+            let avail = max_records.saturating_sub(*written);
+            let to_write = n.min(avail);
+            let dropped = n - to_write;
+            if to_write > 0 {
+                let offset = *written * size_of::<TraceRecord>();
+                // SAFETY: `(*written + to_write) * size_of::<TraceRecord>() <= mmap.len()`，
+                // `opcodes.len() >= to_write`，通过 `write_unaligned` 安全批量写入 packed 结构。
+                unsafe {
+                    let dst = mmap.as_mut_ptr().add(offset) as *mut TraceRecord;
+                    write_fast_records_raw(
+                        dst,
+                        opcodes.as_ptr(),
+                        start_pc,
+                        seq_base as u32,
+                        to_write,
+                        is_first_record,
+                    );
+                }
+                *written += to_write;
+                stats.recorded_insns += to_write as u64;
+            }
+            if dropped > 0 {
+                stats.dropped_insns += dropped as u64;
+            }
+        }
+        TraceSink::Memory(buf) => {
+            let avail = buf.capacity().saturating_sub(buf.len());
+            let to_write = n.min(avail);
+            let dropped = n - to_write;
+            if to_write > 0 {
+                let old_len = buf.len();
+                // SAFETY: `old_len + to_write <= buf.capacity()`，`TraceRecord` 为 POD `Copy` 类型。
+                unsafe {
+                    let dst = buf.as_mut_ptr().add(old_len);
+                    write_fast_records_raw(
+                        dst,
+                        opcodes.as_ptr(),
+                        start_pc,
+                        seq_base as u32,
+                        to_write,
+                        is_first_record,
+                    );
+                    buf.set_len(old_len + to_write);
+                }
+                stats.recorded_insns += to_write as u64;
+            }
+            if dropped > 0 {
+                stats.dropped_insns += dropped as u64;
+            }
+        }
+    }
 }
 
 /// `TraceLevel::Full` 内存回调的 PC 归属快速判定模式
@@ -956,8 +1307,23 @@ pub struct BinaryTracer {
     expected_next_pc1: u64,
     /// `TraceLevel::Full` 内存回调的 PC 快速判定模式
     last_pc_mem_mode: MemCheckMode,
-    /// 当前挂载在 Unicorn 上的 `UC_HOOK_CODE` 闭区间 `[begin, end]` 列表（空表示覆盖全地址空间）
+    /// 当前挂载在 Unicorn 上的 `UC_HOOK_CODE` / `UC_HOOK_BLOCK` 精确追踪闭区间 `[begin, end]` 列表（空表示覆盖全地址空间）
     hook_ranges: Vec<(u64, u64)>,
+    /// `TraceLevel::Fast` 专用基本块直接映射缓存（仅 `Fast` 挂载时懒分配）
+    fast_block_cache: Box<[FastBlockEntry]>,
+    /// `TraceLevel::Fast` 连续 ARM64 机器码 Slab（命中零 FFI 批量写出）
+    fast_opcode_slab: Vec<u32>,
+    /// 若缓存失效发生时仍有 `pending_fast_block` 未提交，延迟至其提交后再清空 Slab 以保留 SMC 前真实已执行指令码
+    slab_reset_pending: bool,
+    /// `TraceLevel::Fast` 挂起待提交基本块（`len_and_flags == 0` 表示空）
+    pending_fast_block: FastBlockEntry,
+    /// 若外部块钩子在 `UC_HOOK_BLOCK` 链中改写 `PC` 中止当前未执行 TB 并触发重译（且 `Fast` 钩子排在其后），
+    /// 跳过本轮将 `addr` 入队，避免重译后双重提交该未执行 TB（`u64::MAX` 表示无）
+    skip_queue_once_pc: u64,
+    /// 预计算的 `filter ∩ hook_ranges` 快速区间集
+    fast_range_set: FastRangeSet,
+    /// `fast_range_set` 对应的 `TraceFilter::generation`
+    fast_range_filter_gen: u64,
     pub stats: TraceStats,
 }
 
@@ -998,6 +1364,13 @@ impl BinaryTracer {
             expected_next_pc1: u64::MAX,
             last_pc_mem_mode: MemCheckMode::CheckPc,
             hook_ranges: Vec::new(),
+            fast_block_cache: Box::new([]),
+            fast_opcode_slab: Vec::new(),
+            slab_reset_pending: false,
+            pending_fast_block: FastBlockEntry::EMPTY,
+            skip_queue_once_pc: u64::MAX,
+            fast_range_set: FastRangeSet::All,
+            fast_range_filter_gen: 0,
             stats: TraceStats::default(),
         }
     }
@@ -1035,6 +1408,13 @@ impl BinaryTracer {
             expected_next_pc1: u64::MAX,
             last_pc_mem_mode: MemCheckMode::CheckPc,
             hook_ranges: Vec::new(),
+            fast_block_cache: Box::new([]),
+            fast_opcode_slab: Vec::new(),
+            slab_reset_pending: false,
+            pending_fast_block: FastBlockEntry::EMPTY,
+            skip_queue_once_pc: u64::MAX,
+            fast_range_set: FastRangeSet::All,
+            fast_range_filter_gen: 0,
             stats: TraceStats::default(),
         })
     }
@@ -1087,6 +1467,13 @@ impl BinaryTracer {
             expected_next_pc1: u64::MAX,
             last_pc_mem_mode: MemCheckMode::CheckPc,
             hook_ranges: Vec::new(),
+            fast_block_cache: Box::new([]),
+            fast_opcode_slab: Vec::new(),
+            slab_reset_pending: false,
+            pending_fast_block: FastBlockEntry::EMPTY,
+            skip_queue_once_pc: u64::MAX,
+            fast_range_set: FastRangeSet::All,
+            fast_range_filter_gen: 0,
             stats: TraceStats::default(),
         })
     }
@@ -1119,6 +1506,12 @@ impl BinaryTracer {
         self.switch.clone()
     }
 
+    /// 注入共享的无锁开关句柄（供每线程 `ThreadTracePool` 让所有线程共享同一启停开关与恢复代际）
+    #[inline]
+    pub(crate) fn set_switch(&mut self, switch: TraceSwitch) {
+        self.switch = switch;
+    }
+
     /// 设置当前录制关联的多模块基址表（用于离线自动解析 `libxxx.so+0xoffset`）
     pub fn set_modules(&mut self, modules: Vec<TraceModuleInfo>) {
         self.modules = modules;
@@ -1134,6 +1527,17 @@ impl BinaryTracer {
     #[inline]
     pub fn set_record_entry_regs(&mut self, enable: bool) {
         self.record_entry_regs = enable;
+    }
+
+    #[inline]
+    pub fn record_entry_regs(&self) -> bool {
+        self.record_entry_regs
+    }
+
+    /// 更新当前挂载在 Unicorn 上的 `UC_HOOK_CODE` 闭区间元数据（供每线程池同步窄钩子边界）
+    pub(crate) fn set_hook_ranges(&mut self, hook_ranges: Vec<(u64, u64)>) {
+        self.hook_ranges = hook_ranges;
+        self.rebuild_fast_range_set();
     }
 
     #[inline]
@@ -1157,7 +1561,16 @@ impl BinaryTracer {
     pub fn set_level(&mut self, level: TraceLevel) {
         if self.level != level {
             self.level = level;
-            // Fast -> RegDelta/Full 切换时刷新指令缓存以便按需计算精确写掩码
+            if level != TraceLevel::Fast && matches!(self.ext_sink, ExtSink::Disabled) {
+                if let TraceSink::Memory(ref buf) = self.sink {
+                    self.ext_sink =
+                        ExtSink::Memory(Vec::with_capacity(buf.capacity().saturating_mul(2)));
+                }
+            }
+            self.pending_fast_block = FastBlockEntry::EMPTY;
+            self.slab_reset_pending = false;
+            self.skip_queue_once_pc = u64::MAX;
+            // Fast <-> RegDelta/Full 切换时刷新指令与基本块缓存以便按需计算精确写掩码
             self.invalidate_insn_cache();
             self.mark_regs_dirty();
         }
@@ -1202,7 +1615,7 @@ impl BinaryTracer {
         }
     }
 
-    /// 懒分配直接映射指令缓存（仅在实际挂载/执行 Tracer 时分配，占位实例零内存开销）
+    /// 懒分配直接映射指令缓存（仅在实际挂载/执行非 `Fast` Tracer 时分配，占位实例零内存开销）
     #[inline]
     pub(crate) fn ensure_insn_cache(&mut self) {
         if self.insn_cache.is_empty() {
@@ -1212,13 +1625,55 @@ impl BinaryTracer {
         }
     }
 
-    /// 全量失效指令缓存（O(1) 空表快速跳过；代码段加载 / unmap / 快照或磁带恢复 / `ISB` / `IC` / `DC` 时调用）
+    /// 懒分配 `TraceLevel::Fast` 基本块直接映射缓存（256 KiB）
+    #[inline]
+    pub(crate) fn ensure_fast_block_cache(&mut self) {
+        if self.fast_block_cache.is_empty() {
+            self.fast_block_cache =
+                vec![FastBlockEntry::EMPTY; FAST_BLOCK_CACHE_SIZE].into_boxed_slice();
+            if self.fast_opcode_slab.capacity() < 4096 {
+                self.fast_opcode_slab.reserve(4096);
+            }
+        }
+    }
+
+    /// 重建 `FastRangeSet`（当挂载或 `TraceFilter` 代际变化时调用；同步清除基本块缓存以刷新 `WHOLE_ACCEPTED` 标记）
+    #[cold]
+    fn rebuild_fast_range_set(&mut self) {
+        self.fast_range_set = FastRangeSet::build(&self.filter, &self.hook_ranges);
+        self.fast_range_filter_gen = self.filter.generation();
+        if !self.fast_block_cache.is_empty() {
+            self.fast_block_cache.fill(FastBlockEntry::EMPTY);
+            if self.pending_fast_block.is_empty() {
+                self.fast_opcode_slab.clear();
+                self.slab_reset_pending = false;
+            } else {
+                self.slab_reset_pending = true;
+            }
+        }
+    }
+
+    /// 全量失效指令缓存与基本块缓存（O(1) 空表快速跳过；代码段加载 / unmap / 快照或磁带恢复 / `ISB` / `IC` / `DC` 时调用）
     #[inline]
     pub fn invalidate_insn_cache(&mut self) {
-        if self.insn_cache.is_empty() || self.cached_pc_min > self.cached_pc_max {
+        if (self.insn_cache.is_empty() && self.fast_block_cache.is_empty())
+            || self.cached_pc_min > self.cached_pc_max
+        {
             return;
         }
-        self.insn_cache.fill(InsnCacheEntry::EMPTY);
+        if !self.insn_cache.is_empty() {
+            self.insn_cache.fill(InsnCacheEntry::EMPTY);
+        }
+        if !self.fast_block_cache.is_empty() {
+            self.fast_block_cache.fill(FastBlockEntry::EMPTY);
+            if self.pending_fast_block.is_empty() {
+                self.fast_opcode_slab.clear();
+                self.slab_reset_pending = false;
+            } else {
+                // 延迟到当前挂起块提交后再清空 Slab，确保正在执行的 TB 保留 SMC 前的真实指令码
+                self.slab_reset_pending = true;
+            }
+        }
         self.cached_pc_min = u64::MAX;
         self.cached_pc_max = 0;
     }
@@ -1239,24 +1694,36 @@ impl BinaryTracer {
 
     #[cold]
     fn invalidate_insn_range_slow(&mut self, addr: u64, size: usize) {
-        if self.insn_cache.is_empty() {
+        if self.insn_cache.is_empty() && self.fast_block_cache.is_empty() {
             return;
         }
         if size > 4096 {
             self.invalidate_insn_cache();
             return;
         }
-        let end = addr.saturating_add(size as u64);
-        let mut p = addr & !3u64;
-        let last = end.saturating_sub(1) & !3u64;
-        while p <= last {
-            let idx = ((p >> 2) as usize) & INSN_CACHE_MASK;
-            if self.insn_cache[idx].pc == p {
-                self.insn_cache[idx].pc = u64::MAX;
+        // 基本块缓存按 TB 起始 PC 索引，区间写入可能命中 TB 中部 -> 整表保守失效（仅 SMC/热补丁冷路径触发）
+        if !self.fast_block_cache.is_empty() {
+            self.fast_block_cache.fill(FastBlockEntry::EMPTY);
+            if self.pending_fast_block.is_empty() {
+                self.fast_opcode_slab.clear();
+                self.slab_reset_pending = false;
+            } else {
+                self.slab_reset_pending = true;
             }
-            match p.checked_add(4) {
-                Some(next) => p = next,
-                None => break,
+        }
+        if !self.insn_cache.is_empty() {
+            let end = addr.saturating_add(size as u64);
+            let mut p = addr & !3u64;
+            let last = end.saturating_sub(1) & !3u64;
+            while p <= last {
+                let idx = ((p >> 2) as usize) & INSN_CACHE_MASK;
+                if self.insn_cache[idx].pc == p {
+                    self.insn_cache[idx].pc = u64::MAX;
+                }
+                match p.checked_add(4) {
+                    Some(next) => p = next,
+                    None => break,
+                }
             }
         }
     }
@@ -1267,12 +1734,714 @@ impl BinaryTracer {
         initial_active: bool,
         hook_ranges: Vec<(u64, u64)>,
     ) {
-        self.ensure_insn_cache();
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        self.slab_reset_pending = false;
+        self.skip_queue_once_pc = u64::MAX;
+        if self.level == TraceLevel::Fast {
+            self.ensure_fast_block_cache();
+        } else {
+            self.ensure_insn_cache();
+        }
         self.invalidate_insn_cache();
         self.mark_regs_dirty();
         self.last_pc_mem_mode = MemCheckMode::CheckPc;
         self.hook_ranges = hook_ranges;
+        self.rebuild_fast_range_set();
         self.set_active(initial_active);
+    }
+
+    /// 查询或填充 `TraceLevel::Fast` 基本块机器码缓存（命中零 FFI，未命中单次 `uc_mem_read` 批量读入 Slab）
+    #[inline(always)]
+    fn lookup_or_fill_fast_block_entry(
+        &mut self,
+        handle: *mut uc_engine,
+        addr: u64,
+        size: u32,
+    ) -> FastBlockEntry {
+        let n_insns = size >> 2;
+        if self.fast_block_cache.is_empty() {
+            self.ensure_fast_block_cache();
+        }
+        let idx = (((addr >> 2) ^ (addr >> 15)) as usize) & FAST_BLOCK_CACHE_MASK;
+        // SAFETY: `fast_block_cache.len() == FAST_BLOCK_CACHE_SIZE` 且 `idx <= FAST_BLOCK_CACHE_MASK`
+        let entry = unsafe { *self.fast_block_cache.get_unchecked(idx) };
+        if entry.pc == addr && (entry.len_and_flags & FAST_BLOCK_LEN_MASK) == n_insns {
+            return entry;
+        }
+        self.fill_fast_block_cache_miss(handle, addr, size, idx)
+    }
+
+    #[cold]
+    fn fill_fast_block_cache_miss(
+        &mut self,
+        handle: *mut uc_engine,
+        addr: u64,
+        size: u32,
+        idx: usize,
+    ) -> FastBlockEntry {
+        let n_insns = (size >> 2) as usize;
+        let byte_len = size as usize;
+        if n_insns == 0 {
+            return FastBlockEntry::EMPTY;
+        }
+        let Some(end_pc) = addr.checked_add(u64::from(size)) else {
+            return FastBlockEntry::EMPTY;
+        };
+        if self.filter.generation() != self.fast_range_filter_gen {
+            self.rebuild_fast_range_set();
+        }
+        // Slab 达上限时仅在无挂起块时清空复用，绝不破坏尚未提交的 `pending_fast_block`
+        if self.fast_opcode_slab.len().saturating_add(n_insns) > MAX_FAST_OPCODE_SLAB
+            && self.pending_fast_block.is_empty()
+        {
+            self.fast_block_cache.fill(FastBlockEntry::EMPTY);
+            self.fast_opcode_slab.clear();
+            self.slab_reset_pending = false;
+        }
+        let slab_off = self.fast_opcode_slab.len() as u32;
+        let mut has_cache_sync = false;
+
+        let mut stack_buf = [0u8; 4096];
+        let mut heap_buf: Vec<u8>;
+        let raw_buf: &mut [u8] = if byte_len <= stack_buf.len() {
+            &mut stack_buf[..byte_len]
+        } else {
+            heap_buf = vec![0u8; byte_len];
+            heap_buf.as_mut_slice()
+        };
+
+        // SAFETY: `handle` 为当前回调有效 `uc_engine*`，`uc_mem_read` 仅读取客体 RAM
+        let bulk_ok = unsafe {
+            uc_mem_read(
+                handle,
+                addr,
+                raw_buf.as_mut_ptr().cast::<c_void>(),
+                byte_len as u64,
+            ) == uc_error::OK
+        };
+
+        if bulk_ok {
+            self.fast_opcode_slab.reserve(n_insns);
+            for &chunk in raw_buf.as_chunks::<4>().0 {
+                let op = u32::from_le_bytes(chunk);
+                if is_cache_sync_insn(op) {
+                    has_cache_sync = true;
+                }
+                self.fast_opcode_slab.push(op);
+            }
+        } else {
+            self.fast_opcode_slab.reserve(n_insns);
+            for i in 0..n_insns {
+                let pc = addr.wrapping_add((i as u64) << 2);
+                // SAFETY: `handle` 有效
+                let op = unsafe { uc_read_insn_u32(handle, pc) }.unwrap_or(0);
+                if is_cache_sync_insn(op) {
+                    has_cache_sync = true;
+                }
+                self.fast_opcode_slab.push(op);
+            }
+        }
+
+        let whole_accepted = self.fast_range_set.contains_whole(addr, end_pc);
+        let len_and_flags = (n_insns as u32)
+            | if whole_accepted {
+                FAST_BLOCK_FLAG_WHOLE_ACCEPTED
+            } else {
+                0
+            }
+            | if has_cache_sync {
+                FAST_BLOCK_FLAG_CACHE_SYNC
+            } else {
+                0
+            };
+        let entry = FastBlockEntry {
+            pc: addr,
+            slab_off,
+            len_and_flags,
+        };
+        self.fast_block_cache[idx] = entry;
+        if addr < self.cached_pc_min {
+            self.cached_pc_min = addr;
+        }
+        let last_pc = addr.wrapping_add(((n_insns - 1) as u64) << 2);
+        if last_pc > self.cached_pc_max {
+            self.cached_pc_max = last_pc;
+        }
+        entry
+    }
+
+    /// 将 `[start_pc, commit_end_pc)` 对应的 `Fast` 基本块指令批量提交到主索引流（通用/边界路径）
+    #[cold]
+    fn commit_fast_range(
+        &mut self,
+        handle: *mut uc_engine,
+        start_pc: u64,
+        commit_end_pc: u64,
+        mut slab_off: u32,
+        mut has_cache_sync: bool,
+        cur_epoch: u64,
+    ) {
+        if commit_end_pc <= start_pc {
+            return;
+        }
+        let byte_len = commit_end_pc - start_pc;
+        let n_insns = (byte_len >> 2) as usize;
+        if n_insns == 0 {
+            return;
+        }
+        if self.filter.generation() != self.fast_range_filter_gen {
+            self.rebuild_fast_range_set();
+        }
+        if self.fast_range_set.is_disjoint(start_pc, commit_end_pc) {
+            if has_cache_sync {
+                self.invalidate_insn_cache();
+            }
+            return;
+        }
+
+        if cur_epoch != self.last_active_epoch {
+            self.initialized = false;
+            self.last_active_epoch = cur_epoch;
+            self.regs_dirty = true;
+        }
+
+        // 若此前在暂停态进入该块（未填缓存）或 Slab 失效，则按需补读一次
+        if slab_off == u32::MAX
+            || (slab_off as usize).saturating_add(n_insns) > self.fast_opcode_slab.len()
+        {
+            if handle.is_null() {
+                return;
+            }
+            let filled =
+                self.lookup_or_fill_fast_block_entry(handle, start_pc, (n_insns as u32) << 2);
+            slab_off = filled.slab_off;
+            has_cache_sync |= filled.has_cache_sync();
+            if slab_off == u32::MAX
+                || (slab_off as usize).saturating_add(n_insns) > self.fast_opcode_slab.len()
+            {
+                return;
+            }
+        }
+
+        let base_off = slab_off as usize;
+        match &self.fast_range_set {
+            FastRangeSet::All => {
+                let ops = &self.fast_opcode_slab[base_off..base_off + n_insns];
+                push_fast_records_bulk(
+                    &mut self.sink,
+                    &mut self.stats,
+                    &mut self.last_seq_low32,
+                    &mut self.last_pc,
+                    start_pc,
+                    ops,
+                );
+            }
+            FastRangeSet::Empty => {}
+            FastRangeSet::Single(lo, hi) => {
+                let (lo, hi) = (*lo, *hi);
+                if let Some((sub_start, skip, count)) =
+                    clamp_block_to_single_range(start_pc, commit_end_pc, lo, hi)
+                {
+                    let ops = &self.fast_opcode_slab[base_off + skip..base_off + skip + count];
+                    push_fast_records_bulk(
+                        &mut self.sink,
+                        &mut self.stats,
+                        &mut self.last_seq_low32,
+                        &mut self.last_pc,
+                        sub_start,
+                        ops,
+                    );
+                }
+            }
+            FastRangeSet::Multi(ranges) => {
+                let last_pc = commit_end_pc - 4;
+                if ranges.iter().any(|&(lo, hi)| start_pc >= lo && last_pc <= hi) {
+                    let ops = &self.fast_opcode_slab[base_off..base_off + n_insns];
+                    push_fast_records_bulk(
+                        &mut self.sink,
+                        &mut self.stats,
+                        &mut self.last_seq_low32,
+                        &mut self.last_pc,
+                        start_pc,
+                        ops,
+                    );
+                } else {
+                    for &(lo, hi) in ranges {
+                        if lo > last_pc {
+                            break;
+                        }
+                        if hi < start_pc {
+                            continue;
+                        }
+                        if let Some((sub_start, skip, count)) =
+                            clamp_block_to_single_range(start_pc, commit_end_pc, lo, hi)
+                        {
+                            let ops =
+                                &self.fast_opcode_slab[base_off + skip..base_off + skip + count];
+                            push_fast_records_bulk(
+                                &mut self.sink,
+                                &mut self.stats,
+                                &mut self.last_seq_low32,
+                                &mut self.last_pc,
+                                sub_start,
+                                ops,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_cache_sync {
+            self.invalidate_insn_cache();
+        }
+    }
+
+    #[inline(always)]
+    fn finish_deferred_slab_reset(&mut self) {
+        if self.slab_reset_pending && self.pending_fast_block.is_empty() {
+            self.slab_reset_pending = false;
+            if !self.fast_block_cache.is_empty() {
+                self.fast_block_cache.fill(FastBlockEntry::EMPTY);
+            }
+            self.fast_opcode_slab.clear();
+        }
+    }
+
+    #[cold]
+    fn queue_fast_block_slow(
+        &mut self,
+        handle: *mut uc_engine,
+        addr: u64,
+        size: u32,
+        active: bool,
+        idx: usize,
+    ) {
+        let Some(end_pc) = addr.checked_add(u64::from(size)) else {
+            return;
+        };
+        if self.filter.generation() != self.fast_range_filter_gen {
+            self.rebuild_fast_range_set();
+        }
+        if self.fast_range_set.is_disjoint(addr, end_pc) {
+            return;
+        }
+        if !active {
+            // 暂停态零缓存开销：仅记录当前 TB 区间以支持在 TB 入口 `TraceSwitch::resume()` 精确恢复
+            self.pending_fast_block = FastBlockEntry {
+                pc: addr,
+                slab_off: u32::MAX,
+                len_and_flags: size >> 2,
+            };
+            return;
+        }
+        if self.fast_block_cache.is_empty() {
+            self.ensure_fast_block_cache();
+        }
+        self.pending_fast_block = self.fill_fast_block_cache_miss(handle, addr, size, idx);
+    }
+
+    /// 热路径：Unicorn `UC_HOOK_BLOCK` 回调入口（仅用于 `TraceLevel::Fast` 基本块批量录制）
+    ///
+    /// 采用延迟提交（pending-block commit）模型：
+    /// 1. 下一 TB 入口提交上一完整 TB（零 FFI 缓存命中 + 单次 4×u64 批量写 `TraceRecord`）；
+    /// 2. 任意提前退出边界（`emu_start` 返回、异常/故障、`SVC`、HLE/JNI、JS Hook、线程切换、`detach`）
+    ///    均按真实 `PC` 精确截断并提交挂起块，保证与 `UC_HOOK_CODE` 100% 位精确一致。
+    #[inline(always)]
+    pub(crate) fn on_unicorn_block(&mut self, handle: *mut uc_engine, addr: u64, size: u32) {
+        let cur_sw_state = self.switch.load_state_relaxed();
+        let active = (cur_sw_state & 1) != 0;
+
+        let prev = self.pending_fast_block;
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        if !prev.is_empty() {
+            if active {
+                let cur_epoch = cur_sw_state >> 1;
+                if (prev.len_and_flags & FAST_BLOCK_FLAG_FAST_COMMIT)
+                    == FAST_BLOCK_FLAG_WHOLE_ACCEPTED
+                    && cur_epoch == self.last_active_epoch
+                    && self.filter.generation() == self.fast_range_filter_gen
+                    && !self.slab_reset_pending
+                {
+                    let n_insns = prev.insn_count();
+                    let off = prev.slab_off as usize;
+                    let ops = &self.fast_opcode_slab[off..off + n_insns];
+                    push_fast_records_bulk(
+                        &mut self.sink,
+                        &mut self.stats,
+                        &mut self.last_seq_low32,
+                        &mut self.last_pc,
+                        prev.pc,
+                        ops,
+                    );
+                } else {
+                    self.commit_fast_range(
+                        handle,
+                        prev.pc,
+                        prev.end_pc(),
+                        prev.slab_off,
+                        prev.has_cache_sync(),
+                        cur_epoch,
+                    );
+                    self.finish_deferred_slab_reset();
+                }
+            } else {
+                self.finish_deferred_slab_reset();
+            }
+        }
+
+        if size < 4 || (size & 3) != 0 {
+            return;
+        }
+        if self.skip_queue_once_pc != u64::MAX {
+            let skip_pc = self.skip_queue_once_pc;
+            self.skip_queue_once_pc = u64::MAX;
+            if skip_pc == addr {
+                return;
+            }
+        }
+        let n_insns = size >> 2;
+        let idx = (((addr >> 2) ^ (addr >> 15)) as usize) & FAST_BLOCK_CACHE_MASK;
+        if active && !self.fast_block_cache.is_empty() {
+            // SAFETY: `fast_block_cache.len() == FAST_BLOCK_CACHE_SIZE` 且 `idx <= FAST_BLOCK_CACHE_MASK`
+            let entry = unsafe { *self.fast_block_cache.get_unchecked(idx) };
+            if entry.pc == addr && (entry.len_and_flags & FAST_BLOCK_LEN_MASK) == n_insns {
+                self.pending_fast_block = entry;
+                return;
+            }
+        }
+        self.queue_fast_block_slow(handle, addr, size, active, idx);
+    }
+
+    /// `emu_start` 退出边界刷新挂起基本块：
+    /// - `is_fault == true`（访存/非法指令等同步异常）：`UC_HOOK_CODE` 在故障指令执行前已触发 -> 截断至 `fault_pc + 4`（含故障指令）；
+    /// - `is_fault == false`（`RET_MAGIC_ADDR` / `max_insns` / `emu_stop`）：`end_pc` 为下一条未执行指令 -> 截断至 `end_pc`（不含 `end_pc`）。
+    #[inline]
+    pub(crate) fn flush_pending_at_emu_exit(&mut self, handle: *mut uc_engine, is_fault: bool) {
+        let prev = self.pending_fast_block;
+        if prev.is_empty() {
+            return;
+        }
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        let cur_sw_state = self.switch.load_state_relaxed();
+        if (cur_sw_state & 1) != 0 {
+            let prev_end = prev.end_pc();
+            // SAFETY: `handle` 为当前有效 `uc_engine*`
+            let end_pc = unsafe { uc_read_pc(handle) };
+            let commit_end = if end_pc >= prev.pc && end_pc < prev_end {
+                let aligned = end_pc & !3u64;
+                if is_fault {
+                    aligned.saturating_add(4).min(prev_end)
+                } else {
+                    aligned
+                }
+            } else {
+                prev_end
+            };
+            self.commit_fast_range(
+                handle,
+                prev.pc,
+                commit_end,
+                prev.slab_off,
+                prev.has_cache_sync(),
+                cur_sw_state >> 1,
+            );
+        }
+        self.finish_deferred_slab_reset();
+    }
+
+    /// `UC_HOOK_INTR`（ARM64 `SVC #0`）边界刷新挂起基本块：
+    /// Unicorn 在触发 `EXCP_SWI` 前已将 `PC` 更新为 `svc_pc + 4`（即 TB 尾部），可完整精确提交至含 `SVC` 本身。
+    #[inline]
+    pub(crate) fn flush_pending_at_interrupt(&mut self, handle: *mut uc_engine) {
+        let prev = self.pending_fast_block;
+        if prev.is_empty() {
+            return;
+        }
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        let cur_sw_state = self.switch.load_state_relaxed();
+        if (cur_sw_state & 1) != 0 {
+            let prev_end = prev.end_pc();
+            // SAFETY: `handle` 为当前回调有效 `uc_engine*`
+            let cur_pc = unsafe { uc_read_pc(handle) };
+            let commit_end = if cur_pc >= prev.pc && cur_pc < prev_end {
+                cur_pc & !3u64
+            } else {
+                prev_end
+            };
+            self.commit_fast_range(
+                handle,
+                prev.pc,
+                commit_end,
+                prev.slab_off,
+                prev.has_cache_sync(),
+                cur_sw_state >> 1,
+            );
+        }
+        self.finish_deferred_slab_reset();
+    }
+
+    /// 在指令级回调（HLE / JNI 跳板）入口处按 `pc` 刷新挂起基本块：
+    /// - 若 `pc` 落在挂起块之外（跳板未被追踪）：立即完整提交调用方 TB（在 HLE 改写内存/让出线程/重设 PC 前）；
+    /// - 若 `pc` 落在挂起块内部：仅提交 `[start_pc, pc)`，保留 `[pc, end_pc)` 供后续继续执行或停机截断。
+    #[inline]
+    pub(crate) fn flush_pending_before_pc(&mut self, handle: *mut uc_engine, pc: u64) {
+        let prev = self.pending_fast_block;
+        if prev.is_empty() {
+            return;
+        }
+        let prev_end = prev.end_pc();
+        if pc >= prev.pc && pc < prev_end {
+            let aligned = pc & !3u64;
+            if aligned > prev.pc {
+                let cur_sw_state = self.switch.load_state_relaxed();
+                if (cur_sw_state & 1) != 0 {
+                    self.commit_fast_range(
+                        handle,
+                        prev.pc,
+                        aligned,
+                        prev.slab_off,
+                        prev.has_cache_sync(),
+                        cur_sw_state >> 1,
+                    );
+                }
+                let advance = ((aligned - prev.pc) >> 2) as u32;
+                let rem_insns = ((prev_end - aligned) >> 2) as u32;
+                let next_slab_off = if prev.slab_off != u32::MAX {
+                    prev.slab_off.saturating_add(advance)
+                } else {
+                    u32::MAX
+                };
+                self.pending_fast_block = FastBlockEntry {
+                    pc: aligned,
+                    slab_off: next_slab_off,
+                    len_and_flags: rem_insns | (prev.len_and_flags & FAST_BLOCK_FLAG_FAST_COMMIT),
+                };
+            }
+            return;
+        }
+        // `pc` 在挂起块外：上一 TB 已完整执行完毕，立即提交
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        let cur_sw_state = self.switch.load_state_relaxed();
+        if (cur_sw_state & 1) != 0 {
+            self.commit_fast_range(
+                handle,
+                prev.pc,
+                prev_end,
+                prev.slab_off,
+                prev.has_cache_sync(),
+                cur_sw_state >> 1,
+            );
+        }
+        self.finish_deferred_slab_reset();
+    }
+
+    /// 供 `switch_to_thread` / `pause_tracing` / `resume_tracing` / `detach_tracer` 等边界调用：
+    /// 若存在挂起基本块则按当前 `PC` 精确刷新提交。
+    #[inline]
+    pub(crate) fn flush_pending_block(&mut self, handle: *mut uc_engine) {
+        if self.pending_fast_block.is_empty() {
+            return;
+        }
+        self.flush_pending_at_emu_exit(handle, false);
+    }
+
+    /// 丢弃挂起基本块（快照/磁带恢复或新一轮 `emu_start` 前防御性清理）
+    #[inline(always)]
+    pub(crate) fn clear_pending_fast_block(&mut self) {
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        self.skip_queue_once_pc = u64::MAX;
+        self.finish_deferred_slab_reset();
+    }
+
+    /// 供时间旅行录制器在 `UC_HOOK_BLOCK` 中通过写 `PC = addr` 强制重译边界 TB 时调用，
+    /// 根据两者 `UC_HOOK_BLOCK` 的注册先后精确消除 `TraceLevel::Fast` 双重提交（含自循环 TB）。
+    #[inline]
+    pub(crate) fn abort_fast_block_for_retranslate(&mut self, addr: u64, fast_after_recorder: bool) {
+        if self.level != TraceLevel::Fast {
+            return;
+        }
+        if fast_after_recorder {
+            self.skip_queue_once_pc = addr;
+        } else if !self.pending_fast_block.is_empty() && self.pending_fast_block.pc == addr {
+            self.pending_fast_block = FastBlockEntry::EMPTY;
+            self.finish_deferred_slab_reset();
+        }
+    }
+
+    /// JS 指令级 Hook（`hook.code` / `hook.replace` / `hook.attach`）回调前拆分挂起块：
+    /// 提交 `addr` 之前的全部已执行指令，返回当前 TB 的排他尾部供回调后按需恢复。
+    #[cfg(feature = "js")]
+    #[inline]
+    pub(crate) fn pause_pending_at_code_hook(
+        &mut self,
+        handle: *mut uc_engine,
+        addr: u64,
+    ) -> Option<u64> {
+        let prev = self.pending_fast_block;
+        if prev.is_empty() {
+            return None;
+        }
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        let prev_end = prev.end_pc();
+        let cur_sw_state = self.switch.load_state_relaxed();
+        if addr >= prev.pc && addr < prev_end {
+            let aligned = addr & !3u64;
+            if aligned > prev.pc && (cur_sw_state & 1) != 0 {
+                self.commit_fast_range(
+                    handle,
+                    prev.pc,
+                    aligned,
+                    prev.slab_off,
+                    prev.has_cache_sync(),
+                    cur_sw_state >> 1,
+                );
+            }
+            self.finish_deferred_slab_reset();
+            return Some(prev_end);
+        }
+        if (cur_sw_state & 1) != 0 {
+            self.commit_fast_range(
+                handle,
+                prev.pc,
+                prev_end,
+                prev.slab_off,
+                prev.has_cache_sync(),
+                cur_sw_state >> 1,
+            );
+        }
+        self.finish_deferred_slab_reset();
+        None
+    }
+
+    /// JS 指令级 Hook 回调返回后恢复挂起块后半段 `[addr, tb_end)`：
+    /// 若回调内调用了 `emu.stop()` 或改写了 `PC` 则不恢复；若切换了 `trace.pause()/resume()` 则按新状态生效。
+    #[cfg(feature = "js")]
+    #[inline]
+    pub(crate) fn resume_pending_after_code_hook(
+        &mut self,
+        handle: *mut uc_engine,
+        addr: u64,
+        split_tb_end: Option<u64>,
+        stopped: bool,
+    ) {
+        let Some(tb_end) = split_tb_end else {
+            return;
+        };
+        if stopped || addr >= tb_end {
+            return;
+        }
+        // SAFETY: `handle` 为当前回调有效 `uc_engine*`
+        let cur_pc = unsafe { uc_read_pc(handle) };
+        if cur_pc != addr {
+            return;
+        }
+        let cur_sw_state = self.switch.load_state_relaxed();
+        let rem_size = tb_end.saturating_sub(addr);
+        if rem_size < 4 || (rem_size & 3) != 0 || rem_size > u32::MAX as u64 {
+            return;
+        }
+        if (cur_sw_state & 1) == 0 {
+            self.pending_fast_block = FastBlockEntry {
+                pc: addr,
+                slab_off: u32::MAX,
+                len_and_flags: (rem_size >> 2) as u32,
+            };
+            return;
+        }
+        self.pending_fast_block =
+            self.lookup_or_fill_fast_block_entry(handle, addr, rem_size as u32);
+    }
+
+    /// JS 内存 Hook（`hook.mem`）回调前拆分挂起块：
+    /// 访存指令本身已经开始执行（`UC_HOOK_CODE` 已对其触发），故包含 `cur_pc` 本身（提交至 `cur_pc + 4`）。
+    #[cfg(feature = "js")]
+    #[inline]
+    pub(crate) fn pause_pending_after_mem_hook(
+        &mut self,
+        handle: *mut uc_engine,
+    ) -> Option<(u64, u64, u64)> {
+        let prev = self.pending_fast_block;
+        if prev.is_empty() {
+            return None;
+        }
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        let prev_end = prev.end_pc();
+        let cur_sw_state = self.switch.load_state_relaxed();
+        // SAFETY: `handle` 为当前回调有效 `uc_engine*`
+        let cur_pc = unsafe { uc_read_pc(handle) };
+        let aligned = cur_pc & !3u64;
+        // 同一访存指令的第 2+ 次内存回调（如 STP/LDP 双次访存、非对齐跨界访存或叠加多个 hook.mem）：
+        // 第 1 次回调已提交 [start, cur_pc + 4) 并把 pending 推进至 [cur_pc + 4, prev_end)，
+        // 此处仅透传未执行尾部 [prev.pc, prev_end) 供回调返回后按需恢复，绝不提前提交！
+        if aligned.saturating_add(4) == prev.pc {
+            self.finish_deferred_slab_reset();
+            return (prev.pc < prev_end).then_some((cur_pc, prev.pc, prev_end));
+        }
+        if cur_pc >= prev.pc && cur_pc < prev_end {
+            let commit_end = aligned.saturating_add(4).min(prev_end);
+            if (cur_sw_state & 1) != 0 {
+                self.commit_fast_range(
+                    handle,
+                    prev.pc,
+                    commit_end,
+                    prev.slab_off,
+                    prev.has_cache_sync(),
+                    cur_sw_state >> 1,
+                );
+            }
+            self.finish_deferred_slab_reset();
+            return (commit_end < prev_end).then_some((cur_pc, commit_end, prev_end));
+        }
+        if (cur_sw_state & 1) != 0 {
+            self.commit_fast_range(
+                handle,
+                prev.pc,
+                prev_end,
+                prev.slab_off,
+                prev.has_cache_sync(),
+                cur_sw_state >> 1,
+            );
+        }
+        self.finish_deferred_slab_reset();
+        None
+    }
+
+    /// JS 内存 Hook 回调返回后恢复 `[next_pc, tb_end)`
+    #[cfg(feature = "js")]
+    #[inline]
+    pub(crate) fn resume_pending_after_mem_hook(
+        &mut self,
+        handle: *mut uc_engine,
+        split: Option<(u64, u64, u64)>,
+        stopped: bool,
+    ) {
+        let Some((hook_pc, next_pc, tb_end)) = split else {
+            return;
+        };
+        if stopped || next_pc >= tb_end {
+            return;
+        }
+        // SAFETY: `handle` 为当前回调有效 `uc_engine*`
+        let cur_pc = unsafe { uc_read_pc(handle) };
+        if cur_pc != hook_pc {
+            return;
+        }
+        let cur_sw_state = self.switch.load_state_relaxed();
+        let rem_size = tb_end.saturating_sub(next_pc);
+        if rem_size < 4 || (rem_size & 3) != 0 || rem_size > u32::MAX as u64 {
+            return;
+        }
+        if (cur_sw_state & 1) == 0 {
+            self.pending_fast_block = FastBlockEntry {
+                pc: next_pc,
+                slab_off: u32::MAX,
+                len_and_flags: (rem_size >> 2) as u32,
+            };
+            return;
+        }
+        self.pending_fast_block =
+            self.lookup_or_fill_fast_block_entry(handle, next_pc, rem_size as u32);
     }
 
     #[inline(always)]
@@ -2089,6 +3258,22 @@ impl BinaryTracer {
 
     /// 刷盘、解除内存映射并将 `.idx` / `.ext` 文件精确截断至实际写入字节数（消除尾部零填充）
     pub fn finalize(&mut self) -> EmuResult<()> {
+        let prev = self.pending_fast_block;
+        if !prev.is_empty() {
+            self.pending_fast_block = FastBlockEntry::EMPTY;
+            let cur_sw_state = self.switch.load_state_relaxed();
+            if (cur_sw_state & 1) != 0 && prev.slab_off != u32::MAX {
+                self.commit_fast_range(
+                    ptr::null_mut(),
+                    prev.pc,
+                    prev.end_pc(),
+                    prev.slab_off,
+                    false,
+                    cur_sw_state >> 1,
+                );
+            }
+            self.finish_deferred_slab_reset();
+        }
         if !self.truncation_warned && (self.stats.dropped_insns > 0 || self.stats.dropped_ext > 0) {
             self.truncation_warned = true;
             tracing::warn!(
@@ -2179,6 +3364,8 @@ impl BinaryTracer {
         self.expected_next_pc0 = u64::MAX;
         self.expected_next_pc1 = u64::MAX;
         self.last_pc_mem_mode = MemCheckMode::CheckPc;
+        self.pending_fast_block = FastBlockEntry::EMPTY;
+        self.finish_deferred_slab_reset();
         self.stats = TraceStats::default();
     }
 
@@ -2329,6 +3516,58 @@ where
     })?;
 
     Ok(hook_id)
+}
+
+/// 内部辅助：为 `TraceLevel::Fast` 挂载单个 `[begin, end]` Unicorn 基本块 Hook (`UC_HOOK_BLOCK`)
+pub(crate) fn attach_block_hook_range_raw<'a, D, F>(
+    uc: &mut Unicorn<'a, D>,
+    begin: u64,
+    end: u64,
+    mut get_tracer: F,
+) -> EmuResult<UcHookId>
+where
+    F: FnMut(&mut D) -> &mut BinaryTracer + 'a,
+{
+    get_tracer(uc.get_data_mut()).ensure_fast_block_cache();
+    let hook_id = uc.add_block_hook(begin, end, move |uc, addr, size| {
+        let handle = uc.get_handle();
+        let tracer = get_tracer(uc.get_data_mut());
+        tracer.on_unicorn_block(handle, addr, size);
+    })?;
+
+    Ok(hook_id)
+}
+
+/// 将精确追踪闭区间列表的起点向下对齐至 4KiB 页边界并合并，确保 `UC_HOOK_BLOCK`
+/// （仅检查 `tb->pc`）绝不会漏掉从页首顺序落入非页对齐 `allow_range` 的基本块。
+pub(crate) fn widen_ranges_to_page_start_for_block_hook(
+    ranges: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    const PAGE_MASK: u64 = !0xFFFu64;
+    if ranges.is_empty() {
+        return vec![(0, u64::MAX)];
+    }
+    let mut widened: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(b, e) in ranges {
+        if (b == 0 && e == u64::MAX) || b > e {
+            return vec![(0, u64::MAX)];
+        }
+        widened.push((b & PAGE_MASK, e));
+    }
+    widened.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(widened.len());
+    let (mut cs, mut ce) = widened[0];
+    for (s, e) in widened.into_iter().skip(1) {
+        if s <= ce.saturating_add(1) {
+            ce = ce.max(e);
+        } else {
+            merged.push((cs, ce));
+            cs = s;
+            ce = e;
+        }
+    }
+    merged.push((cs, ce));
+    merged
 }
 
 /// 将 `TraceFilter::allow_ranges`（半开区间 `[start, end)`）排序合并为互不重叠的 Unicorn 闭区间 `[begin, end - 1]`

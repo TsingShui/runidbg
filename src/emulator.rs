@@ -45,7 +45,10 @@ use crate::snapshot::EmuSnapshot;
 use crate::tape::{
     is_zero_page, Tape, TapeCheckpointInfo, TapeFullState, TapeMeta, TapeSelector, TapeSummary,
 };
-use crate::tracer::{BinaryTracer, TraceLevel};
+use crate::tracer::{
+    BinaryTracer, ThreadTraceMode, ThreadTracePool, ThreadTraceSummary, TraceFilter, TraceLevel,
+    TraceReader, TraceSwitch,
+};
 
 /// 默认模拟堆基址与大小（32MB）
 pub const DEFAULT_HEAP_BASE: u64 = 0x5000_0000;
@@ -62,10 +65,40 @@ pub struct EmuState {
     pub trampolines: TrampolineTable,
     pub jni: JniVm,
     pub tracer: BinaryTracer,
+    pub(crate) thread_trace_pool: Option<ThreadTracePool>,
     pub syscall_interceptor: Option<SyscallInterceptor>,
     pub manual_stop: bool,
     /// 二期时间旅行 Hook 触发 `emu_stop()` 时置位，防止同一 PC 后续的 HLE/JNI Code Hook 二次执行
     pub(crate) tt_stopped_at_pc: bool,
+    /// 指示当前 `TraceLevel::Fast` 的 `UC_HOOK_BLOCK` 是否晚于 `ActiveTimeTravelRecorder` 注册，
+    /// 用于录制器在 `max_insns` 边界改写 `PC` 触发重译时精确避免 `Fast` 双重提交（含自循环 TB）
+    pub(crate) fast_block_after_ttd_recorder: bool,
+}
+
+impl EmuState {
+    #[inline]
+    pub(crate) fn invalidate_all_tracer_insn_caches(&mut self) {
+        self.tracer.invalidate_insn_cache();
+        if let Some(pool) = self.thread_trace_pool.as_mut() {
+            pool.invalidate_all_insn_caches();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_all_tracer_insn_range(&mut self, addr: u64, size: usize) {
+        self.tracer.invalidate_insn_range(addr, size);
+        if let Some(pool) = self.thread_trace_pool.as_mut() {
+            pool.invalidate_all_insn_range(addr, size);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_all_tracers_regs_dirty(&mut self) {
+        self.tracer.mark_regs_dirty();
+        if let Some(pool) = self.thread_trace_pool.as_mut() {
+            pool.mark_all_regs_dirty();
+        }
+    }
 }
 
 enum SchedStepResult {
@@ -85,13 +118,17 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             if uc.get_data().tt_stopped_at_pc {
                 return;
             }
+            {
+                let handle = uc.get_handle();
+                uc.get_data_mut().tracer.flush_pending_before_pc(handle, addr);
+            }
             let before_epoch = uc.get_data().mem.layout_epoch();
             dispatch_trampoline_slot(uc, addr, &mut |s| (&mut s.trampolines, &mut s.mem, &mut s.vfs));
             {
                 let d = uc.get_data_mut();
                 d.tracer.mark_regs_dirty();
                 if d.mem.layout_epoch() != before_epoch {
-                    d.tracer.invalidate_insn_cache();
+                    d.invalidate_all_tracer_insn_caches();
                 }
             }
             let (evs, len) = uc.get_data_mut().trampolines.drain_hle_events();
@@ -104,8 +141,7 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
                         && ev.len > 0
                     {
                         uc.get_data_mut()
-                            .tracer
-                            .invalidate_insn_range(ev.dst, ev.len as usize);
+                            .invalidate_all_tracer_insn_range(ev.dst, ev.len as usize);
                     }
                 }
             }
@@ -160,6 +196,10 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
         |uc, addr, _size| {
             if uc.get_data().tt_stopped_at_pc {
                 return;
+            }
+            {
+                let handle = uc.get_handle();
+                uc.get_data_mut().tracer.flush_pending_before_pc(handle, addr);
             }
             crate::jni::env::dispatch_jni_slot_with_clock(uc, addr, &mut |s| {
                 (&mut s.jni, &mut s.mem, &mut s.vfs)
@@ -353,9 +393,11 @@ impl AndroidEmulatorBuilder {
             trampolines: TrampolineTable::new(),
             jni: JniVm::default(),
             tracer: BinaryTracer::new_in_memory(0),
+            thread_trace_pool: None,
             syscall_interceptor: None,
             manual_stop: false,
             tt_stopped_at_pc: false,
+            fast_block_after_ttd_recorder: false,
         };
         let mut engine: CpuEngine<EmuState> = match self.backend {
             BackendKind::Unicorn => CpuEngine::Unicorn(Unicorn::new_with_data(
@@ -437,9 +479,11 @@ impl AndroidEmulatorBuilder {
         state.trampolines = trampolines;
         state.jni = jni;
         state.tracer = tracer;
+        state.thread_trace_pool = None;
         state.syscall_interceptor = None;
         state.manual_stop = false;
         state.tt_stopped_at_pc = false;
+        state.fast_block_after_ttd_recorder = false;
 
         // 3. Unicorn 后端挂载 Syscall / HLE / JNI Hook；非 Unicorn 后端通过 SVC #imm16 统一外部循环分派
         let (trampoline_hook_id, jni_hook_id) = if let Some(uc) = engine.as_unicorn_mut() {
@@ -448,11 +492,13 @@ impl AndroidEmulatorBuilder {
                 |s| (&mut s.mem, &mut s.vfs),
                 |uc, nr, args| {
                     {
-                        let tracer = &mut uc.get_data_mut().tracer;
-                        tracer.mark_regs_dirty();
+                        let handle = uc.get_handle();
+                        let d = uc.get_data_mut();
+                        d.tracer.flush_pending_at_interrupt(handle);
+                        d.tracer.mark_regs_dirty();
                         // mmap(222) / munmap(215) / mremap(216) / mprotect(226) / read(63) / pread64(67) 可能变更可执行映射或代码内容
                         if matches!(nr, 63 | 67 | 215 | 216 | 222 | 226) {
-                            tracer.invalidate_insn_cache();
+                            d.invalidate_all_tracer_insn_caches();
                         }
                     }
                     let mut cb = uc.get_data_mut().syscall_interceptor.take()?;
@@ -484,6 +530,7 @@ impl AndroidEmulatorBuilder {
             trace_mem_hook: None,
             trace_hook_base_range: None,
             trace_hook_filter_gen: 0,
+            trace_hook_level: None,
             tt_recorder: None,
             exec_timeout_us: 0,
             max_instructions: 0,
@@ -510,10 +557,11 @@ pub struct AndroidEmulator {
     jni_hook_id: Option<UcHookId>,
     trace_code_hooks: Vec<UcHookId>,
     trace_mem_hook: Option<UcHookId>,
-    /// 记录最近一次 `attach_tracer_with_active` 的 `(begin, end)` 与 `TraceFilter::generation`，
-    /// 当用户在 `set_tracer` 之后动态调用 `filter_mut().allow_range(...)` 时自动重同步 Unicorn 窄钩子
+    /// 记录最近一次 `attach_tracer_with_active` 的 `(begin, end)`、`TraceFilter::generation` 与 `TraceLevel`，
+    /// 当用户在 `set_tracer` 之后动态调用 `filter_mut().allow_range(...)` 或 `set_level(...)` 时自动重同步 Unicorn 钩子
     trace_hook_base_range: Option<(u64, u64)>,
     trace_hook_filter_gen: u64,
+    trace_hook_level: Option<TraceLevel>,
     tt_recorder: Option<crate::timetravel::ActiveTimeTravelRecorder>,
     exec_timeout_us: u64,
     max_instructions: usize,
@@ -609,7 +657,7 @@ impl AndroidEmulator {
             let d = self.engine.get_data_mut();
             d.mem = mem;
             d.trampolines = trampolines;
-            d.tracer.invalidate_insn_cache();
+            d.invalidate_all_tracer_insn_caches();
         }
 
         let module = load_res?;
@@ -762,6 +810,11 @@ impl AndroidEmulator {
             .live_thread_count()
     }
 
+    /// 查询当前正在执行（或最近调度）的逻辑线程 TID
+    pub fn current_tid(&self) -> u64 {
+        self.engine.get_data().trampolines.threads.current_tid
+    }
+
     /// 显式驱动就绪的协作式工作线程运行直至全部阻塞/结束或超时，返回累计执行的时间片数
     pub fn run_threads(&mut self, timeout_ms: u64) -> EmuResult<u64> {
         if self.engine.get_data().trampolines.threads.in_scheduler_loop {
@@ -857,6 +910,7 @@ impl AndroidEmulator {
         })();
 
         // 无论正常退出还是报错，均恢复主线程寄存器上下文与 TLS/errno 环境
+        self.flush_pending_fast_block();
         {
             let d = self.engine.get_data_mut();
             d.trampolines.threads.in_scheduler_loop = false;
@@ -872,6 +926,7 @@ impl AndroidEmulator {
                 .map(|t| t.errno_addr)
                 .unwrap_or(self.cpu.errno_addr);
         }
+        let _ = self.swap_active_thread_tracer(prev_tid);
         let _ = restore_generic_context(&mut self.engine, &main_ctx);
         self.engine.get_data_mut().tracer.mark_regs_dirty();
         run_res
@@ -944,8 +999,48 @@ impl AndroidEmulator {
         Ok(())
     }
 
+    fn flush_pending_fast_block(&mut self) {
+        if let Some(uc) = self.engine.as_unicorn_mut() {
+            let handle = uc.get_handle();
+            uc.get_data_mut().tracer.flush_pending_block(handle);
+        }
+    }
+
+    /// 若已启用每线程独立 Tracer 模式，按 O(1) 交换当前活跃线程的 `EmuState.tracer`
+    fn swap_active_thread_tracer(&mut self, target_tid: u64) -> EmuResult<()> {
+        let needs_swap = self
+            .engine
+            .get_data()
+            .thread_trace_pool
+            .as_ref()
+            .is_some_and(|p| !p.is_detached() && p.active_tid() != target_tid);
+        if !needs_swap {
+            return Ok(());
+        }
+        // 切出当前线程前先提交挂起的 Fast 基本块，再完成动态过滤器/级别重同步与池切换
+        self.flush_pending_fast_block();
+        self.sync_tracer_hooks_if_filter_changed()?;
+        let d = self.engine.get_data_mut();
+        if let Some(pool) = d.thread_trace_pool.as_mut() {
+            pool.switch_active_tracer(&mut d.tracer, target_tid)?;
+        }
+        Ok(())
+    }
+
     fn switch_to_thread(&mut self, tid: u64) -> EmuResult<u64> {
+        self.flush_pending_fast_block();
         self.ensure_worker_mapped(tid)?;
+        if self
+            .engine
+            .get_data()
+            .trampolines
+            .threads
+            .thread(tid)
+            .is_none()
+        {
+            return Err(EmuError::Backend(format!("未知的托管线程 tid={tid}")));
+        }
+        self.swap_active_thread_tracer(tid)?;
         let (errno_addr, saved_ctx, pending_ret, entry_pc, arg_x0, stack_top, tls_base) = {
             let d = self.engine.get_data_mut();
             let t = d
@@ -1112,8 +1207,11 @@ impl AndroidEmulator {
 
     fn sync_tracer_hooks_if_filter_changed(&mut self) -> EmuResult<()> {
         if let Some((begin, end)) = self.trace_hook_base_range {
-            let cur_gen = self.engine.get_data().tracer.filter().generation();
-            if cur_gen != self.trace_hook_filter_gen {
+            let (cur_gen, cur_level) = {
+                let t = &self.engine.get_data().tracer;
+                (t.filter().generation(), t.level())
+            };
+            if cur_gen != self.trace_hook_filter_gen || self.trace_hook_level != Some(cur_level) {
                 let active = self.engine.get_data().tracer.is_active();
                 self.attach_tracer_with_active(begin, end, active)?;
             }
@@ -1132,13 +1230,19 @@ impl AndroidEmulator {
             let exec_res = {
                 let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
                 {
-                    let tracer = &mut uc.get_data_mut().tracer;
-                    tracer.mark_regs_dirty();
+                    let d = uc.get_data_mut();
+                    d.tracer.clear_pending_fast_block();
+                    d.tracer.mark_regs_dirty();
                     // 每次进入 emu_start 前失效指令缓存，确保两次 call_* 之间宿主直接 `uc.mem_write` 打补丁不会读到陈旧 opcode
-                    tracer.invalidate_insn_cache();
+                    d.invalidate_all_tracer_insn_caches();
                 }
                 let res = uc.emu_start(cur_pc, RET_MAGIC_ADDR, remaining_us, max_insns);
-                uc.get_data_mut().tracer.mark_regs_dirty();
+                {
+                    let handle = uc.get_handle();
+                    let tracer = &mut uc.get_data_mut().tracer;
+                    tracer.flush_pending_at_emu_exit(handle, res.is_err());
+                    tracer.mark_regs_dirty();
+                }
                 res
             };
             if let Err(uc_err) = exec_res {
@@ -1161,6 +1265,8 @@ impl AndroidEmulator {
                 );
                 self.last_crash = Some(report.clone());
                 return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
+            } else if let Some(ref rec) = self.tt_recorder {
+                rec.on_emu_exit();
             }
             let pending_yield = self
                 .engine
@@ -1329,6 +1435,7 @@ impl AndroidEmulator {
     }
 
     fn call_address_reentrant(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
+        self.flush_pending_fast_block();
         let outer_ctx = capture_generic_context(&self.engine)?;
         let (
             outer_tid,
@@ -1401,6 +1508,7 @@ impl AndroidEmulator {
         })();
 
         let _ = restore_generic_context(&mut self.engine, &outer_ctx);
+        let _ = self.swap_active_thread_tracer(outer_tid);
         {
             let d = self.engine.get_data_mut();
             d.tracer.mark_regs_dirty();
@@ -1442,6 +1550,7 @@ impl AndroidEmulator {
             d.vfs.stop_requested = false;
             d.tt_stopped_at_pc = false;
         }
+        self.swap_active_thread_tracer(MAIN_THREAD_TID)?;
         self.cpu.prepare_call(&mut self.engine, args)?;
         self.last_crash = None;
 
@@ -1581,6 +1690,7 @@ impl AndroidEmulator {
             d.manual_stop = false;
             d.vfs.stop_requested = false;
         }
+        let _ = self.swap_active_thread_tracer(MAIN_THREAD_TID);
         call_res
     }
 
@@ -1601,6 +1711,18 @@ impl AndroidEmulator {
         res
     }
 
+    fn collect_loaded_trace_modules(&self) -> Vec<crate::tracer::TraceModuleInfo> {
+        self.linker
+            .all_modules()
+            .into_iter()
+            .map(|m| crate::tracer::TraceModuleInfo {
+                name: m.name,
+                base: m.base_addr,
+                size: m.image_size,
+            })
+            .collect()
+    }
+
     /// 挂载指令级（及 `Full` 模式下的内存级）Trace Hook（仅 Unicorn 后端支持）
     pub fn attach_tracer(&mut self, begin: u64, end: u64) -> EmuResult<()> {
         self.attach_tracer_with_active(begin, end, true)
@@ -1618,17 +1740,12 @@ impl AndroidEmulator {
                 self.backend_kind()
             )));
         }
+        let mods = self.collect_loaded_trace_modules();
         let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
-        let mods: Vec<crate::tracer::TraceModuleInfo> = self
-            .linker
-            .all_modules()
-            .into_iter()
-            .map(|m| crate::tracer::TraceModuleInfo {
-                name: m.name,
-                base: m.base_addr,
-                size: m.image_size,
-            })
-            .collect();
+        {
+            let handle = uc.get_handle();
+            uc.get_data_mut().tracer.flush_pending_block(handle);
+        }
         if !mods.is_empty() {
             let mut merged = uc.get_data().tracer.modules().to_vec();
             for m in mods {
@@ -1655,26 +1772,71 @@ impl AndroidEmulator {
         } else {
             (vec![(begin, end)], vec![(begin, end)])
         };
-        uc.get_data_mut()
-            .tracer
-            .reset_hook_state_for_attach(initial_active, stored_ranges);
-        for &(hb, he) in &hook_ranges {
-            let h = crate::tracer::engine::attach_code_hook_range_raw(uc, hb, he, |s| &mut s.tracer)?;
-            self.trace_code_hooks.push(h);
+        let level = uc.get_data().tracer.level();
+        let level_changed = self.trace_hook_level != Some(level);
+        {
+            let d = uc.get_data_mut();
+            d.tracer
+                .reset_hook_state_for_attach(initial_active, stored_ranges.clone());
+            if let Some(pool) = d.thread_trace_pool.as_mut() {
+                if !pool.is_detached() {
+                    let filter_snapshot = d.tracer.filter().clone();
+                    let mods_snapshot = d.tracer.modules().to_vec();
+                    let rec_entry = d.tracer.record_entry_regs();
+                    pool.sync_attach_config(
+                        level,
+                        &filter_snapshot,
+                        &stored_ranges,
+                        &mods_snapshot,
+                        rec_entry,
+                    );
+                }
+            }
         }
+        let effective_hook_ranges = if level == TraceLevel::Fast {
+            let block_ranges =
+                crate::tracer::engine::widen_ranges_to_page_start_for_block_hook(&hook_ranges);
+            for &(hb, he) in &block_ranges {
+                let h = crate::tracer::engine::attach_block_hook_range_raw(uc, hb, he, |s| {
+                    &mut s.tracer
+                })?;
+                self.trace_code_hooks.push(h);
+            }
+            uc.get_data_mut().fast_block_after_ttd_recorder = true;
+            block_ranges
+        } else {
+            for &(hb, he) in &hook_ranges {
+                let h = crate::tracer::engine::attach_code_hook_range_raw(uc, hb, he, |s| {
+                    &mut s.tracer
+                })?;
+                self.trace_code_hooks.push(h);
+            }
+            uc.get_data_mut().fast_block_after_ttd_recorder = false;
+            hook_ranges
+        };
         self.trace_hook_base_range = Some((begin, end));
         self.trace_hook_filter_gen = uc.get_data().tracer.filter().generation();
+        self.trace_hook_level = Some(level);
         for name in self.linker.load_order() {
             if let Some(m) = self.linker.get_module(name) {
                 let _ = uc.ctl_remove_cache(m.base_addr, m.base_addr.saturating_add(m.image_size));
             }
         }
-        for &(hb, he) in &hook_ranges {
+        for &(hb, he) in &effective_hook_ranges {
             if hb <= he && he.saturating_sub(hb) < 0x4000_0000 {
                 let _ = uc.ctl_remove_cache(hb, he.saturating_add(1));
             }
         }
-        if uc.get_data().tracer.level() == TraceLevel::Full {
+        if level == TraceLevel::Fast || level_changed {
+            if let Ok(regions) = uc.mem_regions() {
+                for r in regions {
+                    if (r.perms & Prot::EXEC.0) != 0 {
+                        let _ = uc.ctl_remove_cache(r.begin, r.end.saturating_add(1));
+                    }
+                }
+            }
+        }
+        if level == TraceLevel::Full {
             if self.trace_mem_hook.is_none() {
                 let mh = crate::tracer::engine::attach_mem_trace_hook_with_active(
                     uc,
@@ -1710,22 +1872,154 @@ impl AndroidEmulator {
         }
         // 先卸载并 finalize 旧 Tracer，防止重复挂载同一 mmap 文件时旧 Drop 截断新映射触发 SIGBUS
         self.detach_tracer()?;
-        self.engine.get_data_mut().tracer = tracer;
+        {
+            let d = self.engine.get_data_mut();
+            d.thread_trace_pool = None;
+            d.tracer = tracer;
+        }
         self.attach_tracer_with_active(0, u64::MAX, initial_active)
+    }
+
+    /// 启用每线程独立 `BinaryTracer` 录制模式（仅 Unicorn 后端支持）
+    ///
+    /// - 当前活跃线程（默认主线程 `current_tid()`）的 `BinaryTracer` 直接驻留在 `EmuState.tracer` 中，
+    ///   所有 Unicorn 热路径 Hook 零额外间接或分支开销；
+    /// - 后续由 `pthread_create` 派生并调度的每个工作线程在首次切入时自动分配独立 `BinaryTracer`，
+    ///   继承相同的 `TraceLevel`、`TraceFilter`、共享 `TraceSwitch`、已加载模块表与输出模式；
+    /// - 上下文切换时仅执行 O(1) 交换，保留各自独立的 `prev_regs[32]` 基线，彻底消除跨线程假寄存器增量。
+    pub fn enable_per_thread_tracer(
+        &mut self,
+        mode: ThreadTraceMode,
+        level: TraceLevel,
+        filter: TraceFilter,
+    ) -> EmuResult<()> {
+        self.enable_per_thread_tracer_with_active(mode, level, filter, true)
+    }
+
+    /// 启用每线程独立 `BinaryTracer` 录制模式，并指定初始激活状态（`initial_active = false` 表示以暂停态待命）
+    pub fn enable_per_thread_tracer_with_active(
+        &mut self,
+        mode: ThreadTraceMode,
+        level: TraceLevel,
+        filter: TraceFilter,
+        initial_active: bool,
+    ) -> EmuResult<()> {
+        if !self.backend_kind().supports_trace() {
+            return Err(EmuError::Backend(format!(
+                "当前后端 `{}` 仅支持仿真模式，不支持 Trace 模式（Trace 仅支持 `unicorn` 后端）",
+                self.backend_kind()
+            )));
+        }
+        self.detach_tracer()?;
+        self.engine.get_data_mut().thread_trace_pool = None;
+
+        let mods = self.collect_loaded_trace_modules();
+        let initial_tid = self.current_tid();
+        let switch = TraceSwitch::new(false);
+        let (pool, initial_tracer) =
+            ThreadTracePool::new(mode, level, filter, switch, mods, initial_tid)?;
+
+        {
+            let d = self.engine.get_data_mut();
+            d.tracer = initial_tracer;
+            d.thread_trace_pool = Some(pool);
+        }
+        if let Err(err) = self.attach_tracer_with_active(0, u64::MAX, initial_active) {
+            let _ = self.detach_tracer();
+            self.engine.get_data_mut().thread_trace_pool = None;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 查询当前是否处于活跃的每线程独立 Trace 模式
+    pub fn is_per_thread_tracing_enabled(&self) -> bool {
+        self.engine
+            .get_data()
+            .thread_trace_pool
+            .as_ref()
+            .is_some_and(|p| !p.is_detached())
+    }
+
+    /// 卸载每线程 Trace、落盘截断全部线程文件并清空每线程池（恢复默认单 Tracer 状态）
+    pub fn disable_per_thread_tracer(&mut self) -> EmuResult<()> {
+        let res = self.detach_tracer();
+        self.engine.get_data_mut().thread_trace_pool = None;
+        res
+    }
+
+    /// 非破坏性刷新全部线程（活跃 + 池内）的 Trace 缓冲与 `threads.json` 清单，返回按 `tid` 升序排列的汇总列表
+    pub fn flush_per_thread_tracers(&mut self) -> EmuResult<Vec<ThreadTraceSummary>> {
+        self.flush_pending_fast_block();
+        let mods = self.collect_loaded_trace_modules();
+        let d = self.engine.get_data_mut();
+        let Some(pool) = d.thread_trace_pool.as_mut() else {
+            return Ok(Vec::new());
+        };
+        pool.flush_all(&mut d.tracer, &mods)
+    }
+
+    /// 返回每线程 Trace 模式中已记录过的全部线程 TID（按升序排列）
+    pub fn per_thread_tids(&self) -> Vec<u64> {
+        self.engine
+            .get_data()
+            .thread_trace_pool
+            .as_ref()
+            .map(ThreadTracePool::tids)
+            .unwrap_or_default()
+    }
+
+    /// 按 `tid` 获取对应线程的只读 `BinaryTracer` 引用（支持活跃线程与池内挂起/已结束线程）
+    pub fn per_thread_tracer(&self, tid: u64) -> Option<&BinaryTracer> {
+        let d = self.engine.get_data();
+        let pool = d.thread_trace_pool.as_ref()?;
+        if tid == pool.active_tid() {
+            Some(&d.tracer)
+        } else {
+            pool.get_inactive(tid)
+        }
+    }
+
+    /// 直接打开指定线程 `tid` 的 `TraceReader`（同时支持 `InMemory` 零临时文件与 `Directory` 磁盘模式）
+    pub fn open_thread_reader(&self, tid: u64) -> EmuResult<TraceReader> {
+        let mods = self.collect_loaded_trace_modules();
+        let d = self.engine.get_data();
+        let pool = d
+            .thread_trace_pool
+            .as_ref()
+            .ok_or_else(|| EmuError::Backend("当前未启用每线程独立 Trace 模式".to_string()))?;
+        pool.open_reader(&d.tracer, tid, &mods)
+    }
+
+    /// 卸载每线程 Hook、落盘截断并取出所有线程的 `BinaryTracer`（按 `tid` 有序返回，同时退出每线程模式）
+    pub fn take_per_thread_tracers(&mut self) -> BTreeMap<u64, BinaryTracer> {
+        if self.engine.get_data().thread_trace_pool.is_none() {
+            return BTreeMap::new();
+        }
+        let _ = self.detach_tracer();
+        let d = self.engine.get_data_mut();
+        let Some(pool) = d.thread_trace_pool.take() else {
+            return BTreeMap::new();
+        };
+        let active_tracer = std::mem::replace(&mut d.tracer, BinaryTracer::new_in_memory(0));
+        pool.into_map(active_tracer)
     }
 
     /// 暂停当前 Trace 录制（保留已录数据与 Hook，可随时 `resume_tracing()` 继续）
     pub fn pause_tracing(&mut self) {
+        self.flush_pending_fast_block();
         self.engine.get_data_mut().tracer.pause();
     }
 
     /// 恢复当前 Trace 录制（自动重置寄存器基线，不产生暂停期间假 delta）
     pub fn resume_tracing(&mut self) {
+        self.flush_pending_fast_block();
         self.engine.get_data_mut().tracer.resume();
     }
 
     /// 显式设置当前 Trace 录制开关
     pub fn set_tracing_active(&mut self, active: bool) {
+        self.flush_pending_fast_block();
         self.engine.get_data_mut().tracer.set_active(active);
     }
 
@@ -1739,9 +2033,11 @@ impl AndroidEmulator {
         self.engine.get_data().tracer.switch_handle()
     }
 
-    /// 卸载 Trace Hook 并刷盘
+    /// 卸载 Trace Hook 并刷盘（若启用每线程模式则同步落盘截断全部线程并写出 `threads.json` 清单）
     pub fn detach_tracer(&mut self) -> EmuResult<()> {
         if let Some(uc) = self.engine.as_unicorn_mut() {
+            let handle = uc.get_handle();
+            uc.get_data_mut().tracer.flush_pending_block(handle);
             for h in self.trace_code_hooks.drain(..) {
                 let _ = uc.remove_hook(h);
             }
@@ -1751,17 +2047,14 @@ impl AndroidEmulator {
         }
         self.trace_hook_base_range = None;
         self.trace_hook_filter_gen = 0;
-        let mods: Vec<crate::tracer::TraceModuleInfo> = self
-            .linker
-            .all_modules()
-            .into_iter()
-            .map(|m| crate::tracer::TraceModuleInfo {
-                name: m.name,
-                base: m.base_addr,
-                size: m.image_size,
-            })
-            .collect();
-        let tracer = &mut self.engine.get_data_mut().tracer;
+        self.trace_hook_level = None;
+        let mods = self.collect_loaded_trace_modules();
+        let d = self.engine.get_data_mut();
+        if let Some(pool) = d.thread_trace_pool.as_mut() {
+            pool.finalize_all(&mut d.tracer, &mods)?;
+            return Ok(());
+        }
+        let tracer = &mut d.tracer;
         if !mods.is_empty() {
             let mut merged = tracer.modules().to_vec();
             for m in mods {
@@ -1794,13 +2087,19 @@ impl AndroidEmulator {
                 "时间旅行录制进行中禁止调用 restore_snapshot".to_string(),
             ));
         }
+        self.flush_pending_fast_block();
         let res = snapshot.restore_full_with_trampolines(&mut self.engine, |d| {
             (&mut d.mem, &mut d.jni, &mut d.trampolines, &mut d.vfs)
         });
+        if res.is_ok() {
+            let restored_tid = self.engine.get_data().trampolines.threads.current_tid;
+            let _ = self.swap_active_thread_tracer(restored_tid);
+        }
         {
-            let tracer = &mut self.engine.get_data_mut().tracer;
-            tracer.invalidate_insn_cache();
-            tracer.mark_regs_dirty();
+            let d = self.engine.get_data_mut();
+            d.tracer.clear_pending_fast_block();
+            d.invalidate_all_tracer_insn_caches();
+            d.mark_all_tracers_regs_dirty();
         }
         res
     }
@@ -1837,6 +2136,8 @@ impl AndroidEmulator {
 
     /// 将物化后的磁带检查点完整应用到当前模拟器实例（自动按目标后端重写 HLE/JNI/RET 跳板并刷清缓存）
     pub(crate) fn apply_tape_state(&mut self, state: TapeFullState) -> EmuResult<()> {
+        // 先按旧 PC 刷新挂起 Fast 基本块（确保 `trace_slice` 跨越 `call_boundary` 前提交上一调用末尾 TB）
+        self.flush_pending_fast_block();
         let target_vmas = state.vmas;
         let target_pages = state.nonzero_pages;
         let target_heap = state.heap;
@@ -1917,10 +2218,13 @@ impl AndroidEmulator {
 
         // 6. 恢复完整通用 ARM64 寄存器（含 TPIDR_EL0 / NZCV / FPCR / FPSR / X0..X30 / Q0..Q31）
         restore_generic_context(&mut self.engine, &regs)?;
+        let restored_tid = self.engine.get_data().trampolines.threads.current_tid;
+        self.swap_active_thread_tracer(restored_tid)?;
         {
-            let tracer = &mut self.engine.get_data_mut().tracer;
-            tracer.invalidate_insn_cache();
-            tracer.mark_regs_dirty();
+            let d = self.engine.get_data_mut();
+            d.tracer.clear_pending_fast_block();
+            d.invalidate_all_tracer_insn_caches();
+            d.mark_all_tracers_regs_dirty();
         }
         Ok(())
     }
@@ -2364,5 +2668,13 @@ impl AndroidEmulator {
 
     pub fn linker(&self) -> &DynamicLinker {
         &self.linker
+    }
+}
+
+impl Drop for AndroidEmulator {
+    fn drop(&mut self) {
+        if self.is_per_thread_tracing_enabled() {
+            let _ = self.detach_tracer();
+        }
     }
 }

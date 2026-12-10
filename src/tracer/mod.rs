@@ -5,6 +5,7 @@ pub mod engine;
 pub mod reader;
 pub mod record;
 pub mod taint;
+pub mod thread_pool;
 pub mod vm;
 
 pub use analysis::{
@@ -39,6 +40,9 @@ pub use record::{
     EXT_MEM_FLAG_FROM_HLE,
 };
 pub use taint::{format_reg_slot, parse_reg_slot, TaintOptions, TaintReport, TaintSeed, TaintStep};
+pub use thread_pool::{
+    ThreadTraceMode, ThreadTracePool, ThreadTraceSummary, DEFAULT_THREAD_MMAP_RECORDS,
+};
 pub use vm::{
     parse_gpr_slot, VmAnalysisOptions, VmAnalysisReport, VmBitField, VmDecodedWord,
     VmDispatcherCandidate, VmExitCall, VmHandlerStat, VmRegDiff, VmRegfileConfig, VmStep,

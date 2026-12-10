@@ -2928,7 +2928,7 @@ pub(super) fn register_native_bridge<'js>(
                             uc.mem_write(a, slice)
                                 .map_err(|e| throw_err(&ctx, format!("memPatch 失败: {e:?}")))?;
                             let _ = uc.flush_cache(a, a.saturating_add(slice.len() as u64));
-                            uc.get_data_mut().tracer.invalidate_insn_range(a, slice.len());
+                            uc.get_data_mut().invalidate_all_tracer_insn_range(a, slice.len());
                         }
                         Ok(slice.len())
                     })
@@ -2951,7 +2951,7 @@ pub(super) fn register_native_bridge<'js>(
                         uc.mem_write(a, &bytes)
                             .map_err(|e| throw_err(&ctx, format!("memNop 失败: {e:?}")))?;
                         let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
-                        uc.get_data_mut().tracer.invalidate_insn_range(a, bytes.len());
+                        uc.get_data_mut().invalidate_all_tracer_insn_range(a, bytes.len());
                         Ok(bytes.len())
                     })
                 },
@@ -2983,7 +2983,7 @@ pub(super) fn register_native_bridge<'js>(
                         uc.mem_write(a, &bytes)
                             .map_err(|e| throw_err(&ctx, format!("memRet 失败: {e:?}")))?;
                         let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
-                        uc.get_data_mut().tracer.invalidate_insn_range(a, bytes.len());
+                        uc.get_data_mut().invalidate_all_tracer_insn_range(a, bytes.len());
                         Ok(bytes.len())
                     })
                 },
@@ -3051,7 +3051,7 @@ pub(super) fn register_native_bridge<'js>(
                             uc.mem_write(a, &bytes)
                                 .map_err(|e| throw_err(&ctx, format!("memPatchAsm 写入失败: {e:?}")))?;
                             let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
-                            uc.get_data_mut().tracer.invalidate_insn_range(a, bytes.len());
+                            uc.get_data_mut().invalidate_all_tracer_insn_range(a, bytes.len());
                         }
                         Ok(bytes.len())
                     })
@@ -3089,8 +3089,7 @@ pub(super) fn register_native_bridge<'js>(
                         })?;
                         let _ = uc.flush_cache(from, from.saturating_add(bytes.len() as u64));
                         uc.get_data_mut()
-                            .tracer
-                            .invalidate_insn_range(from, bytes.len());
+                            .invalidate_all_tracer_insn_range(from, bytes.len());
                         Ok(bytes.len())
                     })
                 },

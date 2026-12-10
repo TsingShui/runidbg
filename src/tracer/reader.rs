@@ -278,6 +278,67 @@ impl TraceReader {
                 (idx_buf, ext_buf, false, None, None, modules)
             };
 
+        Ok(Self::from_buffers(
+            idx_buf,
+            ext_buf,
+            from_archive,
+            archive_base_addr,
+            archive_note,
+            modules,
+        ))
+    }
+
+    /// 直接从内存 `TraceRecord` / `ExtRecord` 切片构造离线读取器（零临时文件，适用于 `InMemory` 单线程或每线程追踪）
+    pub fn from_records(
+        records: &[TraceRecord],
+        ext_records: Option<&[ExtRecord]>,
+        modules: Vec<TraceModuleInfo>,
+    ) -> Self {
+        let idx_bytes = if records.is_empty() {
+            Vec::new()
+        } else {
+            // SAFETY: TraceRecord 为 #[repr(C, packed)] 定长 POD 结构，无填充字节
+            unsafe {
+                std::slice::from_raw_parts(
+                    records.as_ptr() as *const u8,
+                    std::mem::size_of_val(records),
+                )
+            }
+            .to_vec()
+        };
+        let ext_buf = ext_records.map(|exts| {
+            if exts.is_empty() {
+                TraceBuffer::Owned(Vec::new())
+            } else {
+                // SAFETY: ExtRecord 为 #[repr(C, packed)] 定长 POD 结构，无填充字节
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        exts.as_ptr() as *const u8,
+                        std::mem::size_of_val(exts),
+                    )
+                }
+                .to_vec();
+                TraceBuffer::Owned(bytes)
+            }
+        });
+        Self::from_buffers(
+            TraceBuffer::Owned(idx_bytes),
+            ext_buf,
+            false,
+            None,
+            None,
+            modules,
+        )
+    }
+
+    fn from_buffers(
+        idx_buf: TraceBuffer,
+        ext_buf: Option<TraceBuffer>,
+        from_archive: bool,
+        archive_base_addr: Option<u64>,
+        archive_note: Option<String>,
+        modules: Vec<TraceModuleInfo>,
+    ) -> Self {
         let total_idx_slots = idx_buf.len() / size_of::<TraceRecord>();
 
         let mut idx_count = 0usize;
@@ -324,7 +385,7 @@ impl TraceReader {
                 .any(|i| (read_packed::<TraceRecord>(&idx_buf, i)._reserved[0] & 1) != 0);
         let missing_ext = ext_buf.is_none() && (recorded_level_tag == 3 || has_any_ext_flag);
 
-        Ok(Self {
+        Self {
             idx_buf,
             idx_count,
             ext_buf,
@@ -336,7 +397,13 @@ impl TraceReader {
             archive_base_addr,
             archive_note,
             modules,
-        })
+        }
+    }
+
+    pub(crate) fn set_modules_if_empty(&mut self, modules: Vec<TraceModuleInfo>) {
+        if self.modules.is_empty() && !modules.is_empty() {
+            self.modules = modules;
+        }
     }
 
     /// 返回 `.rtrace` 归档内置的 `note` 元信息（普通 `.idx` 返回 `None`）
@@ -1666,51 +1733,47 @@ impl TraceReader {
                         }
                     }
                 }
-                Some(ExtKind::HleMeta) => {
+                Some(ExtKind::HleMeta) if i > 0 => {
                     // 逆向扫描遇到 HleMeta 时与前一条 HleMemcpy 或 HleSource 精确配对
-                    if i > 0 {
-                        let prev = read_packed::<ExtRecord>(mmap, i - 1);
-                        if prev.kind == ExtKind::HleMemcpy as u8
-                            && is_matching_hle_meta(prev, rec)
-                        {
-                            i -= 1;
-                            let hlen = rec.value;
-                            if hlen > 0 {
-                                let d_start = prev.addr as u128;
-                                let d_end = d_start + hlen as u128;
-                                let s_start = prev.value;
-                                for slot_addr in cur_addr.iter_mut() {
-                                    if let Some(a) = *slot_addr {
-                                        let a128 = a as u128;
-                                        if a128 >= d_start && a128 < d_end {
-                                            let off = (a128 - d_start) as u64;
-                                            *slot_addr = s_start.checked_add(off);
-                                            if slot_addr.is_none() {
-                                                remaining -= 1;
-                                            }
+                    let prev = read_packed::<ExtRecord>(mmap, i - 1);
+                    if prev.kind == ExtKind::HleMemcpy as u8 && is_matching_hle_meta(prev, rec) {
+                        i -= 1;
+                        let hlen = rec.value;
+                        if hlen > 0 {
+                            let d_start = prev.addr as u128;
+                            let d_end = d_start + hlen as u128;
+                            let s_start = prev.value;
+                            for slot_addr in cur_addr.iter_mut() {
+                                if let Some(a) = *slot_addr {
+                                    let a128 = a as u128;
+                                    if a128 >= d_start && a128 < d_end {
+                                        let off = (a128 - d_start) as u64;
+                                        *slot_addr = s_start.checked_add(off);
+                                        if slot_addr.is_none() {
+                                            remaining -= 1;
                                         }
                                     }
                                 }
                             }
-                        } else if prev.kind == ExtKind::HleSource as u8
-                            && is_matching_hle_meta(prev, rec)
-                        {
-                            i -= 1;
-                            let dst = prev.addr;
-                            let hlen = rec.value;
-                            if dst != 0 && hlen > 0 {
-                                let d_start = dst as u128;
-                                let d_end = d_start + hlen as u128;
-                                let first8 = prev.value.to_le_bytes();
-                                for (slot, slot_addr) in cur_addr.iter_mut().enumerate() {
-                                    if let Some(a) = *slot_addr {
-                                        let a128 = a as u128;
-                                        if a128 >= d_start && a128 < d_end {
-                                            let off = (a128 - d_start) as usize;
-                                            out[slot] = if off < 8 { Some(first8[off]) } else { None };
-                                            *slot_addr = None;
-                                            remaining -= 1;
-                                        }
+                        }
+                    } else if prev.kind == ExtKind::HleSource as u8
+                        && is_matching_hle_meta(prev, rec)
+                    {
+                        i -= 1;
+                        let dst = prev.addr;
+                        let hlen = rec.value;
+                        if dst != 0 && hlen > 0 {
+                            let d_start = dst as u128;
+                            let d_end = d_start + hlen as u128;
+                            let first8 = prev.value.to_le_bytes();
+                            for (slot, slot_addr) in cur_addr.iter_mut().enumerate() {
+                                if let Some(a) = *slot_addr {
+                                    let a128 = a as u128;
+                                    if a128 >= d_start && a128 < d_end {
+                                        let off = (a128 - d_start) as usize;
+                                        out[slot] = if off < 8 { Some(first8[off]) } else { None };
+                                        *slot_addr = None;
+                                        remaining -= 1;
                                     }
                                 }
                             }

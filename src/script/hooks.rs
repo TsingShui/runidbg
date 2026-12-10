@@ -332,8 +332,7 @@ fn flush_tb_page(uc: &mut Unicorn<'_, EmuState>, begin: u64, end: u64) {
     let page_end = (end.saturating_add(4).saturating_add(0xFFF)) & !0xFFF;
     let _ = uc.ctl_remove_cache(page_start, page_end.max(page_start.saturating_add(0x1000)));
     uc.get_data_mut()
-        .tracer
-        .invalidate_insn_range(begin, end.saturating_sub(begin).saturating_add(4) as usize);
+        .invalidate_all_tracer_insn_range(begin, end.saturating_sub(begin).saturating_add(4) as usize);
 }
 
 /// 通配 Syscall 拦截键（拦截全部系统调用）
@@ -419,6 +418,12 @@ impl JsNativeHookTable {
                     Some(f) => f,
                     None => return,
                 };
+                let split_tb = {
+                    let handle = uc.get_handle();
+                    uc.get_data_mut()
+                        .tracer
+                        .pause_pending_at_code_hook(handle, addr)
+                };
                 {
                     let _uc_guard = ActiveUcGuard::enter(uc);
                     // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
@@ -432,7 +437,14 @@ impl JsNativeHookTable {
                         }
                     }
                 }
-                uc.get_data_mut().tracer.mark_regs_dirty();
+                {
+                    let handle = uc.get_handle();
+                    let d = uc.get_data_mut();
+                    let stopped = d.manual_stop || d.vfs.stop_requested;
+                    d.tracer
+                        .resume_pending_after_code_hook(handle, addr, split_tb, stopped);
+                    d.tracer.mark_regs_dirty();
+                }
             })
             .map_err(|e| anyhow::anyhow!("add_code_hook 失败: {e:?}"))?;
         let _ = uc.ctl_remove_cache(begin, end.saturating_add(4));
@@ -535,6 +547,10 @@ impl JsNativeHookTable {
                     MemType::WRITE => "write",
                     _ => "other",
                 };
+                let mem_split = {
+                    let handle = uc.get_handle();
+                    uc.get_data_mut().tracer.pause_pending_after_mem_hook(handle)
+                };
                 {
                     let _uc_guard = ActiveUcGuard::enter(uc);
                     // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
@@ -573,7 +589,14 @@ impl JsNativeHookTable {
                         }
                     }
                 }
-                uc.get_data_mut().tracer.mark_regs_dirty();
+                {
+                    let handle = uc.get_handle();
+                    let d = uc.get_data_mut();
+                    let stopped = d.manual_stop || d.vfs.stop_requested;
+                    d.tracer
+                        .resume_pending_after_mem_hook(handle, mem_split, stopped);
+                    d.tracer.mark_regs_dirty();
+                }
                 true
             })
             .map_err(|e| anyhow::anyhow!("add_mem_hook 失败: {e:?}"))?;
@@ -618,6 +641,12 @@ impl JsNativeHookTable {
                     Some(f) => f,
                     None => return,
                 };
+                let split_tb = {
+                    let handle = uc.get_handle();
+                    uc.get_data_mut()
+                        .tracer
+                        .pause_pending_at_code_hook(handle, pc)
+                };
                 {
                     let _uc_guard = ActiveUcGuard::enter(uc);
                     // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
@@ -638,7 +667,14 @@ impl JsNativeHookTable {
                         }
                     }
                 }
-                uc.get_data_mut().tracer.mark_regs_dirty();
+                {
+                    let handle = uc.get_handle();
+                    let d = uc.get_data_mut();
+                    let stopped = d.manual_stop || d.vfs.stop_requested;
+                    d.tracer
+                        .resume_pending_after_code_hook(handle, pc, split_tb, stopped);
+                    d.tracer.mark_regs_dirty();
+                }
             })
             .map_err(|e| anyhow::anyhow!("add_replace_hook 失败: {e:?}"))?;
         flush_tb_page(uc, addr, addr);
@@ -699,6 +735,12 @@ impl JsNativeHookTable {
                 };
 
                 if let Some(pfn) = enter_fn {
+                    let split_tb = {
+                        let handle = uc.get_handle();
+                        uc.get_data_mut()
+                            .tracer
+                            .pause_pending_at_code_hook(handle, pc)
+                    };
                     {
                         let _uc_guard = ActiveUcGuard::enter(uc);
                         if let (Ok(func), Ok(cpu_ctx)) =
@@ -713,7 +755,14 @@ impl JsNativeHookTable {
                             }
                         }
                     }
-                    uc.get_data_mut().tracer.mark_regs_dirty();
+                    {
+                        let handle = uc.get_handle();
+                        let d = uc.get_data_mut();
+                        let stopped = d.manual_stop || d.vfs.stop_requested;
+                        d.tracer
+                            .resume_pending_after_code_hook(handle, pc, split_tb, stopped);
+                        d.tracer.mark_regs_dirty();
+                    }
                 }
 
                 if has_leave && lr != 0 {
@@ -759,6 +808,12 @@ impl JsNativeHookTable {
                                     let _ = uc.remove_hook(hid);
                                 }
                                 if let (Some(raw_ctx), Some(pfn)) = (current_js_ctx(), leave_fn) {
+                                    let split_tb = {
+                                        let handle = uc.get_handle();
+                                        uc.get_data_mut()
+                                            .tracer
+                                            .pause_pending_at_code_hook(handle, ret_pc)
+                                    };
                                     {
                                         let _uc_guard = ActiveUcGuard::enter(uc);
                                         // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 有效
@@ -780,7 +835,15 @@ impl JsNativeHookTable {
                                             }
                                         }
                                     }
-                                    uc.get_data_mut().tracer.mark_regs_dirty();
+                                    {
+                                        let handle = uc.get_handle();
+                                        let d = uc.get_data_mut();
+                                        let stopped = d.manual_stop || d.vfs.stop_requested;
+                                        d.tracer.resume_pending_after_code_hook(
+                                            handle, ret_pc, split_tb, stopped,
+                                        );
+                                        d.tracer.mark_regs_dirty();
+                                    }
                                 }
                             }
                         }) {
