@@ -1,16 +1,22 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use crate::script::JsSession;
+use crate::timetravel::{TimeTravelPlayer, TraceSliceOptions};
 use crate::tracer::{
     decode_instruction_with_options, format_ascii_hint, format_strings_report,
     parse_elf_source_spec, BinaryTracer, FuncIdentifyOptions, FuncSortBy, StringScanOptions,
-    StringSortBy, SymbolResolver, TraceReader,
+    StringSortBy, SymbolResolver, TraceArchive, TraceArchivePackOptions, TraceFilter, TraceLevel,
+    TraceReader,
 };
+
+static MCP_SLICE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -32,6 +38,7 @@ globalThis.__mcp = {
 pub struct McpServer {
     session: JsSession,
     base_dir: PathBuf,
+    tt_paths: HashMap<u64, PathBuf>,
 }
 
 impl McpServer {
@@ -47,6 +54,7 @@ impl McpServer {
         Ok(Self {
             session,
             base_dir: canon_base,
+            tt_paths: HashMap::new(),
         })
     }
 
@@ -71,6 +79,62 @@ impl McpServer {
             ));
         }
         Ok(canon)
+    }
+
+    /// 解析可能尚不存在的输出路径（绝对路径直接放行；相对路径基于 `--cwd` 且禁止通过 `..` 或符号链接逃逸）
+    fn resolve_mcp_output_path(&self, raw: &str) -> Result<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(anyhow!("无效的输出路径: {raw:?}"));
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            return Ok(p.to_path_buf());
+        }
+        let mut normalized = self.base_dir.clone();
+        for comp in p.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => normalized.push(seg),
+                Component::ParentDir => {
+                    if !normalized.pop() || !normalized.starts_with(&self.base_dir) {
+                        return Err(anyhow!(
+                            "相对输出路径 `{trimmed}` 超出 MCP 工作目录边界 ({})",
+                            self.base_dir.display()
+                        ));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(anyhow!("无效的相对输出路径: {raw:?}"));
+                }
+            }
+        }
+        let mut ancestor = normalized.as_path();
+        let mut suffix_parts = Vec::new();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name() else {
+                break;
+            };
+            suffix_parts.push(name.to_os_string());
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent;
+        }
+        let canon_ancestor = fs::canonicalize(ancestor).with_context(|| {
+            format!("无法解析输出路径祖先目录 `{}`", ancestor.display())
+        })?;
+        if !canon_ancestor.starts_with(&self.base_dir) {
+            return Err(anyhow!(
+                "相对输出路径 `{trimmed}` 超出 MCP 工作目录边界 ({})",
+                self.base_dir.display()
+            ));
+        }
+        let mut resolved = canon_ancestor;
+        for part in suffix_parts.into_iter().rev() {
+            resolved.push(part);
+        }
+        Ok(resolved)
     }
 
     /// 阻塞运行 stdio JSON-RPC 2.0 主循环（每行一个 JSON 消息）
@@ -351,6 +415,7 @@ impl McpServer {
                     &idx_path,
                     ext_override.as_deref().and_then(|p| p.to_str()),
                 );
+                let tid = opt_u64_strict(args, "tid")?;
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("dump");
                 let mut base_addr = args
                     .get("base")
@@ -359,7 +424,7 @@ impl McpServer {
                     .unwrap_or(0);
                 let skip = args.get("skip").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 if base_addr == 0 {
                     base_addr = reader.archive_base_addr().unwrap_or(0);
                 }
@@ -373,6 +438,8 @@ impl McpServer {
                 };
 
                 let mut lines = Vec::new();
+                let mut simd_deltas: Vec<Value> = Vec::new();
+                let mut nzcv_deltas: Vec<Value> = Vec::new();
                 match action {
                     "search_val" => {
                         let target = parse_addr_val(args.get("value"))?;
@@ -467,6 +534,28 @@ impl McpServer {
                                     lines.push(format!("    [REG] {name} <- 0x{reg_val:016x}{hint}"));
                                 }
                                 if reader.has_ext() {
+                                    for (reg_id, val) in reader.simd_deltas_for(&rec) {
+                                        let hi = (val >> 64) as u64;
+                                        let lo = val as u64;
+                                        simd_deltas.push(json!({
+                                            "idx": idx,
+                                            "reg": format!("q{reg_id}"),
+                                            "regId": reg_id,
+                                            "valueHex": format!("0x{hi:016x}_{lo:016x}"),
+                                        }));
+                                    }
+                                    if let Some(nzcv) = reader.nzcv_delta_for(&rec) {
+                                        let n = if (nzcv & (1 << 31)) != 0 { 'N' } else { '-' };
+                                        let z = if (nzcv & (1 << 30)) != 0 { 'Z' } else { '-' };
+                                        let c = if (nzcv & (1 << 29)) != 0 { 'C' } else { '-' };
+                                        let v = if (nzcv & (1 << 28)) != 0 { 'V' } else { '-' };
+                                        nzcv_deltas.push(json!({
+                                            "idx": idx,
+                                            "nzcv": nzcv,
+                                            "nzcvHex": format!("0x{nzcv:08x}"),
+                                            "flags": format!("{n}{z}{c}{v}"),
+                                        }));
+                                    }
                                     for line in reader.mem_and_hle_lines_for(idx) {
                                         lines.push(line);
                                     }
@@ -480,16 +569,24 @@ impl McpServer {
                         ));
                     }
                 }
-                Ok(json!({
+                let mut resp = json!({
                     "totalRecords": reader.len(),
                     "totalExtRecords": reader.ext_len(),
                     "missingExtWarning": reader.missing_ext_warning(),
                     "returned": lines.len(),
                     "lines": lines,
-                }))
+                });
+                if !simd_deltas.is_empty() {
+                    resp["simdDeltas"] = Value::Array(simd_deltas);
+                }
+                if !nzcv_deltas.is_empty() {
+                    resp["nzcv"] = Value::Array(nzcv_deltas);
+                }
+                Ok(resp)
             }
             "trace_calltree" => {
                 let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let tid = opt_u64_strict(args, "tid")?;
                 let mut base_addr = args
                     .get("base")
                     .map(|v| parse_addr_val(Some(v)))
@@ -498,7 +595,7 @@ impl McpServer {
                 let max_depth = args.get("maxDepth").and_then(Value::as_u64).unwrap_or(4) as usize;
                 let min_insns = args.get("minInsns").and_then(Value::as_u64).unwrap_or(1000) as usize;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-                let reader = TraceReader::open(&idx_path, None)?;
+                let reader = open_trace_reader(&idx_path, None, tid)?;
                 if base_addr == 0 {
                     base_addr = reader.archive_base_addr().unwrap_or(0);
                 }
@@ -548,13 +645,17 @@ impl McpServer {
                     Some(raw) => Some(self.resolve_mcp_path(raw)?),
                     None => None,
                 };
-                let ext_path = explicit_ext.or_else(|| crate::tracer::resolve_sibling_ext_path(&idx_path));
+                let ext_path = resolve_ext_path(
+                    &idx_path,
+                    explicit_ext.as_deref().and_then(|p| p.to_str()),
+                );
+                let tid = opt_u64_strict(args, "tid")?;
                 let mut base_addr = args
                     .get("base")
                     .map(|v| parse_addr_val(Some(v)))
                     .transpose()?
                     .unwrap_or(0);
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 if base_addr == 0 {
                     base_addr = reader.archive_base_addr().unwrap_or(0);
                 }
@@ -647,8 +748,24 @@ impl McpServer {
                     .get("level")
                     .and_then(Value::as_str)
                     .unwrap_or("reg_delta");
-                let level_json = serde_json::to_string(level)?;
                 let capacity = args.get("capacity").and_then(Value::as_u64).unwrap_or(65536);
+
+                let mut trace_opts = serde_json::Map::new();
+                trace_opts.insert("level".to_string(), json!(level));
+                trace_opts.insert("capacity".to_string(), json!(capacity));
+                if let Some(output) = opt_str_strict(args, "output")? {
+                    trace_opts.insert("output".to_string(), json!(output));
+                }
+                if let Some(per_thread) = opt_bool_strict(args, "perThread")? {
+                    trace_opts.insert("perThread".to_string(), json!(per_thread));
+                }
+                if let Some(dir) = opt_str_strict(args, "dir")? {
+                    trace_opts.insert("dir".to_string(), json!(dir));
+                }
+                if let Some(trace_simd) = opt_bool_strict(args, "traceSimd")? {
+                    trace_opts.insert("traceSimd".to_string(), json!(trace_simd));
+                }
+                let trace_opts_json = serde_json::to_string(&Value::Object(trace_opts))?;
 
                 let invoke_expr = if let Some(mid) = mod_id {
                     format!(
@@ -661,7 +778,7 @@ impl McpServer {
                     "(() => {{ \
                         const e = __mcp.emus[{emu_id}]; \
                         if (!e) throw new Error('unknown emuId'); \
-                        e.trace.start({{ level: {level_json}, capacity: {capacity} }}); \
+                        e.trace.start({trace_opts_json}); \
                         let stats; \
                         try {{ \
                             {invoke_expr} \
@@ -934,7 +1051,8 @@ impl McpServer {
                 self.eval_js_value(&code)
             }
             "tt_open" => {
-                let path_json = serde_json::to_string(req_str(args, "path")?)?;
+                let raw_path = req_str(args, "path")?;
+                let path_json = serde_json::to_string(raw_path)?;
                 let code = format!(
                     "(() => {{ \
                         const id = __mcp.nextTtId++; \
@@ -943,7 +1061,14 @@ impl McpServer {
                         return {{ ttId: id, totalInsns: tt.totalInsns, keyframes: tt.keyframes, bookmarks: tt.bookmarks, modules: tt.modules }}; \
                     }})()"
                 );
-                self.eval_js_value(&code)
+                let val = self.eval_js_value(&code)?;
+                if let Some(tt_id) = val.get("ttId").and_then(Value::as_u64) {
+                    let resolved = fs::canonicalize(raw_path)
+                        .or_else(|_| self.resolve_mcp_path(raw_path))
+                        .unwrap_or_else(|_| PathBuf::from(raw_path));
+                    self.tt_paths.insert(tt_id, resolved);
+                }
+                Ok(val)
             }
             "tt_seek" => {
                 let tt_id = req_u64(args, "ttId")?;
@@ -1073,6 +1198,222 @@ impl McpServer {
                         return {{ closed, ttId: {tt_id} }}; \
                     }})()"
                 );
+                let val = self.eval_js_value(&code)?;
+                self.tt_paths.remove(&tt_id);
+                Ok(val)
+            }
+            "tt_trace_slice" => {
+                let tt_id_opt = opt_u64_strict(args, "ttId")?;
+                let path_opt = opt_str_strict(args, "path")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let tape_path = match (tt_id_opt, path_opt) {
+                    (Some(_), Some(_)) => {
+                        return Err(anyhow!(
+                            "tt_trace_slice 的 ttId 与 path 参数互斥，请只提供其中一个"
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(anyhow!("tt_trace_slice 需要提供 ttId 或 path 参数"));
+                    }
+                    (Some(tt_id), None) => self
+                        .tt_paths
+                        .get(&tt_id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("unknown ttId: {tt_id}"))?,
+                    (None, Some(raw_path)) => self.resolve_mcp_path(raw_path)?,
+                };
+                let start_insn = opt_u64_strict(args, "startInsn")?
+                    .ok_or_else(|| anyhow!("缺少非负整数参数 `startInsn`"))?;
+                let end_insn = opt_u64_strict(args, "endInsn")?
+                    .ok_or_else(|| anyhow!("缺少非负整数参数 `endInsn`"))?;
+                if end_insn < start_insn {
+                    return Err(anyhow!(
+                        "tt_trace_slice 参数 endInsn ({end_insn}) 不能小于 startInsn ({start_insn})"
+                    ));
+                }
+                let level_raw = opt_str_strict(args, "level")?.unwrap_or("full");
+                let (level, level_name) = match level_raw {
+                    "fast" => (TraceLevel::Fast, "fast"),
+                    "reg_delta" | "regdelta" => (TraceLevel::RegDelta, "reg_delta"),
+                    "full" => (TraceLevel::Full, "full"),
+                    other => {
+                        return Err(anyhow!(
+                            "无效的 tt_trace_slice level `{other}`（支持 fast / reg_delta / full）"
+                        ));
+                    }
+                };
+                let trace_simd = opt_bool_strict(args, "traceSimd")?.unwrap_or(false);
+                let per_thread = opt_bool_strict(args, "perThread")?.unwrap_or(false);
+
+                let mut filter: Option<TraceFilter> = None;
+                if let Some(raw_ranges) = args.get("allowRanges").filter(|v| !v.is_null()) {
+                    let arr = raw_ranges.as_array().ok_or_else(|| {
+                        anyhow!("tt_trace_slice 参数 allowRanges 必须为 [start, end] 二元组数组")
+                    })?;
+                    let mut tf = TraceFilter::new();
+                    for item in arr {
+                        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(|| {
+                            anyhow!("tt_trace_slice allowRanges 元素必须为 [start, end] 长度 2 的数组")
+                        })?;
+                        let s = parse_addr_val(Some(&pair[0]))?;
+                        let e = parse_addr_val(Some(&pair[1]))?;
+                        if s >= e {
+                            return Err(anyhow!(
+                                "tt_trace_slice allowRanges 区间非法: start (0x{s:x}) >= end (0x{e:x})"
+                            ));
+                        }
+                        tf.allow_range(s, e);
+                    }
+                    if !tf.is_empty() {
+                        filter = Some(tf);
+                    }
+                }
+
+                let out_dir = match opt_str_strict(args, "outDir")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => self.resolve_mcp_output_path(raw)?,
+                    None => {
+                        let seq = MCP_SLICE_SEQ.fetch_add(1, Ordering::Relaxed);
+                        std::env::temp_dir()
+                            .join("runidbg_mcp_slices")
+                            .join(format!("slice_{}_{}", std::process::id(), seq))
+                    }
+                };
+                let out_rtrace = match opt_str_strict(args, "outRtrace")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(self.resolve_mcp_output_path(raw)?),
+                    None => None,
+                };
+
+                let slice_opts = TraceSliceOptions {
+                    level,
+                    filter,
+                    trace_simd,
+                };
+                let mut player = TimeTravelPlayer::open(&tape_path)?;
+                if per_thread {
+                    let summary = player.trace_slice_per_thread_to_dir(
+                        start_insn,
+                        end_insn,
+                        &slice_opts,
+                        &out_dir,
+                    )?;
+                    if let Some(ref rtrace_path) = out_rtrace {
+                        if let Some(parent) = rtrace_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                fs::create_dir_all(parent)?;
+                            }
+                        }
+                        TraceArchive::pack_thread_dir(
+                            &summary.out_dir,
+                            rtrace_path,
+                            &TraceArchivePackOptions::default(),
+                        )?;
+                    }
+                    let total_recorded: u64 =
+                        summary.threads.iter().map(|t| t.recorded_insns).sum();
+                    let total_ext: u64 = summary.threads.iter().map(|t| t.ext_records).sum();
+                    let threads_json: Vec<Value> = summary
+                        .threads
+                        .iter()
+                        .map(|t| {
+                            json!({
+                                "tid": t.tid,
+                                "totalInsns": t.total_insns,
+                                "recordedInsns": t.recorded_insns,
+                                "droppedInsns": t.dropped_insns,
+                                "extRecords": t.ext_records,
+                                "droppedExt": t.dropped_ext,
+                                "idxPath": t.idx_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                                "extPath": t.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                            })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "startInsn": summary.start_insn,
+                        "endInsn": summary.end_insn,
+                        "level": level_name,
+                        "traceSimd": trace_simd,
+                        "perThread": true,
+                        "idxPath": Value::Null,
+                        "extPath": Value::Null,
+                        "outDir": summary.out_dir.to_string_lossy(),
+                        "rtracePath": out_rtrace.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        "recordedInsns": total_recorded,
+                        "extRecords": total_ext,
+                        "threads": threads_json,
+                    }))
+                } else {
+                    let summary = player.trace_slice_to_dir_with_options(
+                        start_insn,
+                        end_insn,
+                        &slice_opts,
+                        &out_dir,
+                    )?;
+                    if let Some(ref rtrace_path) = out_rtrace {
+                        if let Some(parent) = rtrace_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                fs::create_dir_all(parent)?;
+                            }
+                        }
+                        TraceArchive::pack(
+                            &summary.idx_path,
+                            summary.ext_path.as_deref(),
+                            rtrace_path,
+                            &TraceArchivePackOptions::default(),
+                        )?;
+                    }
+                    Ok(json!({
+                        "startInsn": summary.start_insn,
+                        "endInsn": summary.end_insn,
+                        "level": level_name,
+                        "traceSimd": trace_simd,
+                        "perThread": false,
+                        "idxPath": summary.idx_path.to_string_lossy(),
+                        "extPath": summary.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        "outDir": out_dir.to_string_lossy(),
+                        "rtracePath": out_rtrace.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        "recordedInsns": summary.recorded_insns,
+                        "extRecords": summary.ext_records,
+                    }))
+                }
+            }
+            "trace_threads" => {
+                let raw_path = opt_str_strict(args, "path")?
+                    .or(opt_str_strict(args, "idxPath")?)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("trace_threads 需要提供 path 或 idxPath 参数"))?;
+                let resolved = self.resolve_mcp_path(raw_path)?;
+                let threads = TraceReader::list_threads(&resolved)?;
+                Ok(json!({
+                    "path": resolved.to_string_lossy(),
+                    "count": threads.len(),
+                    "threads": threads.iter().map(|t| json!({
+                        "tid": t.tid,
+                        "totalInsns": t.total_insns,
+                        "hasExt": t.has_ext,
+                        "idxPath": t.idx_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        "extPath": t.ext_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            "emu_run_threads" => {
+                let emu_id = req_u64(args, "emuId")?;
+                let timeout_ms = opt_u64_strict(args, "timeoutMs")?.unwrap_or(5000);
+                let code = format!(
+                    "(() => {{ \
+                        const e = __mcp.emus[{emu_id}]; \
+                        if (!e) throw new Error('unknown emuId: {emu_id}'); \
+                        const slices = e.runThreads({timeout_ms}); \
+                        return {{ emuId: {emu_id}, slices }}; \
+                    }})()"
+                );
                 self.eval_js_value(&code)
             }
             "trace_taint" => {
@@ -1086,6 +1427,7 @@ impl McpServer {
                     &idx_path,
                     ext_override.as_deref().and_then(|p| p.to_str()),
                 );
+                let tid = opt_u64_strict(args, "tid")?;
                 let mode = opt_str_strict(args, "mode")?
                     .unwrap_or("backward")
                     .to_ascii_lowercase();
@@ -1164,7 +1506,7 @@ impl McpServer {
                     track_mem_index,
                     track_sp,
                 };
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 let report = match mode.as_str() {
                     "forward" | "fwd" => reader.taint_forward(&seed, &opts),
                     "backward" | "bwd" | "slice" => reader.taint_backward(&seed, &opts),
@@ -1218,7 +1560,8 @@ impl McpServer {
                     &idx_path,
                     ext_override.as_deref().and_then(|p| p.to_str()),
                 );
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let tid = opt_u64_strict(args, "tid")?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 let limit = opt_u64_range(args, "limit", 1, 1000)?.unwrap_or(100) as usize;
                 let min_seq = opt_u64_strict(args, "minSeq")?.map(|v| v.min(u32::MAX as u64) as u32);
                 let max_seq = opt_u64_strict(args, "maxSeq")?.map(|v| v.min(u32::MAX as u64) as u32);
@@ -1312,8 +1655,10 @@ impl McpServer {
                     ext_b_ov.as_deref().and_then(|p| p.to_str()),
                 );
                 let limit = opt_u64_range(args, "limit", 1, 500)?.unwrap_or(64) as usize;
-                let ra = TraceReader::open(&idx_a, ext_a.as_deref())?;
-                let rb = TraceReader::open(&idx_b, ext_b.as_deref())?;
+                let tid_a = opt_u64_strict(args, "tidA")?;
+                let tid_b = opt_u64_strict(args, "tidB")?;
+                let ra = open_trace_reader(&idx_a, ext_a.as_deref(), tid_a)?;
+                let rb = open_trace_reader(&idx_b, ext_b.as_deref(), tid_b)?;
                 if let Some(taddr_v) = args.get("targetAddr").filter(|v| !v.is_null()) {
                     let taddr = parse_addr_val(Some(taddr_v))?;
                     let len = opt_u64_range(args, "len", 1, 4096)?.unwrap_or(16) as usize;
@@ -1453,7 +1798,8 @@ impl McpServer {
                     .transpose()?
                     .unwrap_or(0);
 
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let tid = opt_u64_strict(args, "tid")?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 if base_addr == 0 {
                     base_addr = reader.archive_base_addr().unwrap_or(0);
                 }
@@ -1610,7 +1956,8 @@ impl McpServer {
                         opts.function_name = fn_name.trim().to_string();
                     }
                 }
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let tid = opt_u64_strict(args, "tid")?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 let report = reader.decompile_slice(&seed, &opts);
                 Ok(json!({
                     "seed": report.seed_desc,
@@ -1662,7 +2009,8 @@ impl McpServer {
                     .or(opt_u64_strict(args, "at")?)
                     .map(|v| v.min(u32::MAX as u64) as u32)
                     .unwrap_or(u32::MAX);
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let tid = opt_u64_strict(args, "tid")?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 let bytes = reader.reconstruct_mem_at(addr, len, at_seq);
                 let mut hex = String::with_capacity(len * 2);
                 let mut known = 0usize;
@@ -1755,7 +2103,8 @@ impl McpServer {
                 if let Some(v) = opt_u64_range(args, "limit", 1, 500)? {
                     opts.limit = v as usize;
                 }
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let tid = opt_u64_strict(args, "tid")?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 let mut resolver = SymbolResolver::from_reader(&reader, base_addr);
                 if let Some(raw_elfs) = args.get("elfPaths").filter(|v| !v.is_null()) {
                     let arr = raw_elfs
@@ -1906,7 +2255,8 @@ impl McpServer {
                 if let Some(v) = opt_u64_range(args, "limit", 1, 500)? {
                     opts.limit = v as usize;
                 }
-                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
+                let tid = opt_u64_strict(args, "tid")?;
+                let reader = open_trace_reader(&idx_path, ext_path.as_deref(), tid)?;
                 let (report, resolver) = reader.identify_functions(&opts)?;
                 let mut summary = report.format_summary(&resolver);
                 if summary.len() > MAX_MCP_SUMMARY_BYTES {
@@ -2229,9 +2579,20 @@ impl McpServer {
     }
 }
 
+fn open_trace_reader(
+    path: &Path,
+    ext_path: Option<&Path>,
+    tid: Option<u64>,
+) -> Result<TraceReader> {
+    Ok(TraceReader::open_with_tid(path, ext_path, tid)?)
+}
+
 fn resolve_ext_path(idx_path: &Path, explicit: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(p));
+    }
+    if idx_path.is_dir() {
+        return None;
     }
     crate::tracer::resolve_sibling_ext_path(idx_path)
 }
@@ -2538,13 +2899,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trace_inspect",
-            "description": "Inspect offline binary trace files (trace.idx / trace.ext) via dump (with post-exec reg attribution & ASCII hints), search_val, search_addr, search_ascii, or search_bytes.",
+            "description": "Inspect offline binary trace files (trace.idx / trace.ext, .rtrace archive, or multi-thread trace directory) via dump (with post-exec reg/SIMD/NZCV attribution & ASCII hints), search_val, search_addr, search_ascii, or search_bytes.",
             "inputSchema": {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
                     "idxPath": { "type": "string" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling .ext exists)" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "base": { "description": "Optional module base address for [+0x...] offset annotations (int or '0x...')" },
                     "action": { "type": "string", "enum": ["dump", "search_val", "search_addr", "search_ascii", "search_bytes"], "default": "dump" },
                     "value": { "description": "Target register value for search_val (int or '0x...')" },
@@ -2559,12 +2921,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trace_calltree",
-            "description": "Build a chronological BL/BLR/RET call tree from an offline trace.idx file (automatically folds external .plt calls) to identify major execution phases and instruction budgets.",
+            "description": "Build a chronological BL/BLR/RET call tree from an offline trace.idx file, .rtrace archive, or multi-thread trace directory (automatically folds external .plt calls) to identify major execution phases and instruction budgets.",
             "inputSchema": {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
                     "idxPath": { "type": "string" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "base": { "description": "Optional module base address for [+0x...] offset annotations (int or '0x...')" },
                     "maxDepth": { "type": "integer", "default": 4 },
                     "minInsns": { "type": "integer", "default": 1000 },
@@ -2574,13 +2937,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trace_crypto_scan",
-            "description": "Scan an offline binary trace (trace.idx + optional trace.ext) for standard cryptographic constants (MD5, SHA-1, SHA-256, SM3, SM4, AES, ChaCha20/Salsa20, CRC32, TEA/XTEA, MurmurHash3) and return grouped invocation windows.",
+            "description": "Scan an offline binary trace (trace.idx + optional trace.ext, .rtrace archive, or multi-thread trace directory) for standard cryptographic constants (MD5, SHA-1, SHA-256, SM3, SM4, AES, ChaCha20/Salsa20, CRC32, TEA/XTEA, MurmurHash3) and return grouped invocation windows.",
             "inputSchema": {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
                     "idxPath": { "type": "string" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling .ext exists)" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "base": { "description": "Optional module base address for [+0x...] offset annotations (int or '0x...')" }
                 }
             }
@@ -2610,7 +2974,11 @@ fn tool_definitions() -> Value {
                     "target": { "description": "Exported symbol name or raw address" },
                     "args": { "type": "array", "items": { "type": "integer" } },
                     "level": { "type": "string", "enum": ["fast", "reg_delta", "full"], "default": "reg_delta" },
-                    "capacity": { "type": "integer", "default": 65536 }
+                    "capacity": { "type": "integer", "default": 65536 },
+                    "output": { "type": "string", "description": "Optional output .idx/.rtrace file path (omitted = in-memory trace)" },
+                    "perThread": { "type": "boolean", "description": "Optional per-thread trace mode (default false)" },
+                    "dir": { "type": "string", "description": "Optional output directory for per-thread traces (threads.json + tid_<tid>.idx/.ext)" },
+                    "traceSimd": { "type": "boolean", "description": "Optional NEON/SIMD (Q0..=Q31) + NZCV delta tracking in .ext (default false)" }
                 }
             }
         },
@@ -2887,8 +3255,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file" },
+                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "mode": { "type": "string", "enum": ["forward", "backward"], "description": "Analysis direction (default backward)" },
                     "addr": { "description": "Seed/target memory address (integer or '0x...' hex string)" },
                     "len": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Memory byte length (default 8)" },
@@ -2914,6 +3283,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "idxPath": { "type": "string" },
                     "extPath": { "type": "string" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "value": { "description": "Find all writes producing this value (integer or '0x...' hex)" },
                     "width": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Value match byte width (1..8)" },
                     "align": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Alias of width (1..8)" },
@@ -2931,7 +3301,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trace_diff",
-            "description": "Differential comparison between two offline traces (a.idx vs b.idx), reporting common prefix length, first control-flow/data divergence, or (when targetAddr is set) per-byte buffer diff with automatic backward taint linkage.",
+            "description": "Differential comparison between two offline traces (a.idx vs b.idx, .rtrace archives, or multi-thread trace directories), reporting common prefix length, first control-flow/data divergence, or (when targetAddr is set) per-byte buffer diff with automatic backward taint linkage.",
             "inputSchema": {
                 "type": "object",
                 "required": ["idxPathA", "idxPathB"],
@@ -2940,6 +3310,8 @@ fn tool_definitions() -> Value {
                     "idxPathB": { "type": "string" },
                     "extPathA": { "type": "string" },
                     "extPathB": { "type": "string" },
+                    "tidA": { "type": "integer", "minimum": 0, "description": "Optional thread ID for trace A (multi-thread trace directory or .rtrace v2 archive)" },
+                    "tidB": { "type": "integer", "minimum": 0, "description": "Optional thread ID for trace B (multi-thread trace directory or .rtrace v2 archive)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Max diff entries returned (default 64)" },
                     "targetAddr": { "description": "Optional buffer address for dual-run diff + automatic backward taint linkage" },
                     "len": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Buffer length when targetAddr is set (default 16)" },
@@ -2954,8 +3326,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file" },
+                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "dispatcherPc": { "description": "Optional explicit dispatcher PC (integer or '0x...' hex); omitted = auto-detect" },
                     "bcReg": { "type": "string", "description": "Optional bytecode PC register (e.g. 'x23'); omitted = auto-detect" },
                     "bcDeref": { "type": "boolean", "description": "If true, treat [bcReg] memory as the bytecode PC pointer" },
@@ -2981,8 +3354,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file" },
+                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "addr": { "description": "Target output memory address (integer or '0x...' hex string; mutually exclusive with reg)" },
                     "len": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Output memory width in bytes (1/2/4/8 scalar return; 3/5/6/7 and 9..64 exact-length uint8_t *out buffer; default 4)" },
                     "reg": { "type": "string", "description": "Target output register (e.g. 'x0', 'w0'; mutually exclusive with addr)" },
@@ -3008,8 +3382,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["idxPath", "addr"],
                 "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx file" },
+                    "idxPath": { "type": "string", "description": "Path to trace.idx file, .rtrace archive, or multi-thread trace directory" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path (auto-detected if sibling exists)" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "addr": { "description": "Start memory address (integer or '0x...' hex string)" },
                     "len": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Byte length to reconstruct (default 64, max 65536)" },
                     "atSeq": { "type": "integer", "minimum": 0, "description": "Optional upper sequence number (default end of trace)" },
@@ -3024,8 +3399,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx or single-file .rtrace archive" },
+                    "idxPath": { "type": "string", "description": "Path to trace.idx, .rtrace archive, or multi-thread trace directory" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "base": { "description": "Optional fallback module base address" },
                     "elfPaths": { "type": "array", "maxItems": 16, "items": { "type": "string" }, "description": "Optional ELF symbol files ('path' or 'path@0xbase')" },
                     "minLen": { "type": "integer", "minimum": 2, "maximum": 64, "description": "Minimum string length (default 4)" },
@@ -3051,8 +3427,9 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["idxPath"],
                 "properties": {
-                    "idxPath": { "type": "string", "description": "Path to trace.idx or single-file .rtrace archive" },
+                    "idxPath": { "type": "string", "description": "Path to trace.idx, .rtrace archive, or multi-thread trace directory" },
                     "extPath": { "type": "string", "description": "Optional trace.ext path" },
+                    "tid": { "type": "integer", "minimum": 0, "description": "Optional thread ID when inspecting a multi-thread trace directory or .rtrace v2 archive" },
                     "base": { "description": "Optional fallback module base address" },
                     "elfPaths": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Optional ELF symbol files ('path' or 'path@0xbase')" },
                     "minSeq": { "type": "integer", "minimum": 0 },
@@ -3115,6 +3492,59 @@ fn tool_definitions() -> Value {
             }
         }
     ]);
+    let extra_wave3 = json!([
+        {
+            "name": "tt_trace_slice",
+            "description": "Extract an on-demand binary trace slice [startInsn, endInsn) from a recorded Time-Travel .rtape file (by open ttId or direct path) without disturbing the interactive ttId cursor; supports fast/reg_delta/full levels, optional NEON/SIMD+NZCV tracking, per-thread output directories, PC allowRanges filtering, and direct .rtrace v1/v2 archive packing.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["startInsn", "endInsn"],
+                "properties": {
+                    "ttId": { "type": "integer", "description": "Open Time-Travel session ID (mutually exclusive with path; does not disturb ttId cursor)" },
+                    "path": { "type": "string", "description": "Direct path to a recorded .rtape file (mutually exclusive with ttId)" },
+                    "startInsn": { "type": "integer", "minimum": 0, "description": "Inclusive slice start instruction index" },
+                    "endInsn": { "type": "integer", "minimum": 0, "description": "Exclusive slice end instruction index (>= startInsn)" },
+                    "level": { "type": "string", "enum": ["fast", "reg_delta", "full"], "default": "full", "description": "Trace detail level (default 'full')" },
+                    "traceSimd": { "type": "boolean", "default": false, "description": "Capture NEON/SIMD (Q0..=Q31) and NZCV deltas in .ext (default false)" },
+                    "perThread": { "type": "boolean", "default": false, "description": "Emit per-thread traces (threads.json + tid_<tid>.idx/.ext) instead of a single merged stream (default false)" },
+                    "outDir": { "type": "string", "description": "Optional output directory (defaults to an auto-created directory under system temp dir)" },
+                    "outRtrace": { "type": "string", "description": "Optional destination .rtrace archive path (packs v1 for single-thread or v2 for perThread)" },
+                    "allowRanges": {
+                        "type": "array",
+                        "items": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
+                        "description": "Optional PC filter ranges [[start, end], ...] (integers or '0x...' hex strings)"
+                    }
+                }
+            }
+        },
+        {
+            "name": "trace_threads",
+            "description": "List available threads in a per-thread trace directory (threads.json), a .rtrace v2/v1 archive, or a raw .idx trace file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a per-thread trace directory, .rtrace archive, or raw .idx file (required unless idxPath is provided)" },
+                    "idxPath": { "type": "string", "description": "Alias of path" }
+                }
+            }
+        },
+        {
+            "name": "emu_run_threads",
+            "description": "Drive the cooperative pthread scheduler on an emulator instance until all worker threads complete or timeoutMs elapses, returning { emuId, slices }.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["emuId"],
+                "properties": {
+                    "emuId": { "type": "integer" },
+                    "timeoutMs": { "type": "integer", "minimum": 0, "default": 5000, "description": "Maximum wall-clock scheduling budget in milliseconds (default 5000)" }
+                }
+            }
+        }
+    ]);
     if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_tape.as_array()) {
         arr.extend(more.iter().cloned());
     }
@@ -3122,6 +3552,9 @@ fn tool_definitions() -> Value {
         arr.extend(more.iter().cloned());
     }
     if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_clock.as_array()) {
+        arr.extend(more.iter().cloned());
+    }
+    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_wave3.as_array()) {
         arr.extend(more.iter().cloned());
     }
     tools

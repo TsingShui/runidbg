@@ -435,7 +435,7 @@ fn test_mcp_server_protocol_and_tools() {
         .expect("tools/list response");
     let list: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 46);
     assert!(tools.iter().any(|t| t["name"] == "emu_set_time"));
     assert!(tools.iter().any(|t| t["name"] == "emu_get_time"));
     assert!(tools.iter().any(|t| t["name"] == "trace_calltree"));
@@ -458,6 +458,42 @@ fn test_mcp_server_protocol_and_tools() {
     assert!(tools.iter().any(|t| t["name"] == "tt_open"));
     assert!(tools.iter().any(|t| t["name"] == "tt_seek"));
     assert!(tools.iter().any(|t| t["name"] == "tt_reverse_watch"));
+    assert!(tools.iter().any(|t| t["name"] == "tt_trace_slice"));
+    assert!(tools.iter().any(|t| t["name"] == "trace_threads"));
+    assert!(tools.iter().any(|t| t["name"] == "emu_run_threads"));
+
+    // 验证所有离线 trace_* 工具均在 schema 中暴露 tid（trace_diff 暴露 tidA/tidB）
+    for tool_name in [
+        "trace_inspect",
+        "trace_calltree",
+        "trace_crypto_scan",
+        "trace_taint",
+        "trace_query",
+        "trace_vm_analyze",
+        "trace_decompile",
+        "trace_mem",
+        "trace_strings",
+        "trace_funcs",
+    ] {
+        let def = tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+        assert!(
+            def["inputSchema"]["properties"].get("tid").is_some(),
+            "{tool_name} schema missing `tid`"
+        );
+    }
+    let diff_def = tools.iter().find(|t| t["name"] == "trace_diff").unwrap();
+    assert!(diff_def["inputSchema"]["properties"].get("tidA").is_some());
+    assert!(diff_def["inputSchema"]["properties"].get("tidB").is_some());
+    let trace_call_def = tools.iter().find(|t| t["name"] == "emu_trace_call").unwrap();
+    for k in ["output", "perThread", "dir", "traceSimd"] {
+        assert!(
+            trace_call_def["inputSchema"]["properties"].get(k).is_some(),
+            "emu_trace_call schema missing `{k}`"
+        );
+    }
 
     // 5. emu_create -> emu_set_time / emu_get_time -> emu_load -> ...
     // 验证 MCP 透传原始 64 位 JSON 整数 timeNs 不丢失低位纳秒精度
@@ -868,4 +904,330 @@ fn test_mcp_server_protocol_and_tools() {
     assert_eq!(http_ping["id"], 99);
     assert_eq!(http_ping["result"], json!({}));
     http_mcp.shutdown();
+}
+
+fn mcp_call_expect_err(server: &mut McpServer, id: u64, name: &str, arguments: Value) -> String {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments
+        }
+    })
+    .to_string();
+    let raw = server
+        .handle_message(&req)
+        .expect("tools/call must return a response");
+    let resp: Value = serde_json::from_str(&raw).expect("valid json response");
+    assert_eq!(resp["id"], id);
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(true),
+        "expected MCP tool `{name}` to fail, got: {resp}"
+    );
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn test_mcp_tt_trace_slice_threads_and_run_threads() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut server = McpServer::new(&root, None).expect("McpServer::new");
+
+    let created = mcp_call(&mut server, 1, "emu_create", json!({}));
+    let emu_id = created["emuId"].as_u64().expect("emuId");
+
+    let loaded = mcp_call(
+        &mut server,
+        2,
+        "emu_load",
+        json!({ "emuId": emu_id, "path": "samples/libstatic-webp.so" }),
+    );
+    let mod_id = loaded["modId"].as_u64().expect("modId");
+    let base = loaded["base"].as_u64().expect("base");
+    let size = loaded["size"].as_u64().expect("size");
+
+    // 1. emu_run_threads works on an emulator instance
+    let run_th = mcp_call(
+        &mut server,
+        3,
+        "emu_run_threads",
+        json!({ "emuId": emu_id, "timeoutMs": 1000 }),
+    );
+    assert_eq!(run_th["emuId"], json!(emu_id));
+    assert!(run_th["slices"].is_number());
+
+    // 2. Record a Time-Travel tape with a few instructions (including flag-setting + SIMD-safe code)
+    let work_dir = std::env::temp_dir().join(format!(
+        "runidbg_mcp_slice_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create temp work_dir");
+
+    let tape_path = work_dir.join("session.rtape");
+    let tape_str = tape_path.to_string_lossy().into_owned();
+
+    let fn_addr_eval = mcp_call(
+        &mut server,
+        4,
+        "emu_eval_js",
+        json!({
+            "code": format!(
+                "(() => {{ \
+                    const e = __mcp.emus[{emu_id}]; \
+                    const addr = __mcp.mods[{mod_id}].mod.symbol('WebPGetDecoderVersion'); \
+                    e.mem.patch(addr, new Uint8Array([ \
+                        0x40, 0xe4, 0x02, 0x4f, \
+                        0x01, 0x00, 0x00, 0xeb, \
+                        0x1f, 0x20, 0x03, 0xd5, \
+                        0xc0, 0x03, 0x5f, 0xd6  \
+                    ])); \
+                    return addr; \
+                }})()"
+            )
+        }),
+    );
+    let fn_addr = fn_addr_eval["result"].as_u64().expect("fn_addr");
+
+    let _ = mcp_call(&mut server, 5, "tt_record_start", json!({ "emuId": emu_id }));
+    let _ = mcp_call(
+        &mut server,
+        6,
+        "emu_call",
+        json!({ "emuId": emu_id, "target": fn_addr, "args": [] }),
+    );
+    let rec_stop = mcp_call(
+        &mut server,
+        7,
+        "tt_record_stop",
+        json!({ "emuId": emu_id, "path": tape_str, "bookmark": "after_webp" }),
+    );
+    let end_insn = rec_stop["timeline"]["endInsn"]
+        .as_u64()
+        .expect("endInsn");
+    assert!(end_insn >= 1);
+
+    // 3. Open via tt_open, position cursor, then slice by ttId without disturbing cursor
+    let opened = mcp_call(&mut server, 8, "tt_open", json!({ "path": tape_str }));
+    let tt_id = opened["ttId"].as_u64().expect("ttId");
+
+    let seek0 = mcp_call(&mut server, 9, "tt_seek", json!({ "ttId": tt_id, "insn": 0 }));
+    assert_eq!(seek0["stop"]["insn"].as_u64(), Some(0));
+
+    let single_dir = work_dir.join("single_slice");
+    let single_rtrace = work_dir.join("single_slice.rtrace");
+    let single_slice = mcp_call(
+        &mut server,
+        10,
+        "tt_trace_slice",
+        json!({
+            "ttId": tt_id,
+            "startInsn": 0,
+            "endInsn": end_insn,
+            "level": "full",
+            "traceSimd": true,
+            "perThread": false,
+            "outDir": single_dir.to_string_lossy(),
+            "outRtrace": single_rtrace.to_string_lossy(),
+            "allowRanges": [[format!("0x{base:x}"), format!("0x{:x}", base + size)]]
+        }),
+    );
+    assert_eq!(single_slice["perThread"], json!(false));
+    assert_eq!(single_slice["traceSimd"], json!(true));
+    assert_eq!(single_slice["level"], json!("full"));
+    assert!(single_slice["recordedInsns"].as_u64().unwrap() >= 1);
+    let single_idx = single_slice["idxPath"].as_str().expect("idxPath");
+    assert!(std::path::Path::new(single_idx).is_file());
+    assert!(single_rtrace.is_file());
+
+    // Confirm interactive ttId cursor was NOT disturbed by tt_trace_slice
+    let cursor_after = mcp_call(&mut server, 11, "tt_seek", json!({ "ttId": tt_id, "delta": 0 }));
+    assert_eq!(cursor_after["stop"]["insn"].as_u64(), Some(0));
+
+    // trace_threads on v1 .rtrace and raw .idx (via idxPath alias)
+    let threads_v1 = mcp_call(
+        &mut server,
+        12,
+        "trace_threads",
+        json!({ "path": single_rtrace.to_string_lossy() }),
+    );
+    assert_eq!(threads_v1["count"], json!(1));
+    assert_eq!(threads_v1["threads"][0]["tid"], json!(0));
+    assert_eq!(threads_v1["threads"][0]["hasExt"], json!(true));
+
+    let threads_raw = mcp_call(
+        &mut server,
+        13,
+        "trace_threads",
+        json!({ "idxPath": single_idx }),
+    );
+    assert_eq!(threads_raw["count"], json!(1));
+    assert_eq!(threads_raw["threads"][0]["tid"], json!(0));
+
+    // 4. Per-thread tt_trace_slice via direct path + outRtrace (v2 archive)
+    let per_thread_dir = work_dir.join("per_thread_slice");
+    let per_thread_rtrace = work_dir.join("per_thread_slice.rtrace");
+    let pt_slice = mcp_call(
+        &mut server,
+        14,
+        "tt_trace_slice",
+        json!({
+            "path": tape_str,
+            "startInsn": 0,
+            "endInsn": end_insn,
+            "level": "full",
+            "traceSimd": true,
+            "perThread": true,
+            "outDir": per_thread_dir.to_string_lossy(),
+            "outRtrace": per_thread_rtrace.to_string_lossy()
+        }),
+    );
+    assert_eq!(pt_slice["perThread"], json!(true));
+    assert!(pt_slice["recordedInsns"].as_u64().unwrap() >= 1);
+    let pt_threads = pt_slice["threads"].as_array().expect("threads array");
+    assert!(!pt_threads.is_empty());
+    let first_tid = pt_threads[0]["tid"].as_u64().expect("first tid");
+    assert!(per_thread_dir.join("threads.json").is_file());
+    assert!(per_thread_rtrace.is_file());
+
+    // trace_threads on per-thread dir and .rtrace v2 archive
+    let dir_threads = mcp_call(
+        &mut server,
+        15,
+        "trace_threads",
+        json!({ "path": per_thread_dir.to_string_lossy() }),
+    );
+    assert_eq!(dir_threads["count"].as_u64(), Some(pt_threads.len() as u64));
+    assert_eq!(dir_threads["threads"][0]["tid"].as_u64(), Some(first_tid));
+    assert_eq!(dir_threads["threads"][0]["hasExt"], json!(true));
+
+    let v2_threads = mcp_call(
+        &mut server,
+        16,
+        "trace_threads",
+        json!({ "path": per_thread_rtrace.to_string_lossy() }),
+    );
+    assert_eq!(v2_threads["count"].as_u64(), Some(pt_threads.len() as u64));
+    assert_eq!(v2_threads["threads"][0]["tid"].as_u64(), Some(first_tid));
+    assert_eq!(v2_threads["threads"][0]["hasExt"], json!(true));
+
+    // trace_inspect with explicit tid on both per-thread dir and .rtrace v2 archive
+    // Also verify traceSimd: true emitted both inline [SIMD]/[NZCV] lines and structured simdDeltas/nzcv
+    let inspect_dir = mcp_call(
+        &mut server,
+        17,
+        "trace_inspect",
+        json!({
+            "idxPath": per_thread_dir.to_string_lossy(),
+            "tid": first_tid,
+            "action": "dump",
+            "limit": 20
+        }),
+    );
+    assert!(inspect_dir["returned"].as_u64().unwrap() >= 1);
+    let dir_lines = inspect_dir["lines"].as_array().expect("lines array");
+    assert!(
+        dir_lines.iter().any(|l| l.as_str().unwrap_or("").contains("[SIMD]")),
+        "expected [SIMD] line in dump: {dir_lines:?}"
+    );
+    assert!(
+        dir_lines.iter().any(|l| l.as_str().unwrap_or("").contains("[NZCV]")),
+        "expected [NZCV] line in dump: {dir_lines:?}"
+    );
+    assert!(
+        inspect_dir["simdDeltas"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected structured simdDeltas in trace_inspect dump: {inspect_dir}"
+    );
+    assert!(
+        inspect_dir["nzcv"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected structured nzcv in trace_inspect dump: {inspect_dir}"
+    );
+
+    let inspect_v2 = mcp_call(
+        &mut server,
+        18,
+        "trace_inspect",
+        json!({
+            "idxPath": per_thread_rtrace.to_string_lossy(),
+            "tid": first_tid,
+            "action": "dump",
+            "limit": 20
+        }),
+    );
+    assert_eq!(inspect_v2["totalRecords"], inspect_dir["totalRecords"]);
+    assert!(inspect_v2["returned"].as_u64().unwrap() >= 1);
+    assert_eq!(inspect_v2["simdDeltas"], inspect_dir["simdDeltas"]);
+    assert_eq!(inspect_v2["nzcv"], inspect_dir["nzcv"]);
+
+    // Verify tt_trace_slice default auto-created outDir when neither outDir nor outRtrace is provided
+    let auto_slice = mcp_call(
+        &mut server,
+        181,
+        "tt_trace_slice",
+        json!({
+            "ttId": tt_id,
+            "startInsn": 0,
+            "endInsn": end_insn
+        }),
+    );
+    let auto_dir = auto_slice["outDir"].as_str().expect("auto outDir");
+    assert!(std::path::Path::new(auto_dir).is_dir());
+    assert!(auto_slice["rtracePath"].is_null());
+    let _ = std::fs::remove_dir_all(auto_dir);
+
+    // trace_calltree and trace_diff with tid / tidA / tidB
+    let ct = mcp_call(
+        &mut server,
+        19,
+        "trace_calltree",
+        json!({
+            "idxPath": per_thread_rtrace.to_string_lossy(),
+            "tid": first_tid,
+            "minInsns": 1
+        }),
+    );
+    assert!(ct["totalRecords"].as_u64().unwrap() >= 1);
+
+    let diff = mcp_call(
+        &mut server,
+        20,
+        "trace_diff",
+        json!({
+            "idxPathA": per_thread_dir.to_string_lossy(),
+            "idxPathB": per_thread_rtrace.to_string_lossy(),
+            "tidA": first_tid,
+            "tidB": first_tid
+        }),
+    );
+    assert!(diff["commonPrefixInsns"].as_u64().unwrap() >= 1);
+    assert!(diff["firstControlDivergenceIdx"].is_null());
+
+    // 5. Validation & tt_close cleanup of tt_paths
+    let _ = mcp_call_expect_err(
+        &mut server,
+        21,
+        "tt_trace_slice",
+        json!({ "ttId": tt_id, "path": tape_str, "startInsn": 0, "endInsn": end_insn }),
+    );
+    let _ = mcp_call_expect_err(
+        &mut server,
+        22,
+        "tt_trace_slice",
+        json!({ "ttId": tt_id, "startInsn": end_insn, "endInsn": 0 }),
+    );
+    let closed = mcp_call(&mut server, 23, "tt_close", json!({ "ttId": tt_id }));
+    assert_eq!(closed["closed"], json!(true));
+    let _ = mcp_call_expect_err(
+        &mut server,
+        24,
+        "tt_trace_slice",
+        json!({ "ttId": tt_id, "startInsn": 0, "endInsn": end_insn }),
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
 }
