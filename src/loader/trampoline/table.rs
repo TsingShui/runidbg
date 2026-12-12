@@ -6,9 +6,7 @@ use crate::backend::{CpuBackend, ARM64_SVC_HLE_INSN};
 use crate::error::EmuResult;
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
 
-use super::builtin::{
-    HleBuiltin, ARM64_RET_INSN, HLE_DATA_BASE, HLE_DATA_SIZE, TRAMPOLINE_BASE,
-};
+use super::builtin::{HleBuiltin, ARM64_RET_INSN, HLE_DATA_BASE, HLE_DATA_SIZE, TRAMPOLINE_BASE};
 use super::hle_helpers::{build_bionic_ctype_table, write_bionic_file_struct};
 use super::zlib::ZlibStreamState;
 
@@ -19,7 +17,6 @@ pub(crate) struct MmapFileBacking {
     pub offset: usize,
     pub len: usize,
 }
-
 
 #[derive(Debug, Clone)]
 pub(crate) struct StdioStream {
@@ -48,6 +45,7 @@ pub(crate) struct PropInfoEntry {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AssetStream {
+    pub path: String,
     pub data: Vec<u8>,
     pub pos: usize,
     pub guest_buf: Option<u64>,
@@ -59,7 +57,6 @@ pub(crate) struct AssetDirStream {
     pub cursor: usize,
     pub name_buf: u64,
 }
-
 
 /// 供 `dlopen`/`dlsym`/`dladdr`/`dl_iterate_phdr` 使用的已加载模块镜像信息
 #[derive(Debug, Clone)]
@@ -900,4 +897,3 @@ pub(crate) struct TrampolineTapeState {
     pub hle_data: Option<HleDataTapeState>,
     pub threads: crate::os::task::ThreadManagerTapeState,
 }
-

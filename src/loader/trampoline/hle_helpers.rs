@@ -177,7 +177,11 @@ pub(super) fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
                     neg = in_bytes[in_pos] == b'-';
                     in_pos += 1;
                 }
-                let mut radix = if matches!(spec, b'x' | b'X') { 16u32 } else { 10u32 };
+                let mut radix = if matches!(spec, b'x' | b'X') {
+                    16u32
+                } else {
+                    10u32
+                };
                 if matches!(spec, b'i' | b'x' | b'X')
                     && in_pos + 1 < max_end
                     && in_bytes[in_pos] == b'0'
@@ -270,7 +274,9 @@ pub(super) fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
                         break;
                     }
                     first = false;
-                    if fi + 1 < fmt_bytes.len() && fmt_bytes[fi] == b'-' && fmt_bytes[fi + 1] != b']'
+                    if fi + 1 < fmt_bytes.len()
+                        && fmt_bytes[fi] == b'-'
+                        && fmt_bytes[fi + 1] != b']'
                     {
                         let end_b = fmt_bytes[fi + 1];
                         fi += 2;
@@ -355,189 +361,345 @@ pub(super) fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
     (matched, in_pos)
 }
 
-/// 按 AAPCS64 规则解析 `snprintf`/`sprintf` 变参格式化字符串
-/// 支持 `%s`、`%d`/`%i`/`%u`、`%x`/`%X`、`%p`、`%c`、`%%` 以及宽度/零填充（如 `%02x`、`%08X`）
-pub(super) fn format_guest_printf<B: CpuBackend + ?Sized>(
-    uc: &B,
-    fmt: &str,
-    first_gpr_idx: usize,
-) -> String {
-    const GPRS: [RegisterARM64; 8] = [
-        RegisterARM64::X0,
-        RegisterARM64::X1,
-        RegisterARM64::X2,
-        RegisterARM64::X3,
-        RegisterARM64::X4,
-        RegisterARM64::X5,
-        RegisterARM64::X6,
-        RegisterARM64::X7,
-    ];
-    let sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
-    let mut gpr = first_gpr_idx;
-    let mut stack_off = 0u64;
-
-    format_guest_printf_with_reader(uc, fmt, || {
-        if gpr < GPRS.len() {
-            let v = uc.reg_read(GPRS[gpr]).unwrap_or(0);
-            gpr += 1;
-            v
-        } else {
-            let mut buf = [0u8; 8];
-            let v = if uc.mem_read(sp + stack_off, &mut buf).is_ok() {
-                u64::from_le_bytes(buf)
-            } else {
-                0
-            };
-            stack_off += 8;
-            v
-        }
-    })
+struct PrintfArgs {
+    stack: u64,
+    save_areas: Option<[u64; 2]>,
+    offsets: [i32; 2],
 }
 
-/// 按 AAPCS64 `va_list` 结构解析 `vsnprintf`/`__vsnprintf_chk`/`vasprintf`
-/// AAPCS64 `va_list` (32B): `{ __stack: u64, __gr_top: u64, __vr_top: u64, __gr_offs: i32, __vr_offs: i32 }`
-pub(super) fn format_guest_vprintf<B: CpuBackend + ?Sized>(uc: &B, fmt: &str, va_list_ptr: u64) -> String {
-    if va_list_ptr == 0 {
-        return fmt.to_string();
+impl PrintfArgs {
+    fn registers<B: CpuBackend + ?Sized>(uc: &B, first_gpr_idx: usize) -> Self {
+        let gp_avail = 8usize.saturating_sub(first_gpr_idx) as i32;
+        Self {
+            stack: uc.reg_read(RegisterARM64::SP).unwrap_or(0),
+            save_areas: None,
+            offsets: [-gp_avail * 8, -8 * 16],
+        }
     }
-    let mut raw = [0u8; 32];
-    if uc.mem_read(va_list_ptr, &mut raw).is_err() {
-        return fmt.to_string();
-    }
-    let mut stack_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-    let gr_top = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-    let mut gr_offs = i32::from_le_bytes(raw[24..28].try_into().unwrap());
 
-    format_guest_printf_with_reader(uc, fmt, || {
-        let addr = if gr_offs < 0 {
-            let a = (gr_top as i64).wrapping_add(gr_offs as i64) as u64;
-            gr_offs = gr_offs.saturating_add(8);
-            a
-        } else {
-            let a = stack_ptr;
-            stack_ptr = stack_ptr.wrapping_add(8);
-            a
-        };
+    fn va_list<B: CpuBackend + ?Sized>(uc: &B, address: u64) -> Option<Self> {
+        if address == 0 {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        uc.mem_read(address, &mut bytes).ok()?;
+        Some(Self {
+            stack: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            save_areas: Some([
+                u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+                u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            ]),
+            offsets: [
+                i32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+                i32::from_le_bytes(bytes[28..].try_into().unwrap()),
+            ],
+        })
+    }
+
+    fn word<B: CpuBackend + ?Sized>(&mut self, uc: &B, float: bool) -> u64 {
+        const GPRS: [RegisterARM64; 8] = [
+            RegisterARM64::X0,
+            RegisterARM64::X1,
+            RegisterARM64::X2,
+            RegisterARM64::X3,
+            RegisterARM64::X4,
+            RegisterARM64::X5,
+            RegisterARM64::X6,
+            RegisterARM64::X7,
+        ];
+        let bank = usize::from(float);
+        let offset = self.offsets[bank];
+        if offset < 0 {
+            let stride = if float { 16 } else { 8 };
+            self.offsets[bank] = offset.saturating_add(stride);
+            if let Some(tops) = self.save_areas {
+                let addr = tops[bank].wrapping_add_signed(i64::from(offset));
+                let mut buf = [0u8; 8];
+                return if uc.mem_read(addr, &mut buf).is_ok() {
+                    u64::from_le_bytes(buf)
+                } else {
+                    0
+                };
+            }
+            let idx = (8 + offset / stride) as usize;
+            return if float {
+                uc.reg_read_q(idx as u8).unwrap_or(0) as u64
+            } else {
+                GPRS.get(idx)
+                    .and_then(|&r| uc.reg_read(r).ok())
+                    .unwrap_or(0)
+            };
+        }
+        let addr = self.stack;
+        self.stack = self.stack.wrapping_add(8);
         let mut buf = [0u8; 8];
         if uc.mem_read(addr, &mut buf).is_ok() {
             u64::from_le_bytes(buf)
         } else {
             0
         }
-    })
+    }
 }
 
-pub(super) fn format_guest_printf_with_reader<B: CpuBackend + ?Sized, F>(
+fn printf_count<B: CpuBackend + ?Sized>(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    uc: &B,
+    args: &mut PrintfArgs,
+    limit: i32,
+) -> i32 {
+    if chars.next_if_eq(&'*').is_some() {
+        return (args.word(uc, false) as i32).clamp(-limit, limit);
+    }
+    let mut n = 0i32;
+    while let Some(ch) = chars.next_if(char::is_ascii_digit) {
+        n = n
+            .saturating_mul(10)
+            .saturating_add(ch as i32 - '0' as i32)
+            .min(limit);
+    }
+    n
+}
+
+fn format_printf_core<B: CpuBackend + ?Sized>(
     uc: &B,
     fmt: &str,
-    mut next_arg: F,
-) -> String
-where
-    F: FnMut() -> u64,
-{
-
-    let bytes = fmt.as_bytes();
-    let mut out = String::with_capacity(fmt.len() + 32);
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] != b'%' {
-            out.push(bytes[i] as char);
-            i += 1;
+    args: &mut PrintfArgs,
+    max_bytes: usize,
+) -> String {
+    let count_limit = max_bytes.min(i32::MAX as usize) as i32;
+    let mut chars = fmt.chars().peekable();
+    let mut out = String::with_capacity(fmt.len().saturating_add(32).min(max_bytes));
+    while out.len() < max_bytes {
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        if ch != '%' || chars.next_if_eq(&'%').is_some() {
+            out.push(ch);
             continue;
         }
-        i += 1;
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'%' {
-            out.push('%');
-            i += 1;
-            continue;
-        }
-
-        let mut zero_pad = false;
-        let mut width: usize = 0;
-        if bytes[i] == b'0' {
-            zero_pad = true;
-            i += 1;
-        }
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            width = width * 10 + (bytes[i] - b'0') as usize;
-            i += 1;
-        }
-        // 跳过精度段（如 %.4s）
-        if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
+        let (mut left, mut zero, mut alt, mut plus, mut space) =
+            (false, false, false, false, false);
+        while let Some(flag) = chars.next_if(|c| "-0#+ ".contains(*c)) {
+            match flag {
+                '-' => left = true,
+                '0' => zero = true,
+                '#' => alt = true,
+                '+' => plus = true,
+                _ => space = true,
             }
         }
-        let mut is_long = false;
-        while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z') {
-            if bytes[i] == b'l' || bytes[i] == b'z' {
-                is_long = true;
+        let count = printf_count(&mut chars, uc, args, count_limit);
+        left |= count < 0;
+        let width = count.unsigned_abs() as usize;
+        let precision = chars
+            .next_if_eq(&'.')
+            .and_then(|_| usize::try_from(printf_count(&mut chars, uc, args, count_limit)).ok());
+        let bits = match chars.next_if(|c| "lhzjt".contains(*c)) {
+            Some('h') if chars.next_if_eq(&'h').is_some() => 8,
+            Some('h') => 16,
+            Some('l') => {
+                chars.next_if_eq(&'l');
+                64
             }
-            i += 1;
-        }
-        if i >= bytes.len() {
+            Some(_) => 64,
+            None => 32,
+        };
+        let Some(spec) = chars.next() else {
             break;
-        }
-
-        let spec = bytes[i] as char;
-        i += 1;
-        let val = next_arg();
-        let formatted = match spec {
+        };
+        let positive = if plus {
+            "+"
+        } else if space {
+            " "
+        } else {
+            ""
+        };
+        let mut prefix = "";
+        let mut leading = 0usize;
+        let body = match spec {
             's' => {
-                if val == 0 {
+                zero = false;
+                let ptr = args.word(uc, false);
+                let max = precision.unwrap_or(max_bytes).min(max_bytes);
+                let mut text = if ptr == 0 {
                     "(null)".to_string()
                 } else {
-                    read_guest_cstr(uc, val, 4096)
-                }
+                    read_guest_cstr(uc, ptr, max)
+                };
+                text.truncate(text.floor_char_boundary(max));
+                text
             }
-            'd' | 'i' => {
-                if is_long {
-                    format!("{}", val as i64)
+            'd' | 'i' | 'u' | 'x' | 'X' | 'p' | 'o' => {
+                let raw = args.word(uc, false);
+                let shift = 64 - bits;
+                let magnitude = match spec {
+                    'd' | 'i' => {
+                        let signed = ((raw << shift) as i64) >> shift;
+                        prefix = if signed < 0 { "-" } else { positive };
+                        signed.unsigned_abs()
+                    }
+                    'p' => {
+                        prefix = "0x";
+                        raw
+                    }
+                    _ => (raw << shift) >> shift,
+                };
+                let digits = match spec {
+                    _ if magnitude == 0 && precision == Some(0) && spec != 'p' => String::new(),
+                    'x' | 'p' => format!("{magnitude:x}"),
+                    'X' => format!("{magnitude:X}"),
+                    'o' => format!("{magnitude:o}"),
+                    _ => magnitude.to_string(),
+                };
+                leading = precision.unwrap_or(0).saturating_sub(digits.len());
+                if alt && magnitude != 0 && matches!(spec, 'x' | 'X') {
+                    prefix = if spec == 'x' { "0x" } else { "0X" };
+                }
+                if alt && spec == 'o' && !digits.starts_with('0') {
+                    leading = leading.max(1);
+                }
+                zero &= precision.is_none();
+                digits
+            }
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                let number = f64::from_bits(args.word(uc, true));
+                prefix = if number.is_sign_negative() {
+                    "-"
                 } else {
-                    format!("{}", val as i32)
-                }
-            }
-            'u' => {
-                if is_long {
-                    format!("{val}")
+                    positive
+                };
+                let abs = number.abs();
+                let mut body = if !number.is_finite() {
+                    zero = false;
+                    let mut s = format!("{abs}");
+                    if spec.is_ascii_uppercase() {
+                        s.make_ascii_uppercase();
+                    } else {
+                        s.make_ascii_lowercase();
+                    }
+                    s
                 } else {
-                    format!("{}", val as u32)
+                    let prec = precision.unwrap_or(6);
+                    match spec {
+                        'f' | 'F' => {
+                            let mut s = format!("{abs:.prec$}");
+                            if alt && prec == 0 {
+                                s.push('.');
+                            }
+                            s
+                        }
+                        'e' | 'E' => {
+                            let mut s = format!("{abs:.prec$e}");
+                            if spec == 'E' {
+                                s = s.replace('e', "E");
+                            }
+                            s
+                        }
+                        _ => {
+                            let sig = prec.max(1);
+                            let mut s = if abs == 0.0 {
+                                format!("{:.*}", sig - 1, 0.0)
+                            } else {
+                                let exp = abs.log10().floor() as i32;
+                                if exp < -4 || exp >= sig as i32 {
+                                    format!("{:.*}e", sig - 1, abs)
+                                } else {
+                                    let frac = (sig as i32 - 1 - exp).max(0) as usize;
+                                    format!("{abs:.frac$}")
+                                }
+                            };
+                            if !alt {
+                                if let Some((mant, exp_part)) = s.split_once('e') {
+                                    let trimmed = if mant.contains('.') {
+                                        mant.trim_end_matches('0').trim_end_matches('.')
+                                    } else {
+                                        mant
+                                    };
+                                    s = format!("{trimmed}e{exp_part}");
+                                } else if s.contains('.') {
+                                    s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+                                }
+                            }
+                            if spec == 'G' {
+                                s = s.replace('e', "E");
+                            }
+                            s
+                        }
+                    }
+                };
+                if !number.is_finite() {
+                    body.truncate(body.len());
                 }
+                body
             }
-            'x' => {
-                if is_long {
-                    format!("{val:x}")
-                } else {
-                    format!("{:x}", val as u32)
-                }
+            'c' => {
+                zero = false;
+                (args.word(uc, false) as u8 as char).to_string()
             }
-            'X' => {
-                if is_long {
-                    format!("{val:X}")
-                } else {
-                    format!("{:X}", val as u32)
-                }
+            other => {
+                out.push('%');
+                out.push(other);
+                continue;
             }
-            'p' => format!("0x{val:x}"),
-            'c' => format!("{}", (val as u8) as char),
-            _ => format!("%{spec}"),
         };
-
-        if width > formatted.len() {
-            let pad_ch = if zero_pad { '0' } else { ' ' };
-            for _ in 0..(width - formatted.len()) {
-                out.push(pad_ch);
-            }
+        let pad = width.saturating_sub(prefix.len() + leading + body.len());
+        if !left && !zero {
+            out.extend(std::iter::repeat_n(' ', pad));
         }
-        out.push_str(&formatted);
+        out.push_str(prefix);
+        if !left && zero {
+            leading += pad;
+        }
+        out.extend(std::iter::repeat_n('0', leading));
+        out.push_str(&body);
+        if left {
+            out.extend(std::iter::repeat_n(' ', pad));
+        }
     }
-
+    out.truncate(out.floor_char_boundary(max_bytes));
     out
+}
+
+/// 按 AAPCS64 规则解析 `snprintf`/`sprintf`/`__android_log_print` 变参格式化字符串
+pub(super) fn format_guest_printf<B: CpuBackend + ?Sized>(
+    uc: &B,
+    fmt: &str,
+    first_gpr_idx: usize,
+) -> String {
+    format_guest_printf_capped(uc, fmt, first_gpr_idx, 65536)
+}
+
+pub(super) fn format_guest_printf_capped<B: CpuBackend + ?Sized>(
+    uc: &B,
+    fmt: &str,
+    first_gpr_idx: usize,
+    max_bytes: usize,
+) -> String {
+    let mut args = PrintfArgs::registers(uc, first_gpr_idx);
+    format_printf_core(uc, fmt, &mut args, max_bytes)
+}
+
+/// 按 AAPCS64 `va_list` 结构解析 `vsnprintf`/`__vsnprintf_chk`/`vasprintf`/`__android_log_vprint`
+pub(super) fn format_guest_vprintf<B: CpuBackend + ?Sized>(
+    uc: &B,
+    fmt: &str,
+    va_list_ptr: u64,
+) -> String {
+    format_guest_vprintf_capped(uc, fmt, va_list_ptr, 65536)
+}
+
+pub(super) fn format_guest_vprintf_capped<B: CpuBackend + ?Sized>(
+    uc: &B,
+    fmt: &str,
+    va_list_ptr: u64,
+    max_bytes: usize,
+) -> String {
+    let Some(mut args) = PrintfArgs::va_list(uc, va_list_ptr) else {
+        let mut out = fmt.to_string();
+        out.truncate(out.floor_char_boundary(max_bytes));
+        return out;
+    };
+    format_printf_core(uc, fmt, &mut args, max_bytes)
 }
 
 /// 将标准 Linux 负错误码转换为 C 库约定（设置 `*__errno() = -res` 并返回 `-1`）
@@ -588,7 +750,6 @@ pub(super) fn linux_prot_to_uc(prot: u64) -> Prot {
     }
 }
 
-
 pub(super) fn yield_sleep_if_worker<B, D, F>(uc: &mut B, get_state: &mut F, delta_ns: u64) -> bool
 where
     B: BackendWithData<D> + ?Sized,
@@ -620,7 +781,11 @@ where
     false
 }
 
-pub(super) fn hle_strtok_step<B: CpuBackend + ?Sized>(uc: &mut B, cur: u64, delim_ptr: u64) -> (u64, u64) {
+pub(super) fn hle_strtok_step<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    cur: u64,
+    delim_ptr: u64,
+) -> (u64, u64) {
     if cur == 0 {
         return (0, 0);
     }
@@ -693,7 +858,12 @@ pub(super) fn stdio_read_chunk(
     Some(out)
 }
 
-pub(super) fn stdio_seek_back(table: &mut TrampolineTable, vfs: &mut VirtualFs, fp: u64, back_bytes: usize) {
+pub(super) fn stdio_seek_back(
+    table: &mut TrampolineTable,
+    vfs: &mut VirtualFs,
+    fp: u64,
+    back_bytes: usize,
+) {
     if back_bytes == 0 {
         return;
     }

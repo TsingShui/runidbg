@@ -12,7 +12,7 @@ pub use syscall::{
 };
 pub use task::{
     ManagedThread, MutexAcquireResult, ThreadBlockState, ThreadManager, ThreadYieldRequest,
-    MAIN_THREAD_TID, PTHREAD_BARRIER_SERIAL_THREAD, PTHREAD_EBUSY, PTHREAD_EDEADLK,
-    PTHREAD_EINVAL, PTHREAD_EPERM, PTHREAD_ETIMEDOUT,
+    MAIN_THREAD_TID, PTHREAD_BARRIER_SERIAL_THREAD, PTHREAD_EBUSY, PTHREAD_EDEADLK, PTHREAD_EINVAL,
+    PTHREAD_EPERM, PTHREAD_ETIMEDOUT,
 };
-pub use vfs::VirtualFs;
+pub use vfs::{BufferTransfer, BufferTransferKind, BufferTransferObserver, VirtualFs};

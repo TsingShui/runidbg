@@ -21,6 +21,7 @@ pub mod tracer;
 
 pub use backend::{BackendKind, BackendWithData, CpuBackend};
 pub use emulator::{AndroidEmulator, AndroidEmulatorBuilder};
+pub use os::{BufferTransfer, BufferTransferKind, BufferTransferObserver};
 pub use tape::{Tape, TapeCheckpointInfo, TapeSelector, TapeSummary, TapeTimelineInfo};
 pub use timetravel::{
     PerThreadTraceSliceSummary, RecordConfig, TimeTravelPlayer, TimeTravelStop, TraceSliceOptions,

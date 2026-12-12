@@ -31,9 +31,9 @@ use crate::diag::EnvDiag;
 use crate::error::{EmuError, EmuResult};
 use crate::jni::env::{JNI_TRAMPOLINE_BASE, JNI_TRAMPOLINE_SIZE};
 use crate::jni::{DefaultJniHandler, JObjectRef, JniHandler, JniVm};
+use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
 #[cfg(feature = "apk")]
 use crate::loader::ApkPackage;
-use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
 use crate::loader::{dispatch_trampoline_slot, DynamicLinker, LoadedModule, TrampolineTable};
 use crate::memory::{MemoryManager, PAGE_SIZE};
 use crate::os::task::{WORKER_STACK_SIZE, WORKER_TLS_SIZE};
@@ -112,7 +112,9 @@ enum SchedStepResult {
     Crash(EmuError),
 }
 
-fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(UcHookId, UcHookId)> {
+fn attach_builtin_code_hooks(
+    uc: &mut Unicorn<'static, EmuState>,
+) -> EmuResult<(UcHookId, UcHookId)> {
     let tramp_id = uc.add_code_hook(
         TRAMPOLINE_BASE,
         TRAMPOLINE_BASE + TRAMPOLINE_SIZE,
@@ -122,10 +124,19 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             }
             {
                 let handle = uc.get_handle();
-                uc.get_data_mut().tracer.flush_pending_before_pc(handle, addr);
+                let d = uc.get_data_mut();
+                d.tracer.flush_pending_before_pc(handle, addr);
+                d.vfs.active_trace_insn = if d.vfs.has_buffer_observer() && d.tracer.is_active() {
+                    Some(d.tracer.records().len())
+                } else {
+                    None
+                };
             }
             let before_epoch = uc.get_data().mem.layout_epoch();
-            dispatch_trampoline_slot(uc, addr, &mut |s| (&mut s.trampolines, &mut s.mem, &mut s.vfs));
+            dispatch_trampoline_slot(uc, addr, &mut |s| {
+                (&mut s.trampolines, &mut s.mem, &mut s.vfs)
+            });
+            uc.get_data_mut().vfs.active_trace_insn = None;
             {
                 let d = uc.get_data_mut();
                 d.tracer.mark_regs_dirty();
@@ -156,8 +167,8 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
                         && ev.len > 0
                     {
                         let mut copy_buf = [0u8; crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES];
-                        let n = (ev.len as usize)
-                            .min(crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
+                        let n =
+                            (ev.len as usize).min(crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
                         let copy_len = if uc.mem_read(ev.dst, &mut copy_buf[..n]).is_ok() {
                             n
                         } else {
@@ -201,12 +212,22 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             }
             {
                 let handle = uc.get_handle();
-                uc.get_data_mut().tracer.flush_pending_before_pc(handle, addr);
+                let d = uc.get_data_mut();
+                d.tracer.flush_pending_before_pc(handle, addr);
+                d.vfs.active_trace_insn = if d.vfs.has_buffer_observer() && d.tracer.is_active() {
+                    Some(d.tracer.records().len())
+                } else {
+                    None
+                };
             }
             crate::jni::env::dispatch_jni_slot_with_clock(uc, addr, &mut |s| {
                 (&mut s.jni, &mut s.mem, &mut s.vfs)
             });
-            uc.get_data_mut().tracer.mark_regs_dirty();
+            {
+                let d = uc.get_data_mut();
+                d.vfs.active_trace_insn = None;
+                d.tracer.mark_regs_dirty();
+            }
         },
     )?;
     Ok((tramp_id, jni_id))
@@ -403,11 +424,7 @@ impl AndroidEmulatorBuilder {
         };
         let mut engine: CpuEngine<EmuState> = match self.backend {
             BackendKind::Unicorn => {
-                let mut uc = Unicorn::new_with_data(
-                    Arch::ARM64,
-                    Mode::LITTLE_ENDIAN,
-                    placeholder,
-                )?;
+                let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, placeholder)?;
                 // 启用 ARMv8.x MAX CPU 模型（支持 FEAT_LSE 原子指令等），与 Dynarmic 及 /proc/cpuinfo 对齐
                 let _ = uc.ctl_set_cpu_model(unicorn_engine::Arm64CpuModel::MAX as i32);
                 CpuEngine::Unicorn(uc)
@@ -440,7 +457,9 @@ impl AndroidEmulatorBuilder {
                         BackendKind::compiled_names()
                     )));
                     #[cfg(target_os = "linux")]
-                    return Err(EmuError::Backend("当前构建未启用 `kvm` feature".to_string()));
+                    return Err(EmuError::Backend(
+                        "当前构建未启用 `kvm` feature".to_string(),
+                    ));
                 }
             }
             BackendKind::Hypervisor => {
@@ -645,7 +664,8 @@ impl AndroidEmulator {
     ) -> EmuResult<LoadedModule> {
         if self.tt_recorder.is_some() {
             return Err(EmuError::Backend(
-                "时间旅行录制进行中禁止调用 load_library（请在开始录制前完成 .so 加载）".to_string(),
+                "时间旅行录制进行中禁止调用 load_library（请在开始录制前完成 .so 加载）"
+                    .to_string(),
             ));
         }
         let prev_loaded = self.linker.load_order().len();
@@ -772,13 +792,14 @@ impl AndroidEmulator {
         let env_ptr = self.engine.get_data().jni.jni_env_ptr();
         let second_arg = match this_obj {
             Some(obj) if !obj.is_null() => obj.0,
-            _ => self
-                .engine
-                .get_data_mut()
-                .jni
-                .objects
-                .find_or_create_class(class_name)
-                .0,
+            _ => {
+                self.engine
+                    .get_data_mut()
+                    .jni
+                    .objects
+                    .find_or_create_class(class_name)
+                    .0
+            }
         };
 
         let mut all_args = Vec::with_capacity(2 + extra_args.len());
@@ -875,7 +896,11 @@ impl AndroidEmulator {
                 };
                 let cur_pc = self.switch_to_thread(next_tid)?;
                 let remaining_us = deadline
-                    .map(|dl| dl.saturating_duration_since(Instant::now()).as_micros().max(1) as u64)
+                    .map(|dl| {
+                        dl.saturating_duration_since(Instant::now())
+                            .as_micros()
+                            .max(1) as u64
+                    })
                     .unwrap_or(0);
                 let slice_insns = self.engine.get_data().trampolines.threads.slice_insns;
                 let step_res = self.run_scheduled_step(cur_pc, remaining_us, slice_insns)?;
@@ -1382,9 +1407,7 @@ impl AndroidEmulator {
                 }
                 res
             };
-            if let Some((intno, fault_pc)) =
-                self.engine.get_data_mut().vfs.unhandled_intr.take()
-            {
+            if let Some((intno, fault_pc)) = self.engine.get_data_mut().vfs.unhandled_intr.take() {
                 if let Some(ref rec) = self.tt_recorder {
                     rec.on_guest_crash();
                 }
@@ -1403,7 +1426,9 @@ impl AndroidEmulator {
                     "\n{report}"
                 );
                 self.last_crash = Some(report.clone());
-                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
+                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
+                    report,
+                ))));
             }
             if let Err(uc_err) = exec_res {
                 if let Some(ref rec) = self.tt_recorder {
@@ -1424,7 +1449,9 @@ impl AndroidEmulator {
                     "\n{report}"
                 );
                 self.last_crash = Some(report.clone());
-                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
+                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
+                    report,
+                ))));
             } else if let Some(ref rec) = self.tt_recorder {
                 rec.on_emu_exit();
             }
@@ -1556,7 +1583,9 @@ impl AndroidEmulator {
                             format!("UnknownSvc(imm=0x{other:04x})"),
                         );
                         self.last_crash = Some(report.clone());
-                        return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
+                        return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
+                            report,
+                        ))));
                     }
                 },
                 RunStopReason::MemoryFault { pc, detail, .. }
@@ -1577,7 +1606,9 @@ impl AndroidEmulator {
                         "\n{report}"
                     );
                     self.last_crash = Some(report.clone());
-                    return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(report))));
+                    return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
+                        report,
+                    ))));
                 }
                 RunStopReason::Timeout { pc } => {
                     return Ok(SchedStepResult::ExternalTimeout { pc });
@@ -1616,7 +1647,88 @@ impl AndroidEmulator {
         }
     }
 
-    fn call_address_reentrant(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
+    fn prepare_call_ext_at(
+        &mut self,
+        base_sp: u64,
+        gp: &[u64],
+        fp: &[u64],
+        stack: &[u8],
+    ) -> EmuResult<()> {
+        const ARG_REGS: [RegisterARM64; 8] = [
+            RegisterARM64::X0,
+            RegisterARM64::X1,
+            RegisterARM64::X2,
+            RegisterARM64::X3,
+            RegisterARM64::X4,
+            RegisterARM64::X5,
+            RegisterARM64::X6,
+            RegisterARM64::X7,
+        ];
+        let overflow = gp.get(8..).unwrap_or(&[]);
+        let total_stack_len = overflow.len() * 8 + stack.len();
+        let sp = if total_stack_len > 0 {
+            let mut buf = Vec::with_capacity(total_stack_len);
+            for &w in overflow {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            buf.extend_from_slice(stack);
+            let aligned_sp = (base_sp.saturating_sub(buf.len() as u64)) & !0xFu64;
+            self.engine.mem_write(aligned_sp, &buf)?;
+            aligned_sp
+        } else {
+            base_sp
+        };
+        self.engine.reg_write(RegisterARM64::SP, sp)?;
+        self.engine.reg_write(RegisterARM64::LR, RET_MAGIC_ADDR)?;
+        for (reg, &val) in ARG_REGS.iter().zip(gp.iter()) {
+            self.engine.reg_write(*reg, val)?;
+        }
+        for (idx, &val) in fp.iter().take(8).enumerate() {
+            self.engine.reg_write_q(idx as u8, u128::from(val))?;
+        }
+        Ok(())
+    }
+
+    fn install_ext_insn_counter(
+        &mut self,
+        count_insns: bool,
+    ) -> EmuResult<Option<(UcHookId, std::rc::Rc<std::cell::Cell<u64>>)>> {
+        if !count_insns {
+            return Ok(None);
+        }
+        let Some(uc) = self.engine.as_unicorn_mut() else {
+            return Ok(None);
+        };
+        let count = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let c = count.clone();
+        let hook = uc.add_code_hook(1, 0, move |_, _, _| {
+            c.set(c.get() + 1);
+        })?;
+        Ok(Some((hook, count)))
+    }
+
+    fn finish_ext_insn_counter(
+        &mut self,
+        counter: Option<(UcHookId, std::rc::Rc<std::cell::Cell<u64>>)>,
+    ) -> u64 {
+        if let Some((hook, count)) = counter {
+            if let Some(uc) = self.engine.as_unicorn_mut() {
+                let _ = uc.remove_hook(hook);
+            }
+            count.get()
+        } else {
+            0
+        }
+    }
+
+    fn call_address_reentrant(
+        &mut self,
+        pc: u64,
+        gp: &[u64],
+        fp: &[u64],
+        stack: &[u8],
+        count_insns: bool,
+    ) -> EmuResult<(u64, u64)> {
         self.flush_pending_fast_block();
         let outer_ctx = capture_generic_context(&self.engine)?;
         let (
@@ -1645,29 +1757,18 @@ impl AndroidEmulator {
             state
         };
 
+        let mut insn_count = 0u64;
         let nested_res = (|| -> EmuResult<u64> {
             let nested_sp = if outer_ctx.sp > 0x4000 {
                 (outer_ctx.sp - 0x200) & !0xFu64
             } else {
                 self.cpu.stack_top
             };
-            self.engine.reg_write(RegisterARM64::SP, nested_sp)?;
-            self.engine.reg_write(RegisterARM64::LR, RET_MAGIC_ADDR)?;
-            const ARG_REGS: [RegisterARM64; 8] = [
-                RegisterARM64::X0,
-                RegisterARM64::X1,
-                RegisterARM64::X2,
-                RegisterARM64::X3,
-                RegisterARM64::X4,
-                RegisterARM64::X5,
-                RegisterARM64::X6,
-                RegisterARM64::X7,
-            ];
-            for (reg, &val) in ARG_REGS.iter().zip(args.iter()) {
-                self.engine.reg_write(*reg, val)?;
-            }
-
-            match self.run_scheduled_step(pc, self.exec_timeout_us, self.max_instructions)? {
+            self.prepare_call_ext_at(nested_sp, gp, fp, stack)?;
+            let counter = self.install_ext_insn_counter(count_insns)?;
+            let step_res = self.run_scheduled_step(pc, self.exec_timeout_us, self.max_instructions);
+            insn_count = self.finish_ext_insn_counter(counter);
+            match step_res? {
                 SchedStepResult::RetMagic
                 | SchedStepResult::ManualStop
                 | SchedStepResult::Yield(_) => self.engine.reg_read(RegisterARM64::X0),
@@ -1703,13 +1804,36 @@ impl AndroidEmulator {
             d.vfs.stop_requested = outer_vfs_stop;
             d.tt_stopped_at_pc = outer_tt_stopped;
         }
-        nested_res
+        nested_res.map(|x0| (x0, insn_count))
     }
 
     /// 调用任意指定地址的函数（重置 `LR = RET_MAGIC_ADDR`），支持全后端协作式多线程调度，返回 `X0`
     pub fn call_address(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
+        self.call_address_inner(pc, args, &[], &[], false)
+            .map(|(x0, _)| x0)
+    }
+
+    /// 扩展调用接口：支持 >8 参数（16 字节对齐栈）、浮点寄存器 `Q0..Q7`、返回 `(x0, insn_count)`，并在已处于调用内时自动走可重入路径
+    pub fn call_address_ext(
+        &mut self,
+        pc: u64,
+        gp: &[u64],
+        fp: &[u64],
+        stack: &[u8],
+    ) -> EmuResult<(u64, u64)> {
+        self.call_address_inner(pc, gp, fp, stack, true)
+    }
+
+    fn call_address_inner(
+        &mut self,
+        pc: u64,
+        gp: &[u64],
+        fp: &[u64],
+        stack: &[u8],
+        count_insns: bool,
+    ) -> EmuResult<(u64, u64)> {
         if self.engine.get_data().trampolines.threads.in_scheduler_loop {
-            return self.call_address_reentrant(pc, args);
+            return self.call_address_reentrant(pc, gp, fp, stack, count_insns);
         }
         {
             let d = self.engine.get_data_mut();
@@ -1737,7 +1861,7 @@ impl AndroidEmulator {
             d.invalidate_all_tracer_insn_caches();
         }
         self.swap_active_thread_tracer(MAIN_THREAD_TID)?;
-        self.cpu.prepare_call(&mut self.engine, args)?;
+        self.prepare_call_ext_at(self.cpu.stack_top, gp, fp, stack)?;
         self.last_crash = None;
 
         // 若处于时间旅行录制且已执行过先前调用，为本次新调用入口打边界关键帧（无缝支持多调用录制回放）
@@ -1763,6 +1887,7 @@ impl AndroidEmulator {
         let mut active_tid = MAIN_THREAD_TID;
         let mut cur_pc = pc;
         let mut switches = 0usize;
+        let counter = self.install_ext_insn_counter(count_insns)?;
 
         let call_res = (|| -> EmuResult<u64> {
             loop {
@@ -1770,7 +1895,8 @@ impl AndroidEmulator {
                     Some(dl) => {
                         let now = Instant::now();
                         if now >= dl {
-                            let fault_pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
+                            let fault_pc =
+                                self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
                             return Err(self.capture_timeout_error(fault_pc));
                         }
                         dl.duration_since(now).as_micros().max(1) as u64
@@ -1858,6 +1984,7 @@ impl AndroidEmulator {
             }
         })();
 
+        let insn_count = self.finish_ext_insn_counter(counter);
         {
             let d = self.engine.get_data_mut();
             d.trampolines.threads.in_scheduler_loop = false;
@@ -1869,7 +1996,14 @@ impl AndroidEmulator {
             d.vfs.stop_requested = false;
         }
         let _ = self.swap_active_thread_tracer(MAIN_THREAD_TID);
-        call_res
+        call_res.map(|x0| (x0, insn_count))
+    }
+
+    pub fn set_buffer_transfer_observer(
+        &mut self,
+        observer: Option<crate::os::vfs::BufferTransferObserver>,
+    ) {
+        self.vfs_mut().set_buffer_observer(observer);
     }
 
     /// 注册一个内置 HLE 跳板符号并返回其可调用地址（适用于无 ELF 重定位的裸代码片段测试与定制 Harness）
@@ -2445,12 +2579,8 @@ impl AndroidEmulator {
         Ok(())
     }
 
-    /// 创建并保存新的 `.rtape` 磁盘运行快照磁带（首个全量稀疏基线检查点）
-    pub fn save_tape(
-        &self,
-        path: impl AsRef<Path>,
-        label: impl Into<String>,
-    ) -> EmuResult<TapeSummary> {
+    /// 捕获纯内存 `.rtape` 运行快照磁带（不写临时文件）
+    pub fn capture_tape(&self, label: impl Into<String>) -> EmuResult<Tape> {
         let state = self.capture_tape_state()?;
         let label_str = label.into();
         let mut meta = TapeMeta::new(
@@ -2463,7 +2593,16 @@ impl AndroidEmulator {
             self.backend_kind().as_str(),
         );
         meta.insn_count = self.tracer().stats.recorded_insns;
-        let mut tape = Tape::from_base(meta, state);
+        Ok(Tape::from_base(meta, state))
+    }
+
+    /// 创建并保存新的 `.rtape` 磁盘运行快照磁带（首个全量稀疏基线检查点）
+    pub fn save_tape(
+        &self,
+        path: impl AsRef<Path>,
+        label: impl Into<String>,
+    ) -> EmuResult<TapeSummary> {
+        let mut tape = self.capture_tape(label)?;
         tape.save_file(path)
     }
 
@@ -2476,7 +2615,9 @@ impl AndroidEmulator {
         let path = path.as_ref();
         let state = self.capture_tape_state()?;
         let label_str = label.into();
-        let has_existing_tape = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+        let has_existing_tape = std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
         let mut tape = if has_existing_tape {
             Tape::load_file(path)?
         } else {
@@ -2583,7 +2724,8 @@ impl AndroidEmulator {
     ) -> EmuResult<()> {
         if self.tt_recorder.is_some() {
             return Err(EmuError::Backend(
-                "当前模拟器已在时间旅行录制中，请先调用 stop_time_travel_record 完成落盘".to_string(),
+                "当前模拟器已在时间旅行录制中，请先调用 stop_time_travel_record 完成落盘"
+                    .to_string(),
             ));
         }
         let rec = crate::timetravel::ActiveTimeTravelRecorder::start(self, config)?;
@@ -2593,9 +2735,10 @@ impl AndroidEmulator {
 
     /// 在活跃时间旅行录制会话中打一个命名书签，返回当前指令计数
     pub fn record_bookmark(&self, label: impl Into<String>) -> EmuResult<u64> {
-        let rec = self.tt_recorder.as_ref().ok_or_else(|| {
-            EmuError::Backend("当前未处于时间旅行录制状态".to_string())
-        })?;
+        let rec = self
+            .tt_recorder
+            .as_ref()
+            .ok_or_else(|| EmuError::Backend("当前未处于时间旅行录制状态".to_string()))?;
         Ok(rec.bookmark(label))
     }
 
@@ -2614,9 +2757,10 @@ impl AndroidEmulator {
 
     /// 结束时间旅行录制并将完整 `.rtape`（含周期增量关键帧与 `CHUNK_EVENT_LOG`）写入磁盘
     pub fn stop_time_travel_record(&mut self, path: impl AsRef<Path>) -> EmuResult<TapeSummary> {
-        let rec = self.tt_recorder.take().ok_or_else(|| {
-            EmuError::Backend("当前未处于时间旅行录制状态".to_string())
-        })?;
+        let rec = self
+            .tt_recorder
+            .take()
+            .ok_or_else(|| EmuError::Backend("当前未处于时间旅行录制状态".to_string()))?;
         rec.refresh_linker(&self.linker.export_tape_state());
         rec.finish(self, path)
     }
@@ -2783,8 +2927,10 @@ impl AndroidEmulator {
         {
             let data = self.engine.get_data_mut();
             data.vfs.package_name = pkg_name.clone();
-            data.vfs
-                .add_overlay_file(format!("/data/app/{pkg_name}/base.apk"), apk.raw_apk.clone());
+            data.vfs.add_overlay_file(
+                format!("/data/app/{pkg_name}/base.apk"),
+                apk.raw_apk.clone(),
+            );
             for (rel, bytes) in &apk.assets {
                 data.vfs
                     .add_overlay_file(format!("/assets/{rel}"), bytes.clone());
@@ -2808,7 +2954,8 @@ impl AndroidEmulator {
             }
         }
         for (lib_name, bytes) in &apk.native_libs {
-            self.linker.add_memory_library(lib_name.clone(), bytes.clone());
+            self.linker
+                .add_memory_library(lib_name.clone(), bytes.clone());
         }
     }
 
@@ -2892,5 +3039,54 @@ impl Drop for AndroidEmulator {
         if self.is_per_thread_tracing_enabled() {
             let _ = self.detach_tracer();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_call_address_ext_reentrant_preserves_outer_context() {
+        let mut emu = AndroidEmulator::builder().build().unwrap();
+        let code_base = 0x4510_0000u64;
+        emu.uc_mut()
+            .mem_map(code_base, PAGE_SIZE, Prot::READ | Prot::EXEC)
+            .unwrap();
+        let insns: [u32; 5] = [
+            0x9E66_0029, // fmov x9, d1
+            0xF940_03EA, // ldr x10, [sp, #0]
+            0x8B09_0000, // add x0, x0, x9
+            0x8B0A_0000, // add x0, x0, x10
+            0xD65F_03C0, // ret
+        ];
+        let mut bytes = Vec::new();
+        for insn in insns {
+            bytes.extend_from_slice(&insn.to_le_bytes());
+        }
+        emu.cpu_mut().mem_write(code_base, &bytes).unwrap();
+        let outer_sp = emu.cpu().reg_read(RegisterARM64::SP).unwrap();
+        emu.cpu_mut().reg_write(RegisterARM64::X0, 0xDEAD).unwrap();
+        emu.cpu_mut().reg_write_q(1, 0xBEEFu128).unwrap();
+        emu.engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .in_scheduler_loop = true;
+
+        let (rx0, rinsns) = emu
+            .call_address_ext(code_base, &[10], &[0, 20], &30u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(rx0, 60);
+        assert!(rinsns >= 5);
+        assert_eq!(emu.cpu().reg_read(RegisterARM64::X0).unwrap(), 0xDEAD);
+        assert_eq!(emu.cpu().reg_read_q(1).unwrap(), 0xBEEF);
+        assert_eq!(emu.cpu().reg_read(RegisterARM64::SP).unwrap(), outer_sp);
+
+        emu.engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .in_scheduler_loop = false;
     }
 }

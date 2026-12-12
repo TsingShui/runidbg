@@ -49,7 +49,7 @@ use crate::os::vfs::{OpenFile, OpenFileKind, VfsTapeState};
 
 /// 磁带文件魔数与版本号
 pub const TAPE_MAGIC: &[u8; 8] = b"RTAPE001";
-pub const TAPE_VERSION: u32 = 3;
+pub const TAPE_VERSION: u32 = 4;
 const TAPE_FLAG_ZLIB: u32 = 1 << 0;
 
 const CHUNK_BASE_CHECKPOINT: u32 = 1;
@@ -353,7 +353,9 @@ impl Tape {
     }
 
     pub fn timeline_info(&self) -> Option<TapeTimelineInfo> {
-        self.event_log.as_deref().map(TapeEventLog::to_timeline_info)
+        self.event_log
+            .as_deref()
+            .map(TapeEventLog::to_timeline_info)
     }
 
     /// 查找 `meta.insn_count <= target_insn` 的最近关键帧索引（二分定位，供二期时间旅行快速 seek）
@@ -412,11 +414,18 @@ impl Tape {
 
     /// 列出磁带内全部检查点摘要
     pub fn checkpoints(&self) -> Vec<TapeCheckpointInfo> {
-        self.chunks.iter().map(TapeCheckpointChunk::to_info).collect()
+        self.chunks
+            .iter()
+            .map(TapeCheckpointChunk::to_info)
+            .collect()
     }
 
     /// 计算与最新检查点之间的 4KB 脏页 diff，并追加一个新的增量 `DeltaCheckpoint`
-    pub(crate) fn push_delta(&mut self, mut meta: TapeMeta, next: TapeFullState) -> EmuResult<TapeCheckpointInfo> {
+    pub(crate) fn push_delta(
+        &mut self,
+        mut meta: TapeMeta,
+        next: TapeFullState,
+    ) -> EmuResult<TapeCheckpointInfo> {
         if self.chunks.is_empty() {
             meta.index = 0;
             let base = Self::from_base(meta, next);
@@ -508,11 +517,8 @@ impl Tape {
                 .iter()
                 .rposition(|c| c.meta.label == *name)
                 .ok_or_else(|| {
-                    let labels: Vec<&str> = self
-                        .chunks
-                        .iter()
-                        .map(|c| c.meta.label.as_str())
-                        .collect();
+                    let labels: Vec<&str> =
+                        self.chunks.iter().map(|c| c.meta.label.as_str()).collect();
                     EmuError::Backend(format!(
                         "磁带中未找到名为 `{name}` 的检查点（已有: {}）",
                         labels.join(", ")
@@ -567,7 +573,10 @@ impl Tape {
     pub fn save_file(&mut self, path: impl AsRef<Path>) -> EmuResult<TapeSummary> {
         let path = path.as_ref();
         let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-            EmuError::Backend(format!("无效的 .rtape 目标路径（缺少文件名）: {}", path.display()))
+            EmuError::Backend(format!(
+                "无效的 .rtape 目标路径（缺少文件名）: {}",
+                path.display()
+            ))
         })?;
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
         if !parent.as_os_str().is_empty() {
@@ -722,7 +731,8 @@ impl Tape {
                 return Err(EmuError::Backend("截断的 .rtape Chunk 头".to_string()));
             }
             let tag = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-            let uncomp_len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let uncomp_len =
+                u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
             let comp_len = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap()) as usize;
             pos = hdr_end;
             let payload_end = pos
@@ -808,7 +818,9 @@ impl Tape {
         }
 
         if chunks.is_empty() {
-            return Err(EmuError::Backend("空的 .rtape 文件（无检查点）".to_string()));
+            return Err(EmuError::Backend(
+                "空的 .rtape 文件（无检查点）".to_string(),
+            ));
         }
         if chunks[0].is_delta {
             return Err(EmuError::Backend(
@@ -1277,6 +1289,7 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     w.len_u32(c.trampolines.asset_streams.len())?;
     for (ptr, a) in &c.trampolines.asset_streams {
         w.u64(*ptr);
+        w.str(&a.path)?;
         w.bytes(&a.data)?;
         w.u64(a.pos as u64);
         w.bool(a.guest_buf.is_some());
@@ -1439,6 +1452,13 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     for &(k, v) in &c.vfs.auxv_overrides {
         w.u64(k);
         w.u64(v);
+    }
+    w.bool(c.vfs.strict_assets);
+    w.len_u32(c.vfs.android_logs.len())?;
+    for (prio, tag, msg) in &c.vfs.android_logs {
+        w.u8(*prio);
+        w.str(tag)?;
+        w.str(msg)?;
     }
     Ok(())
 }
@@ -1776,16 +1796,18 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
             },
         ));
     }
-    let (as_len, as_cap) = r.read_count(21)?;
+    let (as_len, as_cap) = r.read_count(25)?;
     let mut asset_streams = Vec::with_capacity(as_cap);
     for _ in 0..as_len {
         let ptr = r.u64()?;
+        let path = r.str()?;
         let data = r.bytes()?;
         let pos = r.usize_from_u64()?;
         let guest_buf = if r.bool()? { Some(r.u64()?) } else { None };
         asset_streams.push((
             ptr,
             AssetStream {
+                path,
                 data,
                 pos,
                 guest_buf,
@@ -2046,6 +2068,12 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     for _ in 0..av_len {
         auxv_overrides.push((r.u64()?, r.u64()?));
     }
+    let strict_assets = r.bool()?;
+    let (al_len, al_cap) = r.read_count(9)?;
+    let mut android_logs = Vec::with_capacity(al_cap);
+    for _ in 0..al_len {
+        android_logs.push((r.u8()?, r.str()?, r.str()?));
+    }
     if r.remaining() != 0 {
         return Err(EmuError::Backend(format!(
             "checkpoint payload 存在未消费的尾部字节: {} bytes",
@@ -2077,6 +2105,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         net,
         popen_outputs,
         auxv_overrides,
+        strict_assets,
+        android_logs,
     };
 
     Ok(TapeCheckpointChunk {
@@ -2290,7 +2320,10 @@ fn decode_thread_block_state(r: &mut BinReader<'_>) -> EmuResult<ThreadBlockStat
     }
 }
 
-fn encode_thread_manager_state(w: &mut BinWriter<'_>, tm: &ThreadManagerTapeState) -> EmuResult<()> {
+fn encode_thread_manager_state(
+    w: &mut BinWriter<'_>,
+    tm: &ThreadManagerTapeState,
+) -> EmuResult<()> {
     w.u64(tm.current_tid);
     w.u64(tm.next_tid);
     w.u64(tm.next_slot);
@@ -3049,7 +3082,9 @@ fn decode_jobject(r: &mut BinReader<'_>) -> EmuResult<JObject> {
             addr: r.u64()?,
             capacity: r.usize_from_u64()?,
         }),
-        10 => Ok(JObject::ReflectedMethod { method_id: r.u64()? }),
+        10 => Ok(JObject::ReflectedMethod {
+            method_id: r.u64()?,
+        }),
         11 => Ok(JObject::ReflectedField { field_id: r.u64()? }),
         12 => Ok(JObject::Class { name: r.str()? }),
         13 => Ok(JObject::Context {
@@ -3271,7 +3306,9 @@ fn encode_dex_value(w: &mut BinWriter<'_>, v: &DexValue) -> EmuResult<()> {
 
 fn decode_dex_value(r: &mut BinReader<'_>, depth: usize) -> EmuResult<DexValue> {
     if depth > MAX_DEX_VALUE_DEPTH {
-        return Err(EmuError::Backend(".rtape DexValue 嵌套层级超限".to_string()));
+        return Err(EmuError::Backend(
+            ".rtape DexValue 嵌套层级超限".to_string(),
+        ));
     }
     match r.u8()? {
         0 => Ok(DexValue::Null),
@@ -3428,7 +3465,11 @@ fn decode_open_file(r: &mut BinReader<'_>) -> EmuResult<OpenFile> {
             let cursor = r.usize_from_u64()?;
             OpenFileKind::Directory { entries, cursor }
         }
-        other => return Err(EmuError::Backend(format!("未知的 OpenFileKind tag: {other}"))),
+        other => {
+            return Err(EmuError::Backend(format!(
+                "未知的 OpenFileKind tag: {other}"
+            )))
+        }
     };
     Ok(OpenFile { path, kind })
 }

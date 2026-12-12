@@ -1,8 +1,9 @@
 use unicorn_engine::RegisterARM64;
 
 use crate::backend::{BackendWithData, CpuBackend, ARM64_SVC_HLE_INSN};
+use crate::jni::types::JObjectRef;
 use crate::memory::{align_down, align_up, read_guest_cstr, MemoryManager, PAGE_SIZE};
-use crate::os::vfs::VirtualFs;
+use crate::os::vfs::{BufferTransferKind, VirtualFs};
 
 use super::builtin::{HleBuiltin, ARM64_RET_INSN, TRAMPOLINE_BASE};
 use super::dispatch::{lookup_or_init_data_symbol, HleCallArgs, HleExecResult};
@@ -23,12 +24,7 @@ where
     F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
 {
     let HleCallArgs {
-        x0,
-        x1,
-        x2,
-        x3,
-        x4,
-        ..
+        x0, x1, x2, x3, x4, ..
     } = *args;
     let ret: u64 = match builtin {
         HleBuiltin::Open => {
@@ -335,15 +331,33 @@ where
             0
         }
         HleBuiltin::SystemPropertyGet => {
+            const PROP_VALUE_MAX: usize = 92;
             let key = read_guest_cstr(uc, x0, 256);
-            let val = {
+            let mut buffer = [0u8; PROP_VALUE_MAX];
+            let n = {
                 let (_, _, vfs) = get_state(uc.get_data_mut());
-                vfs.get_property(&key).unwrap_or("").to_string()
+                let bytes = vfs.get_property(&key).unwrap_or("").as_bytes();
+                let n = bytes.len().min(PROP_VALUE_MAX - 1);
+                buffer[..n].copy_from_slice(&bytes[..n]);
+                n
             };
-            let mut bytes = val.as_bytes().to_vec();
-            bytes.push(0);
-            let _ = uc.mem_write(x1, &bytes);
-            val.len() as u64
+            if x1 != 0 && uc.mem_write(x1, &buffer[..=n]).is_ok() {
+                if n > 0 {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    vfs.notify_buffer_transfer(
+                        BufferTransferKind::NdkSystemPropertyGet,
+                        &key,
+                        JObjectRef::NULL,
+                        x1,
+                        0,
+                        &buffer[..n],
+                        false,
+                    );
+                }
+                n as u64
+            } else {
+                0
+            }
         }
         HleBuiltin::Dlopen => {
             // void* dlopen(const char* filename, int flags)
@@ -689,7 +703,11 @@ where
                     false
                 }
             };
-            if removed { 0 } else { (-1i64) as u64 }
+            if removed {
+                0
+            } else {
+                (-1i64) as u64
+            }
         }
         HleBuiltin::Rewinddir => {
             let (table, _, _) = get_state(uc.get_data_mut());
@@ -819,51 +837,84 @@ where
         }
         HleBuiltin::AAssetManagerFromJava => {
             // AAssetManager* AAssetManager_fromJava(JNIEnv* env, jobject assetManager)
-            0xAA55_0001
+            const ASSET_MANAGER_HANDLE: u64 = 0xAA55_0001;
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.strict_assets && (x0 == 0 || x1 == 0) {
+                0
+            } else {
+                ASSET_MANAGER_HANDLE
+            }
         }
         HleBuiltin::AAssetManagerOpen => {
             // AAsset* AAssetManager_open(AAssetManager* mgr, const char* filename, int mode)
-            let name = read_guest_cstr(uc, x1, 512);
-            let trimmed = name.trim_start_matches('/');
-            let candidates = [
-                format!("/assets/{trimmed}"),
-                format!("/{trimmed}"),
-                name.clone(),
-            ];
-            let (table, mem, vfs) = get_state(uc.get_data_mut());
-            let mut found = None;
-            for cand in &candidates {
-                let fd = vfs.open(cand, mem);
-                if fd >= 0 {
-                    let fd = fd as i32;
-                    let mut all = Vec::new();
-                    loop {
-                        match vfs.read(fd, 65536) {
-                            Ok(chunk) if !chunk.is_empty() => all.extend_from_slice(&chunk),
-                            _ => break,
+            const ASSET_MANAGER_HANDLE: u64 = 0xAA55_0001;
+            let strict = get_state(uc.get_data_mut()).2.strict_assets;
+            if strict && (x0 != ASSET_MANAGER_HANDLE || x1 == 0) {
+                0
+            } else {
+                let name = read_guest_cstr(uc, x1, 4096);
+                let invalid_strict = strict
+                    && (name.is_empty()
+                        || name.starts_with('/')
+                        || name.split('/').any(|p| p == ".."));
+                if invalid_strict {
+                    0
+                } else {
+                    let candidates: Vec<String> = if strict {
+                        vec![format!("/assets/{name}")]
+                    } else {
+                        let trimmed = name.trim_start_matches('/');
+                        vec![
+                            format!("/assets/{trimmed}"),
+                            format!("/{trimmed}"),
+                            name.clone(),
+                        ]
+                    };
+                    let (table, mem, vfs) = get_state(uc.get_data_mut());
+                    let mut found = None;
+                    for cand in &candidates {
+                        let fd = vfs.open(cand, mem);
+                        if fd >= 0 {
+                            let fd = fd as i32;
+                            let is_dir = matches!(
+                                vfs.fstat_fd(fd),
+                                Ok((mode, _)) if (mode & 0o170000) == 0o040000
+                            );
+                            if is_dir {
+                                let _ = vfs.close(fd);
+                                continue;
+                            }
+                            let mut all = Vec::new();
+                            loop {
+                                match vfs.read(fd, 65536) {
+                                    Ok(chunk) if !chunk.is_empty() => all.extend_from_slice(&chunk),
+                                    _ => break,
+                                }
+                            }
+                            let _ = vfs.close(fd);
+                            found = Some((cand.clone(), all));
+                            break;
                         }
                     }
-                    let _ = vfs.close(fd);
-                    found = Some(all);
-                    break;
+                    if let Some((path, data)) = found {
+                        if let Ok(handle) = mem.alloc_heap(8) {
+                            table.asset_streams.insert(
+                                handle,
+                                AssetStream {
+                                    path,
+                                    data,
+                                    pos: 0,
+                                    guest_buf: None,
+                                },
+                            );
+                            handle
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
                 }
-            }
-            if let Some(data) = found {
-                if let Ok(handle) = mem.alloc_heap(8) {
-                    table.asset_streams.insert(
-                        handle,
-                        AssetStream {
-                            data,
-                            pos: 0,
-                            guest_buf: None,
-                        },
-                    );
-                    handle
-                } else {
-                    0
-                }
-            } else {
-                0
             }
         }
         HleBuiltin::AAssetManagerOpenDir => {
@@ -901,21 +952,40 @@ where
             // int AAsset_read(AAsset* asset, void* buf, size_t count)
             let chunk = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                if let Some(st) = table.asset_streams.get_mut(&x0) {
+                if let Some(st) = table.asset_streams.get(&x0) {
                     let avail = st.data.len().saturating_sub(st.pos);
-                    let n = (x2 as usize).min(avail);
-                    let slice = st.data[st.pos..st.pos + n].to_vec();
-                    st.pos += n;
-                    Some(slice)
+                    let n = (x2 as usize).min(avail).min(i32::MAX as usize);
+                    Some((
+                        st.path.clone(),
+                        st.pos,
+                        st.data[st.pos..st.pos + n].to_vec(),
+                    ))
                 } else {
                     None
                 }
             };
-            if let Some(bytes) = chunk {
-                if !bytes.is_empty() && x1 != 0 {
-                    let _ = uc.mem_write(x1, &bytes);
+            if let Some((path, pos_before, bytes)) = chunk {
+                if !bytes.is_empty() && (x1 == 0 || uc.mem_write(x1, &bytes).is_err()) {
+                    (-1i64) as u64
+                } else {
+                    let n = bytes.len();
+                    let (table, _, vfs) = get_state(uc.get_data_mut());
+                    if let Some(st) = table.asset_streams.get_mut(&x0) {
+                        st.pos += n;
+                    }
+                    if n > 0 {
+                        vfs.notify_buffer_transfer(
+                            BufferTransferKind::NdkAssetRead,
+                            &path,
+                            JObjectRef::NULL,
+                            x1,
+                            pos_before,
+                            &bytes,
+                            false,
+                        );
+                    }
+                    n as u64
                 }
-                bytes.len() as u64
             } else {
                 (-1i64) as u64
             }
@@ -926,14 +996,22 @@ where
             if let Some(st) = table.asset_streams.get_mut(&x0) {
                 let off = x1 as i64;
                 let base = match x2 as i32 {
-                    0 => 0i64,
-                    1 => st.pos as i64,
-                    2 => st.data.len() as i64,
-                    _ => return HleExecResult::EarlyReturn,
+                    0 => Some(0i64),
+                    1 => Some(st.pos as i64),
+                    2 => Some(st.data.len() as i64),
+                    _ => None,
                 };
-                let next = base.saturating_add(off).clamp(0, st.data.len() as i64) as usize;
-                st.pos = next;
-                next as u64
+                if let Some(base) = base {
+                    let next = base.saturating_add(off);
+                    if next >= 0 && (next as usize) <= st.data.len() {
+                        st.pos = next as usize;
+                        next as u64
+                    } else {
+                        (-1i64) as u64
+                    }
+                } else {
+                    (-1i64) as u64
+                }
             } else {
                 (-1i64) as u64
             }
@@ -956,13 +1034,19 @@ where
         }
         HleBuiltin::AAssetGetBuffer => {
             let existing_or_alloc = {
-                let (table, mem, _) = get_state(uc.get_data_mut());
+                let (table, mem, vfs) = get_state(uc.get_data_mut());
+                let observe = vfs.has_buffer_observer();
                 if let Some(st) = table.asset_streams.get_mut(&x0) {
                     if let Some(ptr) = st.guest_buf {
-                        Some((ptr, None))
+                        let obs = if observe && !st.data.is_empty() {
+                            Some(st.data.clone())
+                        } else {
+                            None
+                        };
+                        Some((ptr, false, st.path.clone(), obs))
                     } else if let Ok(ptr) = mem.alloc_heap(st.data.len().max(1) as u64) {
                         st.guest_buf = Some(ptr);
-                        Some((ptr, Some(st.data.clone())))
+                        Some((ptr, true, st.path.clone(), Some(st.data.clone())))
                     } else {
                         None
                     }
@@ -971,13 +1055,35 @@ where
                 }
             };
             match existing_or_alloc {
-                Some((ptr, Some(bytes))) => {
-                    if !bytes.is_empty() {
-                        let _ = uc.mem_write(ptr, &bytes);
+                Some((ptr, is_new, path, data_opt)) => {
+                    if is_new {
+                        if let Some(ref bytes) = data_opt {
+                            if !bytes.is_empty() && uc.mem_write(ptr, bytes).is_err() {
+                                let (table, mem, _) = get_state(uc.get_data_mut());
+                                if let Some(st) = table.asset_streams.get_mut(&x0) {
+                                    st.guest_buf = None;
+                                }
+                                mem.free_heap(ptr);
+                                return HleExecResult::Return(0);
+                            }
+                        }
+                    }
+                    if let Some(ref bytes) = data_opt {
+                        if !bytes.is_empty() {
+                            let (_, _, vfs) = get_state(uc.get_data_mut());
+                            vfs.notify_buffer_transfer(
+                                BufferTransferKind::NdkAssetGetBuffer,
+                                &path,
+                                JObjectRef::NULL,
+                                ptr,
+                                0,
+                                bytes,
+                                false,
+                            );
+                        }
                     }
                     ptr
                 }
-                Some((ptr, None)) => ptr,
                 None => 0,
             }
         }
@@ -1116,10 +1222,10 @@ where
                     let (table, _, vfs) = get_state(uc.get_data_mut());
                     let dev = vfs.device_profile();
                     match name_id {
-                        0x3053 => Some(dev.egl_vendor().to_string()),     // EGL_VENDOR
-                        0x3054 => Some(dev.egl_version().to_string()),    // EGL_VERSION
+                        0x3053 => Some(dev.egl_vendor().to_string()), // EGL_VENDOR
+                        0x3054 => Some(dev.egl_version().to_string()), // EGL_VERSION
                         0x3055 => Some(dev.egl_extensions().to_string()), // EGL_EXTENSIONS
-                        0x308D => Some("OpenGL_ES".to_string()),          // EGL_CLIENT_APIS
+                        0x308D => Some("OpenGL_ES".to_string()),      // EGL_CLIENT_APIS
                         _ => {
                             table.last_egl_error = 0x300C; // EGL_BAD_PARAMETER
                             None
@@ -1161,10 +1267,10 @@ where
                 let (_, _, vfs) = get_state(uc.get_data_mut());
                 let dev = vfs.device_profile();
                 match name_id {
-                    0x1F00 => Some(dev.gl_vendor().to_string()),                   // GL_VENDOR
-                    0x1F01 => Some(dev.gl_renderer().to_string()),                 // GL_RENDERER
-                    0x1F02 => Some(dev.gl_version().to_string()),                  // GL_VERSION
-                    0x1F03 => Some(dev.gl_extensions().to_string()),               // GL_EXTENSIONS
+                    0x1F00 => Some(dev.gl_vendor().to_string()), // GL_VENDOR
+                    0x1F01 => Some(dev.gl_renderer().to_string()), // GL_RENDERER
+                    0x1F02 => Some(dev.gl_version().to_string()), // GL_VERSION
+                    0x1F03 => Some(dev.gl_extensions().to_string()), // GL_EXTENSIONS
                     0x8B8C => Some(dev.gl_shading_language_version().to_string()), // GL_SHADING_LANGUAGE_VERSION
                     _ => None,
                 }

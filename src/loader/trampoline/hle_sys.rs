@@ -8,7 +8,9 @@ use crate::os::vfs::VirtualFs;
 
 use super::builtin::HleBuiltin;
 use super::dispatch::{lookup_or_init_data_symbol, HleCallArgs, HleExecResult};
-use super::hle_helpers::{c_errno_ret, format_guest_vprintf, yield_sleep_if_worker};
+use super::hle_helpers::{
+    c_errno_ret, format_guest_printf_capped, format_guest_vprintf_capped, yield_sleep_if_worker,
+};
 use super::table::TrampolineTable;
 
 pub(super) fn try_execute<B, D, F>(
@@ -83,25 +85,40 @@ where
                 found
             }
         }
-        HleBuiltin::AndroidLogPrint => {
-            let tag = read_guest_cstr(uc, x1, 128);
-            let fmt = read_guest_cstr(uc, x2, 512);
+        HleBuiltin::AndroidLogWrite => {
+            let tag = read_guest_cstr(uc, x1, 256);
+            let msg = read_guest_cstr(uc, x2, 4096);
+            let len = msg.len() as u64;
             let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.breadcrumbs()
-                .push(format!("[android_log/{tag}] {fmt}"));
-            tracing::info!(target: "runidbg::hle", tag = %tag, "{fmt}");
-            fmt.len() as u64
+            vfs.breadcrumbs().push(format!("[android_log/{tag}] {msg}"));
+            tracing::info!(target: "runidbg::hle", tag = %tag, "{msg}");
+            vfs.push_android_log(x0 as u8, tag, msg);
+            len
         }
-        HleBuiltin::AndroidLogVprint => {
-            // int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap)
-            let tag = read_guest_cstr(uc, x1, 128);
+        HleBuiltin::AndroidLogPrint => {
+            let tag = read_guest_cstr(uc, x1, 256);
             let fmt = read_guest_cstr(uc, x2, 4096);
-            let formatted = format_guest_vprintf(uc, &fmt, x3);
+            let formatted = format_guest_printf_capped(uc, &fmt, 3, 4096);
+            let len = formatted.len() as u64;
             let (_, _, vfs) = get_state(uc.get_data_mut());
             vfs.breadcrumbs()
                 .push(format!("[android_log/{tag}] {formatted}"));
             tracing::info!(target: "runidbg::hle", tag = %tag, "{formatted}");
-            formatted.len() as u64
+            vfs.push_android_log(x0 as u8, tag, formatted);
+            len
+        }
+        HleBuiltin::AndroidLogVprint => {
+            // int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap)
+            let tag = read_guest_cstr(uc, x1, 256);
+            let fmt = read_guest_cstr(uc, x2, 4096);
+            let formatted = format_guest_vprintf_capped(uc, &fmt, x3, 4096);
+            let len = formatted.len() as u64;
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            vfs.breadcrumbs()
+                .push(format!("[android_log/{tag}] {formatted}"));
+            tracing::info!(target: "runidbg::hle", tag = %tag, "{formatted}");
+            vfs.push_android_log(x0 as u8, tag, formatted);
+            len
         }
         HleBuiltin::Ptrace => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
@@ -121,10 +138,10 @@ where
                     (v, eaddr, None)
                 } else {
                     match x0 {
-                        6 => (PAGE_SIZE, eaddr, None),            // AT_PAGESZ
+                        6 => (PAGE_SIZE, eaddr, None),                // AT_PAGESZ
                         11..=14 => (u64::from(vfs.uid), eaddr, None), // AT_UID / AT_EUID / AT_GID / AT_EGID
-                        16 | 26 => (0, eaddr, None),              // AT_HWCAP / AT_HWCAP2（默认 0，可用 set_auxv 覆写）
-                        23 => (0, eaddr, None),                   // AT_SECURE
+                        16 | 26 => (0, eaddr, None), // AT_HWCAP / AT_HWCAP2（默认 0，可用 set_auxv 覆写）
+                        23 => (0, eaddr, None),      // AT_SECURE
                         other => {
                             vfs.diag().record_missing_auxv(other);
                             (0, eaddr, Some(2i32)) // ENOENT（仅未命中时按 glibc/Bionic 语义设置 errno）
@@ -260,15 +277,17 @@ where
             if x0 != 0 && uc.mem_write(x0, &(sec as i64).to_le_bytes()).is_err() {
                 c_errno_ret(uc, errno_addr, -14)
             } else {
-                get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
-                    kind: crate::tracer::ExtKind::HleSource,
-                    subop_or_byte: 3, // time
-                    aux_subop: 0,
-                    dst: x0,
-                    src: sec,
-                    len: if x0 != 0 { 8 } else { 0 },
-                    caller_pc,
-                });
+                get_state(uc.get_data_mut())
+                    .0
+                    .push_hle_event(crate::tracer::HleOpEvent {
+                        kind: crate::tracer::ExtKind::HleSource,
+                        subop_or_byte: 3, // time
+                        aux_subop: 0,
+                        dst: x0,
+                        src: sec,
+                        len: if x0 != 0 { 8 } else { 0 },
+                        caller_pc,
+                    });
                 sec
             }
         }
@@ -283,7 +302,9 @@ where
                 Err(e) => c_errno_ret(uc, errno_addr, e),
                 Ok(_) if x1 == 0 => c_errno_ret(uc, errno_addr, -14),
                 Ok(_) => {
-                    let ns_res = get_state(uc.get_data_mut()).2.current_clock_ns_for_id(clk_id);
+                    let ns_res = get_state(uc.get_data_mut())
+                        .2
+                        .current_clock_ns_for_id(clk_id);
                     match ns_res {
                         Ok(ns) => {
                             let sec = (ns / 1_000_000_000) as i64;
@@ -368,7 +389,9 @@ where
                             let (table, _, vfs) = get_state(uc.get_data_mut());
                             if table.threads.in_scheduler_loop
                                 && table.threads.current_tid != crate::os::MAIN_THREAD_TID
-                                && table.threads.has_other_live_threads(table.threads.current_tid)
+                                && table
+                                    .threads
+                                    .has_other_live_threads(table.threads.current_tid)
                             {
                                 let delta_ns = if abs_time {
                                     let cur_ns = vfs
@@ -430,15 +453,17 @@ where
                 if uc.mem_write(x0, &buf).is_err() {
                     0
                 } else {
-                    get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
-                        kind: crate::tracer::ExtKind::HleSource,
-                        subop_or_byte: 6, // clock_gettime
-                        aux_subop: 0,
-                        dst: x0,
-                        src: ns / 1_000_000_000,
-                        len: 16,
-                        caller_pc,
-                    });
+                    get_state(uc.get_data_mut())
+                        .0
+                        .push_hle_event(crate::tracer::HleOpEvent {
+                            kind: crate::tracer::ExtKind::HleSource,
+                            subop_or_byte: 6, // clock_gettime
+                            aux_subop: 0,
+                            dst: x0,
+                            src: ns / 1_000_000_000,
+                            len: 16,
+                            caller_pc,
+                        });
                     base as u64
                 }
             }
@@ -470,15 +495,17 @@ where
                 c_errno_ret(uc, errno_addr, -14)
             } else {
                 if x0 != 0 {
-                    get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
-                        kind: crate::tracer::ExtKind::HleSource,
-                        subop_or_byte: 5, // gettimeofday
-                        aux_subop: 0,
-                        dst: x0,
-                        src: ns / 1_000_000_000,
-                        len: 16,
-                        caller_pc,
-                    });
+                    get_state(uc.get_data_mut())
+                        .0
+                        .push_hle_event(crate::tracer::HleOpEvent {
+                            kind: crate::tracer::ExtKind::HleSource,
+                            subop_or_byte: 5, // gettimeofday
+                            aux_subop: 0,
+                            dst: x0,
+                            src: ns / 1_000_000_000,
+                            len: 16,
+                            caller_pc,
+                        });
                 }
                 0
             }
@@ -490,7 +517,11 @@ where
                 let (table, _, _) = get_state(uc.get_data_mut());
                 (
                     table.errno_addr,
-                    table.data_symbols.get("tzname").map(|&(a, _)| a).unwrap_or(0),
+                    table
+                        .data_symbols
+                        .get("tzname")
+                        .map(|&(a, _)| a)
+                        .unwrap_or(0),
                 )
             };
             let mut t_bytes = [0u8; 8];
@@ -523,7 +554,8 @@ where
                 match i32::try_from(y - 1900) {
                     Err(_) => {
                         if errno_addr != 0 {
-                            let _ = uc.mem_write(errno_addr, &75i32.to_le_bytes()); // EOVERFLOW
+                            let _ = uc.mem_write(errno_addr, &75i32.to_le_bytes());
+                            // EOVERFLOW
                         }
                         0
                     }
@@ -554,7 +586,8 @@ where
                         tm[48..56].copy_from_slice(&utc_zone_ptr.to_le_bytes());
                         if uc.mem_write(x1, &tm).is_err() {
                             if errno_addr != 0 {
-                                let _ = uc.mem_write(errno_addr, &14i32.to_le_bytes()); // EFAULT
+                                let _ = uc.mem_write(errno_addr, &14i32.to_le_bytes());
+                                // EFAULT
                             }
                             0
                         } else {
@@ -640,8 +673,9 @@ where
                         Err(e) => c_errno_ret(uc, errno_addr, e),
                         Ok(_) if x2 == 0 => c_errno_ret(uc, errno_addr, -14),
                         Ok(_) => {
-                            let ns_res =
-                                get_state(uc.get_data_mut()).2.current_clock_ns_for_id(clk_id);
+                            let ns_res = get_state(uc.get_data_mut())
+                                .2
+                                .current_clock_ns_for_id(clk_id);
                             match ns_res {
                                 Ok(ns) => {
                                     let sec = (ns / 1_000_000_000) as i64;
@@ -923,7 +957,11 @@ where
             let (_, _, vfs) = get_state(uc.get_data_mut());
             let fd = vfs.alloc_raw_fd();
             let r = vfs.net.create_socket(fd, x0 as i32, x1 as i32, x2 as i32);
-            if r < 0 { (-1i64) as u64 } else { r as u64 }
+            if r < 0 {
+                (-1i64) as u64
+            } else {
+                r as u64
+            }
         }
         HleBuiltin::Bind => {
             let mut sa = vec![0u8; (x2 as usize).min(128)];
@@ -931,14 +969,22 @@ where
                 (-1i64) as u64
             } else if let Some(addr) = crate::os::net::parse_sockaddr(&sa) {
                 let r = get_state(uc.get_data_mut()).2.net.bind(x0 as i32, addr);
-                if r < 0 { (-1i64) as u64 } else { r as u64 }
+                if r < 0 {
+                    (-1i64) as u64
+                } else {
+                    r as u64
+                }
             } else {
                 (-1i64) as u64
             }
         }
         HleBuiltin::Listen => {
             let r = get_state(uc.get_data_mut()).2.net.listen(x0 as i32);
-            if r < 0 { (-1i64) as u64 } else { r as u64 }
+            if r < 0 {
+                (-1i64) as u64
+            } else {
+                r as u64
+            }
         }
         HleBuiltin::Accept => {
             let (new_fd, res) = {
@@ -967,7 +1013,11 @@ where
                 (-1i64) as u64
             } else if let Some(addr) = crate::os::net::parse_sockaddr(&sa) {
                 let r = get_state(uc.get_data_mut()).2.net.connect(x0 as i32, addr);
-                if r < 0 { (-1i64) as u64 } else { r as u64 }
+                if r < 0 {
+                    (-1i64) as u64
+                } else {
+                    r as u64
+                }
             } else {
                 (-1i64) as u64
             }
@@ -978,8 +1028,15 @@ where
             if len > 0 && uc.mem_read(x1, &mut data).is_err() {
                 (-1i64) as u64
             } else {
-                let r = get_state(uc.get_data_mut()).2.net.send(x0 as i32, &data, None);
-                if r < 0 { (-1i64) as u64 } else { r as u64 }
+                let r = get_state(uc.get_data_mut())
+                    .2
+                    .net
+                    .send(x0 as i32, &data, None);
+                if r < 0 {
+                    (-1i64) as u64
+                } else {
+                    r as u64
+                }
             }
         }
         HleBuiltin::Sendto => {
@@ -998,8 +1055,15 @@ where
                 } else {
                     None
                 };
-                let r = get_state(uc.get_data_mut()).2.net.send(x0 as i32, &data, dest);
-                if r < 0 { (-1i64) as u64 } else { r as u64 }
+                let r = get_state(uc.get_data_mut())
+                    .2
+                    .net
+                    .send(x0 as i32, &data, dest);
+                if r < 0 {
+                    (-1i64) as u64
+                } else {
+                    r as u64
+                }
             }
         }
         HleBuiltin::Recv => {
@@ -1037,8 +1101,15 @@ where
             }
         }
         HleBuiltin::Shutdown => {
-            let r = get_state(uc.get_data_mut()).2.net.shutdown(x0 as i32, x1 as i32);
-            if r < 0 { (-1i64) as u64 } else { r as u64 }
+            let r = get_state(uc.get_data_mut())
+                .2
+                .net
+                .shutdown(x0 as i32, x1 as i32);
+            if r < 0 {
+                (-1i64) as u64
+            } else {
+                r as u64
+            }
         }
         HleBuiltin::Setsockopt => 0,
         HleBuiltin::Getsockopt => {
@@ -1085,7 +1156,10 @@ where
                     ));
                 }
             }
-            let revents = get_state(uc.get_data_mut()).2.net.poll_fds(&items, timeout_ms);
+            let revents = get_state(uc.get_data_mut())
+                .2
+                .net
+                .poll_fds(&items, timeout_ms);
             let mut count = 0u64;
             for (i, &rev) in revents.iter().enumerate() {
                 if rev != 0 {
@@ -1118,7 +1192,11 @@ where
                 .2
                 .net
                 .epoll_ctl(x0 as i32, x1 as i32, x2 as i32, ev, dt);
-            if r < 0 { (-1i64) as u64 } else { r as u64 }
+            if r < 0 {
+                (-1i64) as u64
+            } else {
+                r as u64
+            }
         }
         HleBuiltin::EpollWait => {
             let max_ev = (x2 as i32).max(0) as usize;
@@ -1159,12 +1237,24 @@ where
                 pair[4..8].copy_from_slice(&wfd.to_le_bytes());
                 let _ = uc.mem_write(x0, &pair);
             }
-            if ret < 0 { (-1i64) as u64 } else { 0 }
+            if ret < 0 {
+                (-1i64) as u64
+            } else {
+                0
+            }
         }
         HleBuiltin::Getaddrinfo => {
             // int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
-            let node = if x0 != 0 { read_guest_cstr(uc, x0, 256) } else { "127.0.0.1".to_string() };
-            let service = if x1 != 0 { read_guest_cstr(uc, x1, 64) } else { String::new() };
+            let node = if x0 != 0 {
+                read_guest_cstr(uc, x0, 256)
+            } else {
+                "127.0.0.1".to_string()
+            };
+            let service = if x1 != 0 {
+                read_guest_cstr(uc, x1, 64)
+            } else {
+                String::new()
+            };
             let port: u16 = service.parse().unwrap_or(match service.as_str() {
                 "http" => 80,
                 "https" => 443,

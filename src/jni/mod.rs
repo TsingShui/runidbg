@@ -9,6 +9,6 @@ pub use env::{
 };
 pub use handler::{DefaultJniHandler, JniContext, JniHandler};
 pub use types::{
-    FieldDesc, JObject, JObjectRef, JValue, MethodDesc, ObjectTable, RegisteredNative, JNI_ERR,
-    JNI_OK, JNI_VERSION_1_6,
+    decode_mutf8, FieldDesc, JObject, JObjectRef, JValue, MethodDesc, ObjectTable,
+    RegisteredNative, JNI_ABORT, JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6,
 };

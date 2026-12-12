@@ -9,7 +9,6 @@ pub const HLE_DATA_SIZE: u64 = 0x0010_0000;
 /// ARM64 `RET` 指令机器码（所有跳板槽位均填充此指令，Hook 执行完原生逻辑后直接返回调用方）
 pub(super) const ARM64_RET_INSN: u32 = 0xD65F_03C0;
 
-
 /// 内置高频 libc / Bionic / pthread / zlib HLE 劫持动作
 #[derive(Debug, Clone)]
 pub enum HleBuiltin {
@@ -81,6 +80,7 @@ pub enum HleBuiltin {
     Msync,
     // Android / 系统 / zlib 杂项
     SystemPropertyGet,
+    AndroidLogWrite,
     AndroidLogPrint,
     AndroidLogVprint,
     Ptrace,
@@ -375,7 +375,8 @@ impl HleBuiltin {
             "munmap" => Some(Self::Munmap),
             "msync" => Some(Self::Msync),
             "__system_property_get" => Some(Self::SystemPropertyGet),
-            "__android_log_print" | "__android_log_write" => Some(Self::AndroidLogPrint),
+            "__android_log_write" => Some(Self::AndroidLogWrite),
+            "__android_log_print" => Some(Self::AndroidLogPrint),
             "__android_log_vprint" => Some(Self::AndroidLogVprint),
             "ptrace" => Some(Self::Ptrace),
             "__errno" => Some(Self::Errno),

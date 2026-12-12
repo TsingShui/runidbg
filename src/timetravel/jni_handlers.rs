@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::jni::handler::{DefaultJniHandler, JniContext, JniHandler};
 use crate::jni::types::{FieldDesc, JObjectRef, JValue, MethodDesc};
+use crate::os::vfs::BufferTransfer;
 
 use super::event_bus::EventLogBus;
 
@@ -78,9 +79,12 @@ impl RecordJniHandler {
 
 impl JniHandler for RecordJniHandler {
     fn find_class(&mut self, ctx: &mut JniContext<'_>, name: &str) -> JObjectRef {
-        self.record_call(ctx, |&r| JValue::Object(r), JObjectRef::NULL, |h, c| {
-            h.find_class(c, name)
-        })
+        self.record_call(
+            ctx,
+            |&r| JValue::Object(r),
+            JObjectRef::NULL,
+            |h, c| h.find_class(c, name),
+        )
     }
     fn call_object_method(
         &mut self,
@@ -89,9 +93,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> JObjectRef {
-        self.record_call(ctx, |&r| JValue::Object(r), JObjectRef::NULL, |h, c| {
-            h.call_object_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&r| JValue::Object(r),
+            JObjectRef::NULL,
+            |h, c| h.call_object_method(c, obj, method, args),
+        )
     }
     fn call_static_object_method(
         &mut self,
@@ -100,9 +107,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> JObjectRef {
-        self.record_call(ctx, |&r| JValue::Object(r), JObjectRef::NULL, |h, c| {
-            h.call_static_object_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&r| JValue::Object(r),
+            JObjectRef::NULL,
+            |h, c| h.call_static_object_method(c, class_name, method, args),
+        )
     }
     fn call_int_method(
         &mut self,
@@ -111,9 +121,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i32 {
-        self.record_call(ctx, |&v| JValue::Int(v), 0, |h, c| {
-            h.call_int_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Int(v),
+            0,
+            |h, c| h.call_int_method(c, obj, method, args),
+        )
     }
     fn call_long_method(
         &mut self,
@@ -122,9 +135,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i64 {
-        self.record_call(ctx, |&v| JValue::Long(v), 0, |h, c| {
-            h.call_long_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Long(v),
+            0,
+            |h, c| h.call_long_method(c, obj, method, args),
+        )
     }
     fn call_boolean_method(
         &mut self,
@@ -133,9 +149,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> bool {
-        self.record_call(ctx, |&v| JValue::Boolean(v), false, |h, c| {
-            h.call_boolean_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Boolean(v),
+            false,
+            |h, c| h.call_boolean_method(c, obj, method, args),
+        )
     }
     fn call_void_method(
         &mut self,
@@ -144,9 +163,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) {
-        self.record_call(ctx, |_| JValue::Void, (), |h, c| {
-            h.call_void_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.call_void_method(c, obj, method, args),
+        )
     }
     fn get_object_field(
         &mut self,
@@ -154,9 +176,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> JObjectRef {
-        self.record_call(ctx, |&r| JValue::Object(r), JObjectRef::NULL, |h, c| {
-            h.get_object_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&r| JValue::Object(r),
+            JObjectRef::NULL,
+            |h, c| h.get_object_field(c, obj, field),
+        )
     }
     fn get_static_object_field(
         &mut self,
@@ -179,9 +204,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> JObjectRef {
-        self.record_call(ctx, |&r| JValue::Object(r), JObjectRef::NULL, |h, c| {
-            h.new_object(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&r| JValue::Object(r),
+            JObjectRef::NULL,
+            |h, c| h.new_object(c, class_name, method, args),
+        )
     }
     fn call_static_boolean_method(
         &mut self,
@@ -190,9 +218,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> bool {
-        self.record_call(ctx, |&v| JValue::Boolean(v), false, |h, c| {
-            h.call_static_boolean_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Boolean(v),
+            false,
+            |h, c| h.call_static_boolean_method(c, class_name, method, args),
+        )
     }
     fn call_static_int_method(
         &mut self,
@@ -201,9 +232,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i32 {
-        self.record_call(ctx, |&v| JValue::Int(v), 0, |h, c| {
-            h.call_static_int_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Int(v),
+            0,
+            |h, c| h.call_static_int_method(c, class_name, method, args),
+        )
     }
     fn call_static_long_method(
         &mut self,
@@ -212,9 +246,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i64 {
-        self.record_call(ctx, |&v| JValue::Long(v), 0, |h, c| {
-            h.call_static_long_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Long(v),
+            0,
+            |h, c| h.call_static_long_method(c, class_name, method, args),
+        )
     }
     fn call_static_void_method(
         &mut self,
@@ -223,9 +260,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) {
-        self.record_call(ctx, |_| JValue::Void, (), |h, c| {
-            h.call_static_void_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.call_static_void_method(c, class_name, method, args),
+        )
     }
     fn get_boolean_field(
         &mut self,
@@ -233,9 +273,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> bool {
-        self.record_call(ctx, |&v| JValue::Boolean(v), false, |h, c| {
-            h.get_boolean_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Boolean(v),
+            false,
+            |h, c| h.get_boolean_field(c, obj, field),
+        )
     }
     fn get_int_field(
         &mut self,
@@ -243,9 +286,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> i32 {
-        self.record_call(ctx, |&v| JValue::Int(v), 0, |h, c| {
-            h.get_int_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Int(v),
+            0,
+            |h, c| h.get_int_field(c, obj, field),
+        )
     }
     fn get_long_field(
         &mut self,
@@ -253,9 +299,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> i64 {
-        self.record_call(ctx, |&v| JValue::Long(v), 0, |h, c| {
-            h.get_long_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Long(v),
+            0,
+            |h, c| h.get_long_field(c, obj, field),
+        )
     }
     fn get_static_boolean_field(
         &mut self,
@@ -306,9 +355,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i8 {
-        self.record_call(ctx, |&v| JValue::Byte(v), 0, |h, c| {
-            h.call_byte_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Byte(v),
+            0,
+            |h, c| h.call_byte_method(c, obj, method, args),
+        )
     }
     fn call_char_method(
         &mut self,
@@ -317,9 +369,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> u16 {
-        self.record_call(ctx, |&v| JValue::Char(v), 0, |h, c| {
-            h.call_char_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Char(v),
+            0,
+            |h, c| h.call_char_method(c, obj, method, args),
+        )
     }
     fn call_short_method(
         &mut self,
@@ -328,9 +383,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i16 {
-        self.record_call(ctx, |&v| JValue::Short(v), 0, |h, c| {
-            h.call_short_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Short(v),
+            0,
+            |h, c| h.call_short_method(c, obj, method, args),
+        )
     }
     fn call_float_method(
         &mut self,
@@ -339,9 +397,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> f32 {
-        self.record_call(ctx, |&v| JValue::Float(v), 0.0, |h, c| {
-            h.call_float_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Float(v),
+            0.0,
+            |h, c| h.call_float_method(c, obj, method, args),
+        )
     }
     fn call_double_method(
         &mut self,
@@ -350,9 +411,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> f64 {
-        self.record_call(ctx, |&v| JValue::Double(v), 0.0, |h, c| {
-            h.call_double_method(c, obj, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Double(v),
+            0.0,
+            |h, c| h.call_double_method(c, obj, method, args),
+        )
     }
     fn call_static_byte_method(
         &mut self,
@@ -361,9 +425,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i8 {
-        self.record_call(ctx, |&v| JValue::Byte(v), 0, |h, c| {
-            h.call_static_byte_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Byte(v),
+            0,
+            |h, c| h.call_static_byte_method(c, class_name, method, args),
+        )
     }
     fn call_static_char_method(
         &mut self,
@@ -372,9 +439,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> u16 {
-        self.record_call(ctx, |&v| JValue::Char(v), 0, |h, c| {
-            h.call_static_char_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Char(v),
+            0,
+            |h, c| h.call_static_char_method(c, class_name, method, args),
+        )
     }
     fn call_static_short_method(
         &mut self,
@@ -383,9 +453,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i16 {
-        self.record_call(ctx, |&v| JValue::Short(v), 0, |h, c| {
-            h.call_static_short_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Short(v),
+            0,
+            |h, c| h.call_static_short_method(c, class_name, method, args),
+        )
     }
     fn call_static_float_method(
         &mut self,
@@ -394,9 +467,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> f32 {
-        self.record_call(ctx, |&v| JValue::Float(v), 0.0, |h, c| {
-            h.call_static_float_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Float(v),
+            0.0,
+            |h, c| h.call_static_float_method(c, class_name, method, args),
+        )
     }
     fn call_static_double_method(
         &mut self,
@@ -405,9 +481,12 @@ impl JniHandler for RecordJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> f64 {
-        self.record_call(ctx, |&v| JValue::Double(v), 0.0, |h, c| {
-            h.call_static_double_method(c, class_name, method, args)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Double(v),
+            0.0,
+            |h, c| h.call_static_double_method(c, class_name, method, args),
+        )
     }
     fn get_byte_field(
         &mut self,
@@ -415,9 +494,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> i8 {
-        self.record_call(ctx, |&v| JValue::Byte(v), 0, |h, c| {
-            h.get_byte_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Byte(v),
+            0,
+            |h, c| h.get_byte_field(c, obj, field),
+        )
     }
     fn get_char_field(
         &mut self,
@@ -425,9 +507,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> u16 {
-        self.record_call(ctx, |&v| JValue::Char(v), 0, |h, c| {
-            h.get_char_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Char(v),
+            0,
+            |h, c| h.get_char_field(c, obj, field),
+        )
     }
     fn get_short_field(
         &mut self,
@@ -435,9 +520,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> i16 {
-        self.record_call(ctx, |&v| JValue::Short(v), 0, |h, c| {
-            h.get_short_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Short(v),
+            0,
+            |h, c| h.get_short_field(c, obj, field),
+        )
     }
     fn get_float_field(
         &mut self,
@@ -445,9 +533,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> f32 {
-        self.record_call(ctx, |&v| JValue::Float(v), 0.0, |h, c| {
-            h.get_float_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Float(v),
+            0.0,
+            |h, c| h.get_float_field(c, obj, field),
+        )
     }
     fn get_double_field(
         &mut self,
@@ -455,9 +546,12 @@ impl JniHandler for RecordJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> f64 {
-        self.record_call(ctx, |&v| JValue::Double(v), 0.0, |h, c| {
-            h.get_double_field(c, obj, field)
-        })
+        self.record_call(
+            ctx,
+            |&v| JValue::Double(v),
+            0.0,
+            |h, c| h.get_double_field(c, obj, field),
+        )
     }
     fn set_field(
         &mut self,
@@ -466,9 +560,12 @@ impl JniHandler for RecordJniHandler {
         field: &FieldDesc,
         value: JValue,
     ) {
-        self.record_call(ctx, |_| JValue::Void, (), |h, c| {
-            h.set_field(c, obj, field, value)
-        })
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_field(c, obj, field, value),
+        )
     }
     fn get_static_byte_field(
         &mut self,
@@ -547,9 +644,12 @@ impl JniHandler for RecordJniHandler {
         field: &FieldDesc,
         value: JValue,
     ) {
-        self.record_call(ctx, |_| JValue::Void, (), |h, c| {
-            h.set_static_field(c, class_name, field, value)
-        })
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_field(c, class_name, field, value),
+        )
     }
     fn on_unhandled_static_field(
         &mut self,
@@ -564,6 +664,443 @@ impl JniHandler for RecordJniHandler {
             None,
             |h, c| h.on_unhandled_static_field(c, kind, class_name, field),
         )
+    }
+    fn set_object_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: JObjectRef,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_object_field(c, obj, field, value),
+        )
+    }
+    fn set_boolean_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: bool,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_boolean_field(c, obj, field, value),
+        )
+    }
+    fn set_byte_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i8,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_byte_field(c, obj, field, value),
+        )
+    }
+    fn set_char_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: u16,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_char_field(c, obj, field, value),
+        )
+    }
+    fn set_short_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i16,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_short_field(c, obj, field, value),
+        )
+    }
+    fn set_int_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_int_field(c, obj, field, value),
+        )
+    }
+    fn set_long_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i64,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_long_field(c, obj, field, value),
+        )
+    }
+    fn set_float_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: f32,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_float_field(c, obj, field, value),
+        )
+    }
+    fn set_double_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: f64,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_double_field(c, obj, field, value),
+        )
+    }
+    fn set_static_object_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: JObjectRef,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_object_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_boolean_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: bool,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_boolean_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_byte_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i8,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_byte_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_char_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: u16,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_char_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_short_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i16,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_short_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_int_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_int_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_long_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i64,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_long_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_float_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: f32,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_float_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_double_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: f64,
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.set_static_double_field(c, class_name, field, value),
+        )
+    }
+    fn call_nonvirtual_object_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> JObjectRef {
+        self.record_call(
+            ctx,
+            |&r| JValue::Object(r),
+            JObjectRef::NULL,
+            |h, c| h.call_nonvirtual_object_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_boolean_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> bool {
+        self.record_call(
+            ctx,
+            |&v| JValue::Boolean(v),
+            false,
+            |h, c| h.call_nonvirtual_boolean_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_byte_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i8 {
+        self.record_call(
+            ctx,
+            |&v| JValue::Byte(v),
+            0,
+            |h, c| h.call_nonvirtual_byte_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_char_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> u16 {
+        self.record_call(
+            ctx,
+            |&v| JValue::Char(v),
+            0,
+            |h, c| h.call_nonvirtual_char_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_short_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i16 {
+        self.record_call(
+            ctx,
+            |&v| JValue::Short(v),
+            0,
+            |h, c| h.call_nonvirtual_short_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_int_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i32 {
+        self.record_call(
+            ctx,
+            |&v| JValue::Int(v),
+            0,
+            |h, c| h.call_nonvirtual_int_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_long_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i64 {
+        self.record_call(
+            ctx,
+            |&v| JValue::Long(v),
+            0,
+            |h, c| h.call_nonvirtual_long_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_float_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> f32 {
+        self.record_call(
+            ctx,
+            |&v| JValue::Float(v),
+            0.0,
+            |h, c| h.call_nonvirtual_float_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_double_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> f64 {
+        self.record_call(
+            ctx,
+            |&v| JValue::Double(v),
+            0.0,
+            |h, c| h.call_nonvirtual_double_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_void_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.call_nonvirtual_void_method(c, obj, class_name, method, args),
+        )
+    }
+    fn is_instance_of(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+    ) -> Option<bool> {
+        self.record_call(
+            ctx,
+            |opt| opt.map(JValue::Boolean).unwrap_or(JValue::Void),
+            None,
+            |h, c| h.is_instance_of(c, obj, class_name),
+        )
+    }
+    fn get_superclass(&mut self, ctx: &mut JniContext<'_>, class_name: &str) -> Option<JObjectRef> {
+        self.record_call(
+            ctx,
+            |opt| opt.map(JValue::Object).unwrap_or(JValue::Void),
+            None,
+            |h, c| h.get_superclass(c, class_name),
+        )
+    }
+    fn on_array_modified(&mut self, ctx: &mut JniContext<'_>, arr: JObjectRef) {
+        self.record_call(
+            ctx,
+            |_| JValue::Void,
+            (),
+            |h, c| h.on_array_modified(c, arr),
+        )
+    }
+    fn on_buffer_transfer(&mut self, ctx: &mut JniContext<'_>, transfer: &BufferTransfer<'_>) {
+        let mut slot = self.inner.borrow_mut();
+        if let Some(h) = slot.as_deref_mut() {
+            h.on_buffer_transfer(ctx, transfer);
+        }
     }
 }
 
@@ -662,9 +1199,11 @@ impl JniHandler for ReplayJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i32 {
-        self.replay_or(ctx, |v| v.as_int().unwrap_or(0), |f, c| {
-            f.call_int_method(c, obj, method, args)
-        })
+        self.replay_or(
+            ctx,
+            |v| v.as_int().unwrap_or(0),
+            |f, c| f.call_int_method(c, obj, method, args),
+        )
     }
     fn call_long_method(
         &mut self,
@@ -673,9 +1212,11 @@ impl JniHandler for ReplayJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i64 {
-        self.replay_or(ctx, |v| v.as_long().unwrap_or(0), |f, c| {
-            f.call_long_method(c, obj, method, args)
-        })
+        self.replay_or(
+            ctx,
+            |v| v.as_long().unwrap_or(0),
+            |f, c| f.call_long_method(c, obj, method, args),
+        )
     }
     fn call_boolean_method(
         &mut self,
@@ -697,9 +1238,7 @@ impl JniHandler for ReplayJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) {
-        self.replay_or(ctx, |_| (), |f, c| {
-            f.call_void_method(c, obj, method, args)
-        })
+        self.replay_or(ctx, |_| (), |f, c| f.call_void_method(c, obj, method, args))
     }
     fn get_object_field(
         &mut self,
@@ -759,9 +1298,11 @@ impl JniHandler for ReplayJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i32 {
-        self.replay_or(ctx, |v| v.as_int().unwrap_or(0), |f, c| {
-            f.call_static_int_method(c, class_name, method, args)
-        })
+        self.replay_or(
+            ctx,
+            |v| v.as_int().unwrap_or(0),
+            |f, c| f.call_static_int_method(c, class_name, method, args),
+        )
     }
     fn call_static_long_method(
         &mut self,
@@ -770,9 +1311,11 @@ impl JniHandler for ReplayJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i64 {
-        self.replay_or(ctx, |v| v.as_long().unwrap_or(0), |f, c| {
-            f.call_static_long_method(c, class_name, method, args)
-        })
+        self.replay_or(
+            ctx,
+            |v| v.as_long().unwrap_or(0),
+            |f, c| f.call_static_long_method(c, class_name, method, args),
+        )
     }
     fn call_static_void_method(
         &mut self,
@@ -781,9 +1324,11 @@ impl JniHandler for ReplayJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) {
-        self.replay_or(ctx, |_| (), |f, c| {
-            f.call_static_void_method(c, class_name, method, args)
-        })
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.call_static_void_method(c, class_name, method, args),
+        )
     }
     fn get_boolean_field(
         &mut self,
@@ -803,9 +1348,11 @@ impl JniHandler for ReplayJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> i32 {
-        self.replay_or(ctx, |v| v.as_int().unwrap_or(0), |f, c| {
-            f.get_int_field(c, obj, field)
-        })
+        self.replay_or(
+            ctx,
+            |v| v.as_int().unwrap_or(0),
+            |f, c| f.get_int_field(c, obj, field),
+        )
     }
     fn get_long_field(
         &mut self,
@@ -813,9 +1360,11 @@ impl JniHandler for ReplayJniHandler {
         obj: JObjectRef,
         field: &FieldDesc,
     ) -> i64 {
-        self.replay_or(ctx, |v| v.as_long().unwrap_or(0), |f, c| {
-            f.get_long_field(c, obj, field)
-        })
+        self.replay_or(
+            ctx,
+            |v| v.as_long().unwrap_or(0),
+            |f, c| f.get_long_field(c, obj, field),
+        )
     }
     fn get_static_boolean_field(
         &mut self,
@@ -1187,9 +1736,11 @@ impl JniHandler for ReplayJniHandler {
         field: &FieldDesc,
         value: JValue,
     ) {
-        self.replay_or(ctx, |_| (), |f, c| {
-            f.set_static_field(c, class_name, field, value)
-        })
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_field(c, class_name, field, value),
+        )
     }
     fn on_unhandled_static_field(
         &mut self,
@@ -1200,8 +1751,404 @@ impl JniHandler for ReplayJniHandler {
     ) -> Option<JValue> {
         self.replay_or(
             ctx,
-            |v| if matches!(v, JValue::Void) { None } else { Some(v) },
+            |v| {
+                if matches!(v, JValue::Void) {
+                    None
+                } else {
+                    Some(v)
+                }
+            },
             |f, c| f.on_unhandled_static_field(c, kind, class_name, field),
         )
+    }
+    fn set_object_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: JObjectRef,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_object_field(c, obj, field, value))
+    }
+    fn set_boolean_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: bool,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_boolean_field(c, obj, field, value),
+        )
+    }
+    fn set_byte_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i8,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_byte_field(c, obj, field, value))
+    }
+    fn set_char_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: u16,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_char_field(c, obj, field, value))
+    }
+    fn set_short_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i16,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_short_field(c, obj, field, value))
+    }
+    fn set_int_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_int_field(c, obj, field, value))
+    }
+    fn set_long_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i64,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_long_field(c, obj, field, value))
+    }
+    fn set_float_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: f32,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_float_field(c, obj, field, value))
+    }
+    fn set_double_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: f64,
+    ) {
+        self.replay_or(ctx, |_| (), |f, c| f.set_double_field(c, obj, field, value))
+    }
+    fn set_static_object_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: JObjectRef,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_object_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_boolean_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: bool,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_boolean_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_byte_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i8,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_byte_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_char_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: u16,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_char_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_short_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i16,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_short_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_int_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_int_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_long_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i64,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_long_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_float_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: f32,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_float_field(c, class_name, field, value),
+        )
+    }
+    fn set_static_double_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: f64,
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.set_static_double_field(c, class_name, field, value),
+        )
+    }
+    fn call_nonvirtual_object_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> JObjectRef {
+        self.replay_or(
+            ctx,
+            |v| v.as_object().unwrap_or(JObjectRef::NULL),
+            |f, c| f.call_nonvirtual_object_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_boolean_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> bool {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Boolean(b) => b,
+                _ => false,
+            },
+            |f, c| f.call_nonvirtual_boolean_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_byte_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i8 {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Byte(b) => b,
+                _ => 0,
+            },
+            |f, c| f.call_nonvirtual_byte_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_char_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> u16 {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Char(ch) => ch,
+                _ => 0,
+            },
+            |f, c| f.call_nonvirtual_char_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_short_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i16 {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Short(s) => s,
+                _ => 0,
+            },
+            |f, c| f.call_nonvirtual_short_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_int_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i32 {
+        self.replay_or(
+            ctx,
+            |v| v.as_int().unwrap_or(0),
+            |f, c| f.call_nonvirtual_int_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_long_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i64 {
+        self.replay_or(
+            ctx,
+            |v| v.as_long().unwrap_or(0),
+            |f, c| f.call_nonvirtual_long_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_float_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> f32 {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Float(fv) => fv,
+                _ => 0.0,
+            },
+            |f, c| f.call_nonvirtual_float_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_double_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> f64 {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Double(dv) => dv,
+                _ => 0.0,
+            },
+            |f, c| f.call_nonvirtual_double_method(c, obj, class_name, method, args),
+        )
+    }
+    fn call_nonvirtual_void_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) {
+        self.replay_or(
+            ctx,
+            |_| (),
+            |f, c| f.call_nonvirtual_void_method(c, obj, class_name, method, args),
+        )
+    }
+    fn is_instance_of(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        class_name: &str,
+    ) -> Option<bool> {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Void => None,
+                JValue::Boolean(b) => Some(b),
+                _ => None,
+            },
+            |f, c| f.is_instance_of(c, obj, class_name),
+        )
+    }
+    fn get_superclass(&mut self, ctx: &mut JniContext<'_>, class_name: &str) -> Option<JObjectRef> {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Void => None,
+                JValue::Object(r) => Some(r),
+                _ => None,
+            },
+            |f, c| f.get_superclass(c, class_name),
+        )
+    }
+    fn on_array_modified(&mut self, ctx: &mut JniContext<'_>, arr: JObjectRef) {
+        self.replay_or(ctx, |_| (), |f, c| f.on_array_modified(c, arr))
     }
 }

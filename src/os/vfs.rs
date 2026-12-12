@@ -4,9 +4,36 @@ use std::path::{Path, PathBuf};
 
 use crate::crash::BreadcrumbRing;
 use crate::diag::EnvDiag;
+use crate::jni::types::JObjectRef;
 use crate::memory::MemoryManager;
 use crate::os::device::DeviceProfile;
 use crate::os::net::NetManager;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferTransferKind {
+    JniGetStringUtfChars,
+    JniGetArrayElements,
+    JniReleaseArrayElements,
+    JniGetArrayRegion,
+    JniSetArrayRegion,
+    NdkAssetRead,
+    NdkAssetGetBuffer,
+    NdkSystemPropertyGet,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BufferTransfer<'a> {
+    pub kind: BufferTransferKind,
+    pub name: &'a str,
+    pub object: JObjectRef,
+    pub address: u64,
+    pub offset: usize,
+    pub bytes: &'a [u8],
+    pub is_write: bool,
+    pub trace_insn: Option<usize>,
+}
+
+pub type BufferTransferObserver = Box<dyn FnMut(&BufferTransfer<'_>)>;
 
 /// 标准 Linux 负错误码
 pub const ENOENT: i64 = -2;
@@ -50,6 +77,8 @@ pub(crate) struct VfsFdSnapshot {
     real_clock_advance_ns: u64,
     boot_clock_explicit: bool,
     use_real_clock: bool,
+    strict_assets: bool,
+    android_logs: Vec<(u8, String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +120,8 @@ pub(crate) struct VfsTapeState {
     pub net: crate::os::net::NetTapeState,
     pub popen_outputs: Vec<(String, Vec<u8>)>,
     pub auxv_overrides: Vec<(u64, u64)>,
+    pub strict_assets: bool,
+    pub android_logs: Vec<(u8, String, String)>,
 }
 
 /// Overlay 虚拟文件系统与进程/设备属性上下文
@@ -155,6 +186,13 @@ pub struct VirtualFs {
     pub stop_requested: bool,
     /// Unicorn 非 SVC 异常中断（如 `EXCP_UDEF`）记录，避免 `add_intr_hook` 静默返回导致原地死循环
     pub unhandled_intr: Option<(u32, u64)>,
+    /// 严格资产模式开关：开启后校验 `AAssetManager_fromJava` 非空入参并限制 `AAssetManager_open` 仅从 `/assets/<name>` 读取
+    pub strict_assets: bool,
+    /// 结构化 Android 日志队列 `(priority, tag, message)`（支持 `.rtape` 快照回滚）
+    android_logs: Vec<(u8, String, String)>,
+    /// 可选 JNI / NDK 缓冲区读写观察回调
+    buffer_observer: Option<BufferTransferObserver>,
+    pub(crate) active_trace_insn: Option<usize>,
 }
 
 impl Default for VirtualFs {
@@ -247,6 +285,67 @@ impl VirtualFs {
             replay_host_files: HashMap::new(),
             stop_requested: false,
             unhandled_intr: None,
+            strict_assets: false,
+            android_logs: Vec::new(),
+            buffer_observer: None,
+            active_trace_insn: None,
+        }
+    }
+
+    pub fn set_strict_assets(&mut self, strict: bool) {
+        self.strict_assets = strict;
+    }
+
+    pub fn push_android_log(&mut self, prio: u8, tag: impl Into<String>, msg: impl Into<String>) {
+        self.android_logs.push((prio, tag.into(), msg.into()));
+    }
+
+    pub fn android_logs(&self) -> &[(u8, String, String)] {
+        &self.android_logs
+    }
+
+    pub fn drain_android_logs(&mut self) -> Vec<(u8, String, String)> {
+        std::mem::take(&mut self.android_logs)
+    }
+
+    pub fn set_buffer_observer(&mut self, cb: Option<BufferTransferObserver>) {
+        self.buffer_observer = cb;
+    }
+
+    #[inline]
+    pub fn has_buffer_observer(&self) -> bool {
+        self.buffer_observer.is_some()
+    }
+
+    pub(crate) fn notify_buffer_transfer(
+        &mut self,
+        kind: BufferTransferKind,
+        name: &str,
+        object: JObjectRef,
+        address: u64,
+        offset: usize,
+        bytes: &[u8],
+        is_write: bool,
+    ) {
+        let transfer = BufferTransfer {
+            kind,
+            name,
+            object,
+            address,
+            offset,
+            bytes,
+            is_write,
+            trace_insn: self.active_trace_insn,
+        };
+        self.notify_buffer_transfer_struct(&transfer);
+    }
+
+    pub(crate) fn notify_buffer_transfer_struct(&mut self, transfer: &BufferTransfer<'_>) {
+        if let Some(mut cb) = self.buffer_observer.take() {
+            cb(transfer);
+            if self.buffer_observer.is_none() {
+                self.buffer_observer = Some(cb);
+            }
         }
     }
 
@@ -281,7 +380,10 @@ impl VirtualFs {
         ) as i32
     }
 
-    pub(crate) fn set_tt_bus(&mut self, bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>) {
+    pub(crate) fn set_tt_bus(
+        &mut self,
+        bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>,
+    ) {
         self.tt_bus = bus;
     }
 
@@ -321,6 +423,8 @@ impl VirtualFs {
             real_clock_advance_ns: self.real_clock_advance_ns,
             boot_clock_explicit: self.boot_clock_explicit,
             use_real_clock: self.use_real_clock,
+            strict_assets: self.strict_assets,
+            android_logs: self.android_logs.clone(),
         }
     }
 
@@ -335,6 +439,8 @@ impl VirtualFs {
         self.real_clock_advance_ns = snap.real_clock_advance_ns;
         self.boot_clock_explicit = snap.boot_clock_explicit;
         self.use_real_clock = snap.use_real_clock;
+        self.strict_assets = snap.strict_assets;
+        self.android_logs = snap.android_logs.clone();
         self.unhandled_intr = None;
     }
 
@@ -380,6 +486,8 @@ impl VirtualFs {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             auxv_overrides: self.auxv_overrides.iter().map(|(&k, &v)| (k, v)).collect(),
+            strict_assets: self.strict_assets,
+            android_logs: self.android_logs.clone(),
         }
     }
 
@@ -442,6 +550,8 @@ impl VirtualFs {
         self.net.restore_tape_state(state.net);
         self.popen_outputs = state.popen_outputs.into_iter().collect();
         self.auxv_overrides = state.auxv_overrides.into_iter().collect();
+        self.strict_assets = state.strict_assets;
+        self.android_logs = state.android_logs;
         self.stop_requested = false;
         self.unhandled_intr = None;
     }
@@ -945,10 +1055,7 @@ impl VirtualFs {
         if path == "/dev/urandom" || path == "/dev/random" {
             return self.alloc_fd(path, OpenFileKind::Urandom);
         }
-        if path == "/dev/null"
-            || path == "/dev/ashmem"
-            || path.starts_with("/dev/log/")
-        {
+        if path == "/dev/null" || path == "/dev/ashmem" || path.starts_with("/dev/log/") {
             return self.alloc_fd(
                 path,
                 OpenFileKind::Buffer {
@@ -961,7 +1068,13 @@ impl VirtualFs {
         // 2. 动态合成 `/proc/self/*`
         if path == "/proc/self/maps" {
             let maps = mem.format_proc_maps().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data: maps, cursor: 0 });
+            return self.alloc_fd(
+                path,
+                OpenFileKind::Buffer {
+                    data: maps,
+                    cursor: 0,
+                },
+            );
         }
         if path == "/proc/self/status"
             || path == format!("/proc/self/task/{}/status", self.pid)

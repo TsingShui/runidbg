@@ -139,10 +139,7 @@ pub enum JObject {
     /// `[Ljava/lang/Object;`
     ObjectArray(Vec<JObjectRef>),
     /// `java/lang/StringBuilder` / `java/lang/StringBuffer`（按 Java UTF-16 `u16` 码元存储，无损保留代理对与类名身份）
-    StringBuilder {
-        class_name: String,
-        units: Vec<u16>,
-    },
+    StringBuilder { class_name: String, units: Vec<u16> },
     /// `java/util/ArrayList` / `LinkedList` / `HashSet` / `List` / `Set`
     List {
         class_name: String,
@@ -154,10 +151,7 @@ pub enum JObject {
         entries: Vec<(JObjectRef, JObjectRef)>,
     },
     /// `java/util/Iterator`
-    Iterator {
-        items: Vec<JObjectRef>,
-        pos: usize,
-    },
+    Iterator { items: Vec<JObjectRef>, pos: usize },
     /// 用户自定义对象模型，支持按字段名挂载任意 `JValue`
     Custom {
         class_name: String,
@@ -342,10 +336,16 @@ impl JObject {
     pub fn bitwise_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::FloatArray(a), Self::FloatArray(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
             }
             (Self::DoubleArray(a), Self::DoubleArray(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
             }
             (
                 Self::Custom {
@@ -869,4 +869,104 @@ pub(crate) struct ObjectTableRaw {
     pub global_refs: Vec<(u64, usize)>,
     pub class_cache: Vec<(String, JObjectRef)>,
     pub local_frames: Vec<Vec<(u64, usize)>>,
+}
+
+/// 解码 JNI Modified UTF-8 (CESU-8 + `0xC0 0x80` NUL) 字节序列为 Rust `String`
+pub fn decode_mutf8(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(b0 as char);
+            i += 1;
+            continue;
+        }
+        if (0xC0..=0xDF).contains(&b0) {
+            if i + 1 < bytes.len() {
+                let b1 = bytes[i + 1];
+                if (b1 & 0xC0) == 0x80 {
+                    if b0 == 0xC0 && b1 == 0x80 {
+                        out.push('\0');
+                        i += 2;
+                        continue;
+                    }
+                    let cp = (u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F);
+                    if b0 >= 0xC2 {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push('\u{FFFD}');
+            i += 1;
+            continue;
+        }
+        if (0xE0..=0xEF).contains(&b0) {
+            if i + 2 < bytes.len() {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+                    let unit = (u16::from(b0 & 0x0F) << 12)
+                        | (u16::from(b1 & 0x3F) << 6)
+                        | u16::from(b2 & 0x3F);
+                    if (0xD800..=0xDBFF).contains(&unit) {
+                        if i + 5 < bytes.len()
+                            && (0xE0..=0xEF).contains(&bytes[i + 3])
+                            && (bytes[i + 4] & 0xC0) == 0x80
+                            && (bytes[i + 5] & 0xC0) == 0x80
+                        {
+                            let lo = (u16::from(bytes[i + 3] & 0x0F) << 12)
+                                | (u16::from(bytes[i + 4] & 0x3F) << 6)
+                                | u16::from(bytes[i + 5] & 0x3F);
+                            if (0xDC00..=0xDFFF).contains(&lo) {
+                                let cp = 0x10000
+                                    + (u32::from(unit - 0xD800) << 10)
+                                    + u32::from(lo - 0xDC00);
+                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                i += 6;
+                                continue;
+                            }
+                        }
+                        out.push('\u{FFFD}');
+                        i += 3;
+                        continue;
+                    }
+                    if (0xDC00..=0xDFFF).contains(&unit) {
+                        out.push('\u{FFFD}');
+                        i += 3;
+                        continue;
+                    }
+                    out.push(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push('\u{FFFD}');
+            i += 1;
+            continue;
+        }
+        if (0xF0..=0xF4).contains(&b0) && i + 3 < bytes.len() {
+            let (b1, b2, b3) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+                let cp = (u32::from(b0 & 0x07) << 18)
+                    | (u32::from(b1 & 0x3F) << 12)
+                    | (u32::from(b2 & 0x3F) << 6)
+                    | u32::from(b3 & 0x3F);
+                if (0x10000..=0x10FFFF).contains(&cp) {
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push('\u{FFFD}');
+        i += 1;
+    }
+    out
 }

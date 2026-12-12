@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::jni::types::{FieldDesc, JObject, JObjectRef, JValue, MethodDesc, ObjectTable};
+use crate::os::vfs::{BufferTransfer, VirtualFs};
 
 const DEFAULT_JNI_CLOCK_NS: u64 = 1_700_000_000_000_000_000;
 const DEFAULT_JNI_UPTIME_NS: u64 = 125_000_000_000;
@@ -48,10 +49,57 @@ fn jni_clock_uptime_ns() -> u64 {
     JNI_CLOCK_SNAPSHOT.with(|c| c.get().2)
 }
 
-/// 传递给 `JniHandler` 的上下文，提供对象表与基础环境信息
+/// 传递给 `JniHandler` 的上下文，提供对象表、基础环境信息、VFS 访问与挂起异常投递
 pub struct JniContext<'a> {
     pub objects: &'a mut ObjectTable,
     pub package_name: &'a str,
+    pub vfs: Option<&'a mut VirtualFs>,
+    pending_exception: &'a mut JObjectRef,
+}
+
+impl<'a> JniContext<'a> {
+    pub fn new(
+        objects: &'a mut ObjectTable,
+        package_name: &'a str,
+        pending_exception: &'a mut JObjectRef,
+        vfs: Option<&'a mut VirtualFs>,
+    ) -> Self {
+        Self {
+            objects,
+            package_name,
+            vfs,
+            pending_exception,
+        }
+    }
+
+    pub fn throw_exception(&mut self, exc: JObjectRef) -> bool {
+        if exc.is_null() {
+            self.clear_exception();
+            return true;
+        }
+        let pinned = self.objects.new_global(exc);
+        if pinned.is_null() {
+            return false;
+        }
+        let old = *self.pending_exception;
+        if !old.is_null() {
+            self.objects.delete_global(old);
+        }
+        *self.pending_exception = pinned;
+        true
+    }
+
+    pub fn pending_exception(&self) -> JObjectRef {
+        *self.pending_exception
+    }
+
+    pub fn clear_exception(&mut self) {
+        let old = *self.pending_exception;
+        *self.pending_exception = JObjectRef::NULL;
+        if !old.is_null() {
+            self.objects.delete_global(old);
+        }
+    }
 }
 
 /// 纯 Rust JNI 业务回调接口（对标 unidbg 的 `AbstractJni`）
@@ -83,7 +131,7 @@ pub trait JniHandler {
         if let Some(r) = default_call_static_object_method(ctx, class_name, method, args) {
             return r;
         }
-        tracing::warn!(target: "runidbg::jni", 
+        tracing::warn!(target: "runidbg::jni",
             "[JNI] 未处理的 CallStaticObjectMethod: {}.{}{}",
             class_name, method.name, method.sig
         );
@@ -165,7 +213,7 @@ pub trait JniHandler {
         method: &MethodDesc,
         _args: &[JValue],
     ) -> bool {
-        tracing::warn!(target: "runidbg::jni", 
+        tracing::warn!(target: "runidbg::jni",
             "[JNI] 未处理的 CallStaticBooleanMethod: {}.{}{}",
             class_name, method.name, method.sig
         );
@@ -179,7 +227,7 @@ pub trait JniHandler {
         method: &MethodDesc,
         _args: &[JValue],
     ) -> i32 {
-        tracing::warn!(target: "runidbg::jni", 
+        tracing::warn!(target: "runidbg::jni",
             "[JNI] 未处理的 CallStaticIntMethod: {}.{}{}",
             class_name, method.name, method.sig
         );
@@ -203,7 +251,7 @@ pub trait JniHandler {
         method: &MethodDesc,
         _args: &[JValue],
     ) {
-        tracing::warn!(target: "runidbg::jni", 
+        tracing::warn!(target: "runidbg::jni",
             "[JNI] 未处理的 CallStaticVoidMethod: {}.{}{}",
             class_name, method.name, method.sig
         );
@@ -553,6 +601,317 @@ pub trait JniHandler {
     ) {
     }
 
+    fn set_object_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: JObjectRef,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Object(value));
+    }
+
+    fn set_boolean_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: bool,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Boolean(value));
+    }
+
+    fn set_byte_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i8,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Byte(value));
+    }
+
+    fn set_char_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: u16,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Char(value));
+    }
+
+    fn set_short_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i16,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Short(value));
+    }
+
+    fn set_int_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Int(value));
+    }
+
+    fn set_long_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: i64,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Long(value));
+    }
+
+    fn set_float_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: f32,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Float(value));
+    }
+
+    fn set_double_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: f64,
+    ) {
+        self.set_field(ctx, obj, field, JValue::Double(value));
+    }
+
+    fn set_static_object_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: JObjectRef,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Object(value));
+    }
+
+    fn set_static_boolean_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: bool,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Boolean(value));
+    }
+
+    fn set_static_byte_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i8,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Byte(value));
+    }
+
+    fn set_static_char_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: u16,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Char(value));
+    }
+
+    fn set_static_short_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i16,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Short(value));
+    }
+
+    fn set_static_int_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Int(value));
+    }
+
+    fn set_static_long_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i64,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Long(value));
+    }
+
+    fn set_static_float_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: f32,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Float(value));
+    }
+
+    fn set_static_double_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: f64,
+    ) {
+        self.set_static_field(ctx, class_name, field, JValue::Double(value));
+    }
+
+    fn call_nonvirtual_object_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> JObjectRef {
+        self.call_object_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_boolean_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> bool {
+        self.call_boolean_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_byte_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i8 {
+        self.call_byte_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_char_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> u16 {
+        self.call_char_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_short_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i16 {
+        self.call_short_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_int_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i32 {
+        self.call_int_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_long_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> i64 {
+        self.call_long_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_float_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> f32 {
+        self.call_float_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_double_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) -> f64 {
+        self.call_double_method(ctx, obj, method, args)
+    }
+
+    fn call_nonvirtual_void_method(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        _class_name: &str,
+        method: &MethodDesc,
+        args: &[JValue],
+    ) {
+        self.call_void_method(ctx, obj, method, args);
+    }
+
+    fn is_instance_of(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _obj: JObjectRef,
+        _class_name: &str,
+    ) -> Option<bool> {
+        None
+    }
+
+    fn get_superclass(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _class_name: &str,
+    ) -> Option<JObjectRef> {
+        None
+    }
+
+    fn on_array_modified(&mut self, _ctx: &mut JniContext<'_>, _arr: JObjectRef) {}
+
+    fn on_buffer_transfer(&mut self, _ctx: &mut JniContext<'_>, _transfer: &BufferTransfer<'_>) {}
+
     /// 静态字段读取在 `setStaticField` / 专属 Hook / DEX `static_values` / 内置 `Build.*` 均未命中后的兜底回调。
     ///
     /// 返回 `Some(val)` 表示外部处理器（如 JS `onUnhandled`）提供了兜底值；返回 `None` 表示未处理。
@@ -583,7 +942,9 @@ fn jvalue_to_java_string(ctx: &JniContext<'_>, val: &JValue) -> String {
         JValue::Void => String::new(),
         JValue::Boolean(b) => b.to_string(),
         JValue::Byte(v) => v.to_string(),
-        JValue::Char(c) => char::from_u32(u32::from(c)).unwrap_or('\u{FFFD}').to_string(),
+        JValue::Char(c) => char::from_u32(u32::from(c))
+            .unwrap_or('\u{FFFD}')
+            .to_string(),
         JValue::Short(v) => v.to_string(),
         JValue::Int(v) => v.to_string(),
         JValue::Long(v) => v.to_string(),
@@ -600,10 +961,7 @@ fn jvalue_to_java_string(ctx: &JniContext<'_>, val: &JValue) -> String {
                 Some(JObject::Custom { class_name, .. }) if is_string_builder_class(class_name) => {
                     String::new()
                 }
-                Some(JObject::Custom {
-                    class_name,
-                    fields,
-                }) => match fields.get("value") {
+                Some(JObject::Custom { class_name, fields }) => match fields.get("value") {
                     Some(v) => jvalue_to_java_string(ctx, v),
                     None => format!("{class_name}@{:x}", r.0),
                 },
@@ -668,8 +1026,16 @@ fn android_base64_encode(input: &[u8], flags: i32) -> String {
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(alphabet[((triple >> 18) & 0x3F) as usize] as char);
         out.push(alphabet[((triple >> 12) & 0x3F) as usize] as char);
@@ -793,9 +1159,9 @@ pub fn default_call_object_method(
     let target = ctx.objects.get(obj).cloned();
     match (target, method.name.as_str()) {
         (Some(JObject::String(s)), "getBytes") => ctx.objects.add_byte_array(s.into_bytes()),
-        (Some(JObject::String(s)), "toCharArray") => {
-            ctx.objects.add_char_array(s.encode_utf16().collect::<Vec<u16>>())
-        }
+        (Some(JObject::String(s)), "toCharArray") => ctx
+            .objects
+            .add_char_array(s.encode_utf16().collect::<Vec<u16>>()),
         (Some(JObject::String(s)), "substring") => {
             let units: Vec<u16> = s.encode_utf16().collect();
             let start = args.first().and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
@@ -1168,7 +1534,7 @@ pub fn default_call_object_method(
             ctx.objects.add_local(JObject::ObjectArray(Vec::new()))
         }
         _ => {
-            tracing::warn!(target: "runidbg::jni", 
+            tracing::warn!(target: "runidbg::jni",
                 "[JNI] 未处理的 CallObjectMethod: {}.{}{}",
                 method.class_name, method.name, method.sig
             );
@@ -1233,9 +1599,7 @@ pub fn try_default_call_int_method(
             }
         }
         (Some(JObject::StringBuilder { units, .. }), "length") => Some(units.len() as i32),
-        (Some(JObject::StringBuilder { units, .. }), "capacity") => {
-            Some((units.len() + 16) as i32)
-        }
+        (Some(JObject::StringBuilder { units, .. }), "capacity") => Some((units.len() + 16) as i32),
         (Some(JObject::StringBuilder { units, .. }), "indexOf") => {
             let needle = args
                 .first()
@@ -1333,7 +1697,7 @@ pub fn default_call_int_method(
     if let Some(v) = try_default_call_int_method(ctx, obj, method, args) {
         return v;
     }
-    tracing::warn!(target: "runidbg::jni", 
+    tracing::warn!(target: "runidbg::jni",
         "[JNI] 未处理的 CallIntMethod: {}.{}{}",
         method.class_name, method.name, method.sig
     );
@@ -1432,7 +1796,7 @@ pub fn default_call_long_method(
     if let Some(v) = try_default_call_long_method(ctx, obj, method, args) {
         return v;
     }
-    tracing::warn!(target: "runidbg::jni", 
+    tracing::warn!(target: "runidbg::jni",
         "[JNI] 未处理的 CallLongMethod: {}.{}{}",
         method.class_name, method.name, method.sig
     );
@@ -1447,13 +1811,19 @@ pub fn try_default_call_static_long_method(
     _args: &[JValue],
 ) -> Option<i64> {
     match (class_name, method.name.as_str()) {
-        ("java/lang/System", "currentTimeMillis") => Some((jni_clock_realtime_ns() / 1_000_000) as i64),
+        ("java/lang/System", "currentTimeMillis") => {
+            Some((jni_clock_realtime_ns() / 1_000_000) as i64)
+        }
         ("java/lang/System", "nanoTime") => Some(jni_clock_mono_ns() as i64),
         ("android/os/Process", "getStartElapsedRealtime") => Some(120_000),
         ("android/os/Process", "getStartUptimeMillis") => Some(120_000),
         ("android/os/Process", "getElapsedCpuTime") => Some(500),
-        ("android/os/SystemClock", "uptimeMillis") => Some((jni_clock_uptime_ns() / 1_000_000) as i64),
-        ("android/os/SystemClock", "elapsedRealtime") => Some((jni_clock_uptime_ns() / 1_000_000) as i64),
+        ("android/os/SystemClock", "uptimeMillis") => {
+            Some((jni_clock_uptime_ns() / 1_000_000) as i64)
+        }
+        ("android/os/SystemClock", "elapsedRealtime") => {
+            Some((jni_clock_uptime_ns() / 1_000_000) as i64)
+        }
         ("android/os/SystemClock", "elapsedRealtimeNanos") => Some(jni_clock_uptime_ns() as i64),
         ("android/os/SystemClock", "currentThreadTimeMillis") => Some(100),
         _ => None,
@@ -1470,7 +1840,7 @@ pub fn default_call_static_long_method(
     if let Some(v) = try_default_call_static_long_method(ctx, class_name, method, args) {
         return v;
     }
-    tracing::warn!(target: "runidbg::jni", 
+    tracing::warn!(target: "runidbg::jni",
         "[JNI] 未处理的 CallStaticLongMethod: {}.{}{}",
         class_name, method.name, method.sig
     );
@@ -1591,9 +1961,7 @@ pub fn try_default_call_void_method(
             }
             true
         }
-        (Some(JObject::Custom { class_name, .. }), "<init>")
-            if class_name == "java/util/Date" =>
-        {
+        (Some(JObject::Custom { class_name, .. }), "<init>") if class_name == "java/util/Date" => {
             let ms = args
                 .first()
                 .and_then(|v| match *v {
@@ -1621,11 +1989,7 @@ pub fn try_default_call_void_method(
             if class_name == "java/util/Random" =>
         {
             if let Some(arr_ref) = args.first().and_then(|v| v.as_object()) {
-                let len = ctx
-                    .objects
-                    .get_bytes(arr_ref)
-                    .map(|b| b.len())
-                    .unwrap_or(0);
+                let len = ctx.objects.get_bytes(arr_ref).map(|b| b.len()).unwrap_or(0);
                 let mut filled = Vec::with_capacity(len);
                 for _ in 0..len {
                     filled.push((random_next_bits(ctx, obj, 8) & 0xFF) as u8);
@@ -1648,7 +2012,7 @@ pub fn default_call_void_method(
     args: &[JValue],
 ) {
     if !try_default_call_void_method(ctx, obj, method, args) {
-        tracing::warn!(target: "runidbg::jni", 
+        tracing::warn!(target: "runidbg::jni",
             "[JNI] 未处理的 CallVoidMethod: {}.{}{}",
             method.class_name, method.name, method.sig
         );
@@ -1698,7 +2062,11 @@ pub fn try_default_call_boolean_method(
                 .and_then(|v| v.as_object())
                 .unwrap_or(JObjectRef::NULL);
             let is_set = class_name.ends_with("Set");
-            if is_set && items.iter().any(|&it| jobject_keys_equal(ctx.objects, it, elem)) {
+            if is_set
+                && items
+                    .iter()
+                    .any(|&it| jobject_keys_equal(ctx.objects, it, elem))
+            {
                 return Some(false);
             }
             if let Some(JObject::List { items: vec, .. }) = ctx.objects.get_mut(obj) {
@@ -1712,7 +2080,11 @@ pub fn try_default_call_boolean_method(
                 .first()
                 .and_then(|v| v.as_object())
                 .unwrap_or(JObjectRef::NULL);
-            Some(items.iter().any(|&it| jobject_keys_equal(ctx.objects, it, elem)))
+            Some(
+                items
+                    .iter()
+                    .any(|&it| jobject_keys_equal(ctx.objects, it, elem)),
+            )
         }
         (Some(JObject::List { items, .. }), "remove") => {
             let elem = args
@@ -1769,7 +2141,7 @@ pub fn default_call_boolean_method(
     if let Some(v) = try_default_call_boolean_method(ctx, obj, method, args) {
         return v;
     }
-    tracing::warn!(target: "runidbg::jni", 
+    tracing::warn!(target: "runidbg::jni",
         "[JNI] 未处理的 CallBooleanMethod: {}.{}{}",
         method.class_name, method.name, method.sig
     );
@@ -1842,7 +2214,10 @@ pub fn default_call_static_object_method(
                 "java.vm.name" => Some("Dalvik".to_string()),
                 "file.separator" => Some("/".to_string()),
                 "line.separator" => Some("\n".to_string()),
-                "http.agent" => Some("Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Pro Build/AP2A.240805.005)".to_string()),
+                "http.agent" => Some(
+                    "Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Pro Build/AP2A.240805.005)"
+                        .to_string(),
+                ),
                 _ => def,
             };
             Some(match val {
@@ -1896,24 +2271,24 @@ pub fn default_call_static_object_method(
                 .unwrap_or_default();
             Some(ctx.objects.add_byte_array(android_base64_decode(&raw)))
         }
-        ("kotlin/collections/CollectionsKt", "emptyList") => Some(ctx.objects.add_local(
-            JObject::List {
+        ("kotlin/collections/CollectionsKt", "emptyList") => {
+            Some(ctx.objects.add_local(JObject::List {
                 class_name: "kotlin/collections/EmptyList".to_string(),
                 items: Vec::new(),
-            },
-        )),
-        ("kotlin/collections/CollectionsKt", "emptySet") => Some(ctx.objects.add_local(
-            JObject::List {
+            }))
+        }
+        ("kotlin/collections/CollectionsKt", "emptySet") => {
+            Some(ctx.objects.add_local(JObject::List {
                 class_name: "kotlin/collections/EmptySet".to_string(),
                 items: Vec::new(),
-            },
-        )),
-        ("kotlin/collections/CollectionsKt", "emptyMap") => Some(ctx.objects.add_local(
-            JObject::Map {
+            }))
+        }
+        ("kotlin/collections/CollectionsKt", "emptyMap") => {
+            Some(ctx.objects.add_local(JObject::Map {
                 class_name: "kotlin/collections/EmptyMap".to_string(),
                 entries: Vec::new(),
-            },
-        )),
+            }))
+        }
         ("kotlin/collections/CollectionsKt", "listOf" | "mutableListOf") => {
             let items = match args.first().and_then(|v| v.as_object()) {
                 Some(r) => match ctx.objects.get(r) {
@@ -2116,7 +2491,11 @@ pub fn try_default_new_object(
             let offset = args.get(1).and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
             let count = args.get(2).and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
             let end = offset.saturating_add(count).min(bytes.len());
-            let slice = if offset <= end { &bytes[offset..end] } else { &[] };
+            let slice = if offset <= end {
+                &bytes[offset..end]
+            } else {
+                &[]
+            };
             return Some(
                 ctx.objects
                     .add_string(String::from_utf8_lossy(slice).into_owned()),
@@ -2159,7 +2538,11 @@ pub fn try_default_new_object(
             let offset = args.get(1).and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
             let count = args.get(2).and_then(|v| v.as_int()).unwrap_or(0).max(0) as usize;
             let end = offset.saturating_add(count).min(chars.len());
-            let slice = if offset <= end { &chars[offset..end] } else { &[] };
+            let slice = if offset <= end {
+                &chars[offset..end]
+            } else {
+                &[]
+            };
             return Some(ctx.objects.add_string(String::from_utf16_lossy(slice)));
         }
         if method.sig.starts_with("([C") {
