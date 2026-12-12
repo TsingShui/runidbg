@@ -94,7 +94,11 @@ pub fn build_linux_sysinfo(vfs: &mut VirtualFs) -> [u8; 112] {
     let mut buf = [0u8; 112];
     let uptime_sec: i64 = vfs.uptime_secs_recorded();
     let loads: [u64; 3] = [98_304, 81_920, 65_536]; // ~1.50, 1.25, 1.00 (SI_LOAD_SHIFT = 16)
-    let totalram: u64 = vfs.device_profile().ram_total_kb.saturating_mul(1024).max(4 * 1024 * 1024 * 1024);
+    let totalram: u64 = vfs
+        .device_profile()
+        .ram_total_kb
+        .saturating_mul(1024)
+        .max(4 * 1024 * 1024 * 1024);
     let freeram: u64 = totalram / 3;
     let sharedram: u64 = 64 * 1024 * 1024;
     let bufferram: u64 = 128 * 1024 * 1024;
@@ -140,10 +144,7 @@ fn linux_prot_to_uc(prot: u64) -> Prot {
 ///
 /// 通过泛型闭包 `get_state` 从 Unicorn UserData (`D`) 中取出
 /// `(&mut MemoryManager, &mut VirtualFs, &mut ThreadManager)`，实现与宿主状态的完全解耦。
-pub fn attach_syscall_hook<'a, D, F>(
-    uc: &mut Unicorn<'a, D>,
-    get_state: F,
-) -> EmuResult<UcHookId>
+pub fn attach_syscall_hook<'a, D, F>(uc: &mut Unicorn<'a, D>, get_state: F) -> EmuResult<UcHookId>
 where
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager) + 'a,
 {
@@ -217,12 +218,7 @@ where
 }
 
 /// 核心 Syscall 分发逻辑（供 Unicorn `SVC #0` Hook 与非 Unicorn 外部陷阱循环共用）
-pub fn dispatch_syscall<B, D, F>(
-    uc: &mut B,
-    nr: u64,
-    args: [u64; 6],
-    get_state: &mut F,
-) -> i64
+pub fn dispatch_syscall<B, D, F>(uc: &mut B, nr: u64, args: [u64; 6], get_state: &mut F) -> i64
 where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager),
@@ -520,11 +516,7 @@ where
             }
             0
         }
-        SYS_MADVISE
-        | SYS_RT_SIGACTION
-        | SYS_RT_SIGPROCMASK
-        | SYS_PRCTL
-        | SYS_PRLIMIT64 => 0,
+        SYS_MADVISE | SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_PRCTL | SYS_PRLIMIT64 => 0,
         SYS_IOCTL => {
             let fd = args[0] as i32;
             let req = args[1];
@@ -582,7 +574,8 @@ where
                     if argp != 0 {
                         let mut hdr = [0u8; 16];
                         if uc.mem_read(argp, &mut hdr).is_ok() {
-                            let cap = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]).max(0) as usize;
+                            let cap = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]).max(0)
+                                as usize;
                             let buf_ptr = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
                             let nic = get_state(uc.get_data_mut()).1.net.config.nic.clone();
                             // struct ifreq on AArch64 = 40 bytes (16B name + 24B union)
@@ -802,7 +795,17 @@ where
                 Ok(peer) => {
                     if addr_ptr != 0 {
                         let bytes = serialize_sockaddr(peer);
-                        let _ = uc.mem_write(addr_ptr, &bytes);
+                        let cap = if addrlen_ptr != 0 {
+                            let mut lb = [0u8; 4];
+                            if uc.mem_read(addrlen_ptr, &mut lb).is_ok() {
+                                (u32::from_le_bytes(lb) as usize).min(bytes.len())
+                            } else {
+                                bytes.len()
+                            }
+                        } else {
+                            bytes.len()
+                        };
+                        let _ = uc.mem_write(addr_ptr, &bytes[..cap]);
                         if addrlen_ptr != 0 {
                             let _ = uc.mem_write(addrlen_ptr, &(bytes.len() as u32).to_le_bytes());
                         }
@@ -842,7 +845,17 @@ where
             };
             let bytes = serialize_sockaddr(addr);
             if addr_ptr != 0 {
-                let _ = uc.mem_write(addr_ptr, &bytes);
+                let cap = if addrlen_ptr != 0 {
+                    let mut lb = [0u8; 4];
+                    if uc.mem_read(addrlen_ptr, &mut lb).is_ok() {
+                        (u32::from_le_bytes(lb) as usize).min(bytes.len())
+                    } else {
+                        bytes.len()
+                    }
+                } else {
+                    bytes.len()
+                };
+                let _ = uc.mem_write(addr_ptr, &bytes[..cap]);
             }
             if addrlen_ptr != 0 {
                 let _ = uc.mem_write(addrlen_ptr, &(bytes.len() as u32).to_le_bytes());
@@ -885,7 +898,17 @@ where
                     if let Some(peer_addr) = peer {
                         if src_ptr != 0 {
                             let bytes = serialize_sockaddr(peer_addr);
-                            let _ = uc.mem_write(src_ptr, &bytes);
+                            let cap = if srclen_ptr != 0 {
+                                let mut lb = [0u8; 4];
+                                if uc.mem_read(srclen_ptr, &mut lb).is_ok() {
+                                    (u32::from_le_bytes(lb) as usize).min(bytes.len())
+                                } else {
+                                    bytes.len()
+                                }
+                            } else {
+                                bytes.len()
+                            };
+                            let _ = uc.mem_write(src_ptr, &bytes[..cap]);
                             if srclen_ptr != 0 {
                                 let _ =
                                     uc.mem_write(srclen_ptr, &(bytes.len() as u32).to_le_bytes());
@@ -897,18 +920,49 @@ where
                 Err(e) => e,
             }
         }
-        SYS_SETSOCKOPT => 0,
+        SYS_SETSOCKOPT => {
+            let fd = args[0] as i32;
+            let level = args[1] as i32;
+            let optname = args[2] as i32;
+            let optval_ptr = args[3];
+            let optlen = args[4] as usize;
+            let val = if optval_ptr != 0 && optlen >= 4 {
+                let mut buf = [0u8; 4];
+                if uc.mem_read(optval_ptr, &mut buf).is_ok() {
+                    i32::from_le_bytes(buf)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            get_state(uc.get_data_mut())
+                .1
+                .net
+                .setsockopt(fd, level, optname, val)
+        }
         SYS_GETSOCKOPT => {
-            // SO_ERROR 等默认返回 0（无错误）
+            let fd = args[0] as i32;
+            let level = args[1] as i32;
+            let optname = args[2] as i32;
             let optval_ptr = args[3];
             let optlen_ptr = args[4];
-            if optval_ptr != 0 {
-                let _ = uc.mem_write(optval_ptr, &0i32.to_le_bytes());
+            match get_state(uc.get_data_mut())
+                .1
+                .net
+                .getsockopt(fd, level, optname)
+            {
+                Ok(val) => {
+                    if optval_ptr != 0 {
+                        let _ = uc.mem_write(optval_ptr, &val.to_le_bytes());
+                    }
+                    if optlen_ptr != 0 {
+                        let _ = uc.mem_write(optlen_ptr, &4u32.to_le_bytes());
+                    }
+                    0
+                }
+                Err(e) => e,
             }
-            if optlen_ptr != 0 {
-                let _ = uc.mem_write(optlen_ptr, &4u32.to_le_bytes());
-            }
-            0
         }
         SYS_SHUTDOWN => {
             let fd = args[0] as i32;

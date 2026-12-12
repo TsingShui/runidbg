@@ -243,6 +243,8 @@ pub enum HleBuiltin {
     Htonl,
     Getifaddrs,
     Freeifaddrs,
+    Fcntl,
+    Ioctl,
     // C stdio (FILE*) 完整 HLE（直连 VirtualFs FD 表）
     Fopen,
     Fdopen,
@@ -561,6 +563,8 @@ impl HleBuiltin {
             "htonl" | "ntohl" => Some(Self::Htonl),
             "getifaddrs" => Some(Self::Getifaddrs),
             "freeifaddrs" => Some(Self::Freeifaddrs),
+            "fcntl" => Some(Self::Fcntl),
+            "ioctl" => Some(Self::Ioctl),
             "fopen" | "fopen64" => Some(Self::Fopen),
             "fdopen" => Some(Self::Fdopen),
             "freopen" | "freopen64" => Some(Self::Freopen),
@@ -604,8 +608,6 @@ impl HleBuiltin {
             "__system_property_read" => Some(Self::SystemPropertyRead),
             "__system_property_read_callback" => Some(Self::SystemPropertyReadCallback),
             "flock"
-            | "fcntl"
-            | "ioctl"
             | "madvise"
             | "newlocale"
             | "uselocale"

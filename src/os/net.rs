@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+    UdpSocket,
+};
 use std::time::{Duration, Instant};
 
 /// Linux ARM64 网络/FD 相关错误码（负值）
@@ -195,6 +198,10 @@ pub enum NetFd {
         is_read_end: bool,
         nonblocking: bool,
     },
+    External {
+        remote_fd: i32,
+        nonblocking: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -218,6 +225,10 @@ pub(crate) enum NetVirtualFdTape {
         is_read_end: bool,
         nonblocking: bool,
     },
+    External {
+        remote_fd: i32,
+        nonblocking: bool,
+    },
 }
 
 /// 网络子系统可序列化状态（持久化虚拟网卡配置与内存态 Epoll/EventFd/Pipe，不含宿主机真实 Socket）
@@ -239,6 +250,23 @@ struct PipeChannel {
 /// 可选发包/收包拦截回调（参数: fd, peer, data -> 返回 `Some(new_data)` 替换内容，`None` 保持原样）
 pub type PacketInterceptor = Box<dyn FnMut(i32, &str, &[u8]) -> Option<Vec<u8>>>;
 
+pub trait NetDelegate {
+    fn resolve_host(&mut self, host: &str) -> Result<Vec<IpAddr>, i64>;
+    fn socket(&mut self, domain: i32, sock_type: i32, protocol: i32) -> Result<i32, i64>;
+    fn connect(&mut self, remote_fd: i32, addr: SocketAddr) -> i64;
+    fn bind(&mut self, remote_fd: i32, addr: SocketAddr) -> i64;
+    fn send(&mut self, remote_fd: i32, data: &[u8], dest: Option<SocketAddr>) -> i64;
+    fn recv(&mut self, remote_fd: i32, max_len: usize) -> Result<(Vec<u8>, Option<SocketAddr>), i64>;
+    fn shutdown(&mut self, remote_fd: i32, how: i32) -> i64;
+    fn close(&mut self, remote_fd: i32) -> i64;
+    fn poll_ready(&mut self, remote_fd: i32, want_events: u32) -> u32;
+    fn set_nonblocking(&mut self, remote_fd: i32, nonblocking: bool) -> i64;
+    fn local_addr(&mut self, remote_fd: i32) -> Option<SocketAddr>;
+    fn peer_addr(&mut self, remote_fd: i32) -> Option<SocketAddr>;
+    fn setsockopt(&mut self, remote_fd: i32, level: i32, optname: i32, val: i32) -> i64;
+    fn getsockopt(&mut self, remote_fd: i32, level: i32, optname: i32) -> Result<i32, i64>;
+}
+
 /// 宿主机 Socket 透传 + Epoll/EventFD/Pipe + 虚拟网卡管理器
 pub struct NetManager {
     pub config: NetConfig,
@@ -248,6 +276,7 @@ pub struct NetManager {
     packets: Vec<PacketRecord>,
     on_send: Option<PacketInterceptor>,
     on_recv: Option<PacketInterceptor>,
+    delegate: Option<Box<dyn NetDelegate>>,
 }
 
 impl Default for NetManager {
@@ -266,7 +295,12 @@ impl NetManager {
             packets: Vec::new(),
             on_send: None,
             on_recv: None,
+            delegate: None,
         }
+    }
+
+    pub fn set_delegate(&mut self, delegate: Option<Box<dyn NetDelegate>>) {
+        self.delegate = delegate;
     }
 
     pub fn set_on_send(&mut self, cb: Option<PacketInterceptor>) {
@@ -334,6 +368,18 @@ impl NetManager {
                         },
                     ));
                 }
+                NetFd::External {
+                    remote_fd,
+                    nonblocking,
+                } => {
+                    virtual_fds.push((
+                        fd,
+                        NetVirtualFdTape::External {
+                            remote_fd: *remote_fd,
+                            nonblocking: *nonblocking,
+                        },
+                    ));
+                }
                 // 宿主机真实 Socket 句柄不可跨进程/跨时间线持久化
                 NetFd::UnboundSocket { .. }
                 | NetFd::TcpStream { .. }
@@ -389,6 +435,13 @@ impl NetManager {
                 } => NetFd::Pipe {
                     pipe_id,
                     is_read_end,
+                    nonblocking,
+                },
+                NetVirtualFdTape::External {
+                    remote_fd,
+                    nonblocking,
+                } => NetFd::External {
+                    remote_fd,
                     nonblocking,
                 },
             };
@@ -452,13 +505,37 @@ impl NetManager {
         if sock_type != SOCK_STREAM && sock_type != SOCK_DGRAM {
             return EINVAL;
         }
+        if (domain == AF_INET || domain == AF_INET6) && self.delegate.is_some() {
+            let res = self
+                .delegate
+                .as_mut()
+                .unwrap()
+                .socket(domain, raw_type, protocol);
+            return match res {
+                Ok(remote_fd) => {
+                    self.fds.insert(
+                        fd,
+                        NetFd::External {
+                            remote_fd,
+                            nonblocking,
+                        },
+                    );
+                    fd as i64
+                }
+                Err(e) => e,
+            };
+        }
         if !self.config.enabled {
             let fam = match domain {
                 AF_INET => "AF_INET",
                 AF_INET6 => "AF_INET6",
                 _ => "AF_UNIX",
             };
-            let ty = if sock_type == SOCK_STREAM { "SOCK_STREAM" } else { "SOCK_DGRAM" };
+            let ty = if sock_type == SOCK_STREAM {
+                "SOCK_STREAM"
+            } else {
+                "SOCK_DGRAM"
+            };
             tracing::warn!(
                 target: "runidbg::net",
                 fd,
@@ -534,22 +611,29 @@ impl NetManager {
         let Some(entry) = self.fds.remove(&fd) else {
             return false;
         };
-        if let NetFd::Pipe {
-            pipe_id,
-            is_read_end,
-            ..
-        } = entry
-        {
-            if let Some(ch) = self.pipes.get_mut(&pipe_id) {
-                if is_read_end {
-                    ch.read_closed = true;
-                } else {
-                    ch.write_closed = true;
-                }
-                if ch.read_closed && ch.write_closed {
-                    self.pipes.remove(&pipe_id);
+        match entry {
+            NetFd::Pipe {
+                pipe_id,
+                is_read_end,
+                ..
+            } => {
+                if let Some(ch) = self.pipes.get_mut(&pipe_id) {
+                    if is_read_end {
+                        ch.read_closed = true;
+                    } else {
+                        ch.write_closed = true;
+                    }
+                    if ch.read_closed && ch.write_closed {
+                        self.pipes.remove(&pipe_id);
+                    }
                 }
             }
+            NetFd::External { remote_fd, .. } => {
+                if let Some(ref mut del) = self.delegate {
+                    let _ = del.close(remote_fd);
+                }
+            }
+            _ => {}
         }
         true
     }
@@ -592,6 +676,18 @@ impl NetManager {
                 0
             }
             NetFd::Epoll { .. } => 0,
+            NetFd::External {
+                remote_fd,
+                nonblocking,
+            } => {
+                *nonblocking = nb;
+                let rfd = *remote_fd;
+                if let Some(ref mut del) = self.delegate {
+                    del.set_nonblocking(rfd, nb)
+                } else {
+                    0
+                }
+            }
         }
     }
 
@@ -602,12 +698,20 @@ impl NetManager {
             | Some(NetFd::TcpListener { nonblocking, .. })
             | Some(NetFd::UdpSocket { nonblocking, .. })
             | Some(NetFd::EventFd { nonblocking, .. })
-            | Some(NetFd::Pipe { nonblocking, .. }) => *nonblocking,
+            | Some(NetFd::Pipe { nonblocking, .. })
+            | Some(NetFd::External { nonblocking, .. }) => *nonblocking,
             _ => false,
         }
     }
 
     pub fn bind(&mut self, fd: i32, addr: SocketAddr) -> i64 {
+        if let Some(NetFd::External { remote_fd, .. }) = self.fds.get(&fd) {
+            let rfd = *remote_fd;
+            return self
+                .delegate
+                .as_mut()
+                .map_or(EACCES, |del| del.bind(rfd, addr));
+        }
         if !self.config.enabled {
             tracing::warn!(
                 target: "runidbg::net",
@@ -651,6 +755,9 @@ impl NetManager {
     }
 
     pub fn listen(&mut self, fd: i32) -> i64 {
+        if matches!(self.fds.get(&fd), Some(NetFd::External { .. })) {
+            return 0;
+        }
         if !self.config.enabled {
             tracing::warn!(
                 target: "runidbg::net",
@@ -711,6 +818,13 @@ impl NetManager {
     }
 
     pub fn connect(&mut self, fd: i32, addr: SocketAddr) -> i64 {
+        if let Some(NetFd::External { remote_fd, .. }) = self.fds.get(&fd) {
+            let rfd = *remote_fd;
+            return self
+                .delegate
+                .as_mut()
+                .map_or(EACCES, |del| del.connect(rfd, addr));
+        }
         if !self.is_target_allowed(&addr) {
             tracing::warn!(
                 target: "runidbg::net",
@@ -784,30 +898,57 @@ impl NetManager {
     }
 
     pub fn send(&mut self, fd: i32, data: &[u8], dest: Option<SocketAddr>) -> i64 {
-        if let Some(d) = dest {
-            if !self.is_target_allowed(&d) {
-                tracing::warn!(
-                    target: "runidbg::net",
-                    fd,
-                    dest = %d,
-                    len = data.len(),
-                    enabled = self.config.enabled,
-                    "已拦截 sendto({d}, {} bytes) -> -EACCES（网络关闭或目标不在 allowHosts 白名单内）",
-                    data.len()
-                );
-                return EACCES;
+        let external_fd = match self.fds.get(&fd) {
+            Some(NetFd::External { remote_fd, .. }) => Some(*remote_fd),
+            _ => None,
+        };
+        if external_fd.is_none() {
+            if let Some(d) = dest {
+                if !self.is_target_allowed(&d) {
+                    tracing::warn!(
+                        target: "runidbg::net",
+                        fd,
+                        dest = %d,
+                        len = data.len(),
+                        enabled = self.config.enabled,
+                        "已拦截 sendto({d}, {} bytes) -> -EACCES（网络关闭或目标不在 allowHosts 白名单内）",
+                        data.len()
+                    );
+                    return EACCES;
+                }
             }
         }
-        let peer_str = dest
-            .map(|a| a.to_string())
-            .or_else(|| self.peer_addr(fd).map(|a| a.to_string()))
-            .unwrap_or_else(|| "unknown".to_string());
+        let need_peer = self.on_send.is_some() || self.config.capture_packets;
+        let peer_str = if need_peer {
+            dest.map(|a| a.to_string())
+                .or_else(|| self.peer_addr(fd).map(|a| a.to_string()))
+                .unwrap_or_else(|| "unknown".to_string())
+        } else {
+            String::new()
+        };
 
         let payload_owned: Vec<u8> = if let Some(ref mut cb) = self.on_send {
             cb(fd, &peer_str, data).unwrap_or_else(|| data.to_vec())
         } else {
             data.to_vec()
         };
+
+        if let Some(rfd) = external_fd {
+            let res = self
+                .delegate
+                .as_mut()
+                .map_or(EACCES, |del| del.send(rfd, &payload_owned, dest));
+            if res > 0 && self.config.capture_packets {
+                let n = (res as usize).min(payload_owned.len());
+                self.packets.push(PacketRecord {
+                    fd,
+                    dir: "send",
+                    peer: peer_str,
+                    data: payload_owned[..n].to_vec(),
+                });
+            }
+            return res;
+        }
 
         let res = match self.fds.get_mut(&fd) {
             Some(NetFd::TcpStream { stream, .. }) => match stream.write(&payload_owned) {
@@ -907,6 +1048,38 @@ impl NetManager {
     }
 
     pub fn recv(&mut self, fd: i32, max_len: usize) -> Result<(Vec<u8>, Option<SocketAddr>), i64> {
+        if let Some(NetFd::External { remote_fd, .. }) = self.fds.get(&fd) {
+            let rfd = *remote_fd;
+            let (mut buf, peer) = self
+                .delegate
+                .as_mut()
+                .ok_or(ENOTSOCK)?
+                .recv(rfd, max_len.min(1024 * 1024))?;
+            if !buf.is_empty() {
+                if self.on_recv.is_some() || self.config.capture_packets {
+                    let peer_str = peer
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "local".to_string());
+                    if let Some(ref mut cb) = self.on_recv {
+                        if let Some(replaced) = cb(fd, &peer_str, &buf) {
+                            buf = replaced;
+                            if buf.len() > max_len {
+                                buf.truncate(max_len);
+                            }
+                        }
+                    }
+                    if self.config.capture_packets {
+                        self.packets.push(PacketRecord {
+                            fd,
+                            dir: "recv",
+                            peer: peer_str,
+                            data: buf.clone(),
+                        });
+                    }
+                }
+            }
+            return Ok((buf, peer));
+        }
         let mut buf = vec![0u8; max_len.min(1024 * 1024)];
         let (n, peer) = match self.fds.get_mut(&fd) {
             Some(NetFd::TcpStream { stream, peer, .. }) => match stream.read(&mut buf) {
@@ -985,6 +1158,13 @@ impl NetManager {
     }
 
     pub fn shutdown(&mut self, fd: i32, how: i32) -> i64 {
+        if let Some(NetFd::External { remote_fd, .. }) = self.fds.get(&fd) {
+            let rfd = *remote_fd;
+            return self
+                .delegate
+                .as_mut()
+                .map_or(0, |del| del.shutdown(rfd, how));
+        }
         let Some(NetFd::TcpStream { stream, .. }) = self.fds.get(&fd) else {
             return 0;
         };
@@ -999,8 +1179,43 @@ impl NetManager {
         }
     }
 
-    pub fn local_addr(&self, fd: i32) -> Option<SocketAddr> {
+    pub fn setsockopt(&mut self, fd: i32, level: i32, optname: i32, val: i32) -> i64 {
+        if let Some(NetFd::External { remote_fd, .. }) = self.fds.get(&fd) {
+            let rfd = *remote_fd;
+            return self
+                .delegate
+                .as_mut()
+                .map_or(0, |del| del.setsockopt(rfd, level, optname, val));
+        }
+        if self.fds.contains_key(&fd) {
+            0
+        } else {
+            ENOTSOCK
+        }
+    }
+
+    pub fn getsockopt(&mut self, fd: i32, level: i32, optname: i32) -> Result<i32, i64> {
+        if let Some(NetFd::External { remote_fd, .. }) = self.fds.get(&fd) {
+            let rfd = *remote_fd;
+            return self
+                .delegate
+                .as_mut()
+                .ok_or(ENOTSOCK)?
+                .getsockopt(rfd, level, optname);
+        }
+        if self.fds.contains_key(&fd) {
+            Ok(0)
+        } else {
+            Err(ENOTSOCK)
+        }
+    }
+
+    pub fn local_addr(&mut self, fd: i32) -> Option<SocketAddr> {
         match self.fds.get(&fd) {
+            Some(NetFd::External { remote_fd, .. }) => {
+                let rfd = *remote_fd;
+                self.delegate.as_mut().and_then(|d| d.local_addr(rfd))
+            }
             Some(NetFd::TcpStream { stream, .. }) => stream.local_addr().ok(),
             Some(NetFd::TcpListener { listener, .. }) => listener.local_addr().ok(),
             Some(NetFd::UdpSocket { socket, .. }) => socket.local_addr().ok(),
@@ -1009,8 +1224,12 @@ impl NetManager {
         }
     }
 
-    pub fn peer_addr(&self, fd: i32) -> Option<SocketAddr> {
+    pub fn peer_addr(&mut self, fd: i32) -> Option<SocketAddr> {
         match self.fds.get(&fd) {
+            Some(NetFd::External { remote_fd, .. }) => {
+                let rfd = *remote_fd;
+                self.delegate.as_mut().and_then(|d| d.peer_addr(rfd))
+            }
             Some(NetFd::TcpStream { stream, peer, .. }) => stream.peer_addr().ok().or(*peer),
             Some(NetFd::UdpSocket {
                 socket,
@@ -1039,8 +1258,15 @@ impl NetManager {
     }
 
     /// 检查单个 FD 当前可读/可写就绪事件
-    pub fn probe_fd_readiness(&self, fd: i32, want_events: u32) -> u32 {
+    pub fn probe_fd_readiness(&mut self, fd: i32, want_events: u32) -> u32 {
         let mut ready = 0u32;
+        if let Some(NetFd::External { remote_fd, .. }) = self.fds.get(&fd) {
+            let rfd = *remote_fd;
+            return self
+                .delegate
+                .as_mut()
+                .map_or(0, |del| del.poll_ready(rfd, want_events));
+        }
         match self.fds.get(&fd) {
             Some(NetFd::EventFd { counter, .. }) => {
                 if (want_events & POLLIN) != 0 && *counter > 0 {
@@ -1124,7 +1350,12 @@ impl NetManager {
     }
 
     /// 执行 `epoll_pwait`（带超时轮询，返回 `(events, user_data)` 列表）
-    pub fn epoll_wait(&self, epfd: i32, max_events: usize, timeout_ms: i32) -> Result<Vec<(u32, u64)>, i64> {
+    pub fn epoll_wait(
+        &mut self,
+        epfd: i32,
+        max_events: usize,
+        timeout_ms: i32,
+    ) -> Result<Vec<(u32, u64)>, i64> {
         let Some(NetFd::Epoll { interests }) = self.fds.get(&epfd) else {
             return Err(EINVAL);
         };
@@ -1132,6 +1363,10 @@ impl NetManager {
             .iter()
             .map(|(&fd, &(ev, data))| (fd, ev, data))
             .collect();
+        let all_external = !list.is_empty()
+            && list
+                .iter()
+                .all(|&(fd, _, _)| matches!(self.fds.get(&fd), Some(NetFd::External { .. })));
 
         let deadline = if timeout_ms < 0 {
             Some(Instant::now() + Duration::from_secs(5))
@@ -1150,7 +1385,7 @@ impl NetManager {
                     }
                 }
             }
-            if !ready.is_empty() || timeout_ms == 0 {
+            if !ready.is_empty() || timeout_ms == 0 || all_external {
                 return Ok(ready);
             }
             if let Some(dl) = deadline {
@@ -1163,7 +1398,11 @@ impl NetManager {
     }
 
     /// 执行 `ppoll` / `poll`（返回就绪 FD 数量及对应的 `revents`）
-    pub fn poll_fds(&self, fds: &[(i32, u16)], timeout_ms: i32) -> Vec<u16> {
+    pub fn poll_fds(&mut self, fds: &[(i32, u16)], timeout_ms: i32) -> Vec<u16> {
+        let all_external = !fds.is_empty()
+            && fds
+                .iter()
+                .all(|&(fd, _)| matches!(self.fds.get(&fd), Some(NetFd::External { .. })));
         let deadline = if timeout_ms < 0 {
             Some(Instant::now() + Duration::from_secs(5))
         } else {
@@ -1180,7 +1419,7 @@ impl NetManager {
                     count += 1;
                 }
             }
-            if count > 0 || timeout_ms == 0 {
+            if count > 0 || timeout_ms == 0 || all_external {
                 return revents;
             }
             if let Some(dl) = deadline {
@@ -1193,7 +1432,12 @@ impl NetManager {
     }
 
     /// DNS 解析（受 `NetConfig` 白名单保护）
-    pub fn resolve_host(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, i64> {
+    pub fn resolve_host(&mut self, host: &str, port: u16) -> Result<Vec<SocketAddr>, i64> {
+        if let Some(ref mut del) = self.delegate {
+            return del
+                .resolve_host(host)
+                .map(|ips| ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
+        }
         if !self.is_host_allowed(host) {
             tracing::warn!(
                 target: "runidbg::net",

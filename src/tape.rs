@@ -3522,6 +3522,14 @@ fn encode_net_state(w: &mut BinWriter<'_>, n: &NetTapeState) -> EmuResult<()> {
                 w.bool(*is_read_end);
                 w.bool(*nonblocking);
             }
+            NetVirtualFdTape::External {
+                remote_fd,
+                nonblocking,
+            } => {
+                w.u8(3);
+                w.i32(*remote_fd);
+                w.bool(*nonblocking);
+            }
         }
     }
     w.len_u32(n.pipes.len())?;
@@ -3570,6 +3578,10 @@ fn decode_net_state(r: &mut BinReader<'_>) -> EmuResult<NetTapeState> {
             2 => NetVirtualFdTape::Pipe {
                 pipe_id: r.usize_from_u64()?,
                 is_read_end: r.bool()?,
+                nonblocking: r.bool()?,
+            },
+            3 => NetVirtualFdTape::External {
+                remote_fd: r.i32()?,
                 nonblocking: r.bool()?,
             },
             other => {

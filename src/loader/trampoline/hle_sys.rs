@@ -954,96 +954,96 @@ where
             0
         }
         HleBuiltin::Socket => {
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            let fd = vfs.alloc_raw_fd();
-            let r = vfs.net.create_socket(fd, x0 as i32, x1 as i32, x2 as i32);
-            if r < 0 {
-                (-1i64) as u64
-            } else {
-                r as u64
-            }
+            let (errno_addr, r) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                let fd = vfs.alloc_raw_fd();
+                let r = vfs.net.create_socket(fd, x0 as i32, x1 as i32, x2 as i32);
+                (table.errno_addr, r)
+            };
+            c_errno_ret(uc, errno_addr, r)
         }
         HleBuiltin::Bind => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
             let mut sa = vec![0u8; (x2 as usize).min(128)];
-            if uc.mem_read(x1, &mut sa).is_err() {
-                (-1i64) as u64
+            if x1 == 0 || uc.mem_read(x1, &mut sa).is_err() {
+                c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
             } else if let Some(addr) = crate::os::net::parse_sockaddr(&sa) {
                 let r = get_state(uc.get_data_mut()).2.net.bind(x0 as i32, addr);
-                if r < 0 {
-                    (-1i64) as u64
-                } else {
-                    r as u64
-                }
+                c_errno_ret(uc, errno_addr, r)
             } else {
-                (-1i64) as u64
+                c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
             }
         }
         HleBuiltin::Listen => {
-            let r = get_state(uc.get_data_mut()).2.net.listen(x0 as i32);
-            if r < 0 {
-                (-1i64) as u64
-            } else {
-                r as u64
-            }
+            let (errno_addr, r) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.net.listen(x0 as i32))
+            };
+            c_errno_ret(uc, errno_addr, r)
         }
         HleBuiltin::Accept => {
-            let (new_fd, res) = {
-                let (_, _, vfs) = get_state(uc.get_data_mut());
+            let (errno_addr, new_fd, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
                 let nfd = vfs.alloc_raw_fd();
                 let r = vfs.net.accept(x0 as i32, nfd, x3 as i32);
-                (nfd, r)
+                (table.errno_addr, nfd, r)
             };
             match res {
                 Ok(peer) => {
                     if x1 != 0 {
                         let bytes = crate::os::net::serialize_sockaddr(peer);
-                        let _ = uc.mem_write(x1, &bytes);
+                        let cap = if x2 != 0 {
+                            let mut lb = [0u8; 4];
+                            if uc.mem_read(x2, &mut lb).is_ok() {
+                                (u32::from_le_bytes(lb) as usize).min(bytes.len())
+                            } else {
+                                bytes.len()
+                            }
+                        } else {
+                            bytes.len()
+                        };
+                        let _ = uc.mem_write(x1, &bytes[..cap]);
                         if x2 != 0 {
                             let _ = uc.mem_write(x2, &(bytes.len() as u32).to_le_bytes());
                         }
                     }
                     new_fd as u64
                 }
-                Err(_) => (-1i64) as u64,
+                Err(e) => c_errno_ret(uc, errno_addr, e),
             }
         }
         HleBuiltin::Connect => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
             let mut sa = vec![0u8; (x2 as usize).min(128)];
-            if uc.mem_read(x1, &mut sa).is_err() {
-                (-1i64) as u64
+            if x1 == 0 || uc.mem_read(x1, &mut sa).is_err() {
+                c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
             } else if let Some(addr) = crate::os::net::parse_sockaddr(&sa) {
                 let r = get_state(uc.get_data_mut()).2.net.connect(x0 as i32, addr);
-                if r < 0 {
-                    (-1i64) as u64
-                } else {
-                    r as u64
-                }
+                c_errno_ret(uc, errno_addr, r)
             } else {
-                (-1i64) as u64
+                c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
             }
         }
         HleBuiltin::Send => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
             let len = (x2 as usize).min(1024 * 1024);
             let mut data = vec![0u8; len];
-            if len > 0 && uc.mem_read(x1, &mut data).is_err() {
-                (-1i64) as u64
+            if len > 0 && (x1 == 0 || uc.mem_read(x1, &mut data).is_err()) {
+                c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
             } else {
                 let r = get_state(uc.get_data_mut())
                     .2
                     .net
                     .send(x0 as i32, &data, None);
-                if r < 0 {
-                    (-1i64) as u64
-                } else {
-                    r as u64
-                }
+                c_errno_ret(uc, errno_addr, r)
             }
         }
         HleBuiltin::Sendto => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
             let len = (x2 as usize).min(1024 * 1024);
             let mut data = vec![0u8; len];
-            if len > 0 && uc.mem_read(x1, &mut data).is_err() {
-                (-1i64) as u64
+            if len > 0 && (x1 == 0 || uc.mem_read(x1, &mut data).is_err()) {
+                c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
             } else {
                 let dest = if x4 != 0 && x5 >= 8 {
                     let mut sa = vec![0u8; (x5 as usize).min(128)];
@@ -1059,88 +1059,146 @@ where
                     .2
                     .net
                     .send(x0 as i32, &data, dest);
-                if r < 0 {
-                    (-1i64) as u64
-                } else {
-                    r as u64
-                }
+                c_errno_ret(uc, errno_addr, r)
             }
         }
         HleBuiltin::Recv => {
             let len = (x2 as usize).min(1024 * 1024);
-            match get_state(uc.get_data_mut()).2.net.recv(x0 as i32, len) {
+            let (errno_addr, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.net.recv(x0 as i32, len))
+            };
+            match res {
                 Ok((data, _)) => {
-                    if !data.is_empty() && uc.mem_write(x1, &data).is_err() {
-                        (-1i64) as u64
+                    if !data.is_empty() && (x1 == 0 || uc.mem_write(x1, &data).is_err()) {
+                        c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
                     } else {
                         data.len() as u64
                     }
                 }
-                Err(_) => (-1i64) as u64,
+                Err(e) => c_errno_ret(uc, errno_addr, e),
             }
         }
         HleBuiltin::Recvfrom => {
             let len = (x2 as usize).min(1024 * 1024);
-            match get_state(uc.get_data_mut()).2.net.recv(x0 as i32, len) {
+            let (errno_addr, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.net.recv(x0 as i32, len))
+            };
+            match res {
                 Ok((data, peer)) => {
-                    if !data.is_empty() && uc.mem_write(x1, &data).is_err() {
-                        return HleExecResult::EarlyReturn;
-                    }
-                    if let Some(p) = peer {
-                        if x4 != 0 {
-                            let bytes = crate::os::net::serialize_sockaddr(p);
-                            let _ = uc.mem_write(x4, &bytes);
-                            if x5 != 0 {
-                                let _ = uc.mem_write(x5, &(bytes.len() as u32).to_le_bytes());
+                    if !data.is_empty() && (x1 == 0 || uc.mem_write(x1, &data).is_err()) {
+                        c_errno_ret(uc, errno_addr, crate::os::net::EINVAL)
+                    } else {
+                        if let Some(p) = peer {
+                            if x4 != 0 {
+                                let bytes = crate::os::net::serialize_sockaddr(p);
+                                let cap = if x5 != 0 {
+                                    let mut lb = [0u8; 4];
+                                    if uc.mem_read(x5, &mut lb).is_ok() {
+                                        (u32::from_le_bytes(lb) as usize).min(bytes.len())
+                                    } else {
+                                        bytes.len()
+                                    }
+                                } else {
+                                    bytes.len()
+                                };
+                                let _ = uc.mem_write(x4, &bytes[..cap]);
+                                if x5 != 0 {
+                                    let _ = uc.mem_write(x5, &(bytes.len() as u32).to_le_bytes());
+                                }
                             }
                         }
+                        data.len() as u64
                     }
-                    data.len() as u64
                 }
-                Err(_) => (-1i64) as u64,
+                Err(e) => c_errno_ret(uc, errno_addr, e),
             }
         }
         HleBuiltin::Shutdown => {
-            let r = get_state(uc.get_data_mut())
-                .2
-                .net
-                .shutdown(x0 as i32, x1 as i32);
-            if r < 0 {
-                (-1i64) as u64
-            } else {
-                r as u64
-            }
+            let (errno_addr, r) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.net.shutdown(x0 as i32, x1 as i32))
+            };
+            c_errno_ret(uc, errno_addr, r)
         }
-        HleBuiltin::Setsockopt => 0,
+        HleBuiltin::Setsockopt => {
+            let val = if x3 != 0 && x4 >= 4 {
+                let mut buf = [0u8; 4];
+                if uc.mem_read(x3, &mut buf).is_ok() {
+                    i32::from_le_bytes(buf)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let (errno_addr, r) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (
+                    table.errno_addr,
+                    vfs.net.setsockopt(x0 as i32, x1 as i32, x2 as i32, val),
+                )
+            };
+            c_errno_ret(uc, errno_addr, r)
+        }
         HleBuiltin::Getsockopt => {
-            if x3 != 0 {
-                let _ = uc.mem_write(x3, &0i32.to_le_bytes());
+            let (errno_addr, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (
+                    table.errno_addr,
+                    vfs.net.getsockopt(x0 as i32, x1 as i32, x2 as i32),
+                )
+            };
+            match res {
+                Ok(val) => {
+                    if x3 != 0 {
+                        let _ = uc.mem_write(x3, &val.to_le_bytes());
+                    }
+                    if x4 != 0 {
+                        let _ = uc.mem_write(x4, &4u32.to_le_bytes());
+                    }
+                    0
+                }
+                Err(e) => c_errno_ret(uc, errno_addr, e),
             }
-            if x4 != 0 {
-                let _ = uc.mem_write(x4, &4u32.to_le_bytes());
-            }
-            0
         }
         HleBuiltin::Getsockname | HleBuiltin::Getpeername => {
-            let addr_opt = {
-                let (_, _, vfs) = get_state(uc.get_data_mut());
-                if matches!(builtin, HleBuiltin::Getsockname) {
+            let (errno_addr, addr_opt) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                let addr = if matches!(builtin, HleBuiltin::Getsockname) {
                     vfs.net.local_addr(x0 as i32)
                 } else {
                     vfs.net.peer_addr(x0 as i32)
-                }
+                };
+                (table.errno_addr, addr)
             };
             if let Some(addr) = addr_opt {
                 let bytes = crate::os::net::serialize_sockaddr(addr);
                 if x1 != 0 {
-                    let _ = uc.mem_write(x1, &bytes);
+                    let cap = if x2 != 0 {
+                        let mut lb = [0u8; 4];
+                        if uc.mem_read(x2, &mut lb).is_ok() {
+                            (u32::from_le_bytes(lb) as usize).min(bytes.len())
+                        } else {
+                            bytes.len()
+                        }
+                    } else {
+                        bytes.len()
+                    };
+                    let _ = uc.mem_write(x1, &bytes[..cap]);
                 }
                 if x2 != 0 {
                     let _ = uc.mem_write(x2, &(bytes.len() as u32).to_le_bytes());
                 }
                 0
             } else {
-                (-1i64) as u64
+                let err = if matches!(builtin, HleBuiltin::Getsockname) {
+                    crate::os::vfs::EBADF
+                } else {
+                    crate::os::net::ENOTCONN
+                };
+                c_errno_ret(uc, errno_addr, err)
             }
         }
         HleBuiltin::Poll => {
@@ -1188,24 +1246,26 @@ where
             } else {
                 (0, 0)
             };
-            let r = get_state(uc.get_data_mut())
-                .2
-                .net
-                .epoll_ctl(x0 as i32, x1 as i32, x2 as i32, ev, dt);
-            if r < 0 {
-                (-1i64) as u64
-            } else {
-                r as u64
-            }
+            let (errno_addr, r) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (
+                    table.errno_addr,
+                    vfs.net.epoll_ctl(x0 as i32, x1 as i32, x2 as i32, ev, dt),
+                )
+            };
+            c_errno_ret(uc, errno_addr, r)
         }
         HleBuiltin::EpollWait => {
             let max_ev = (x2 as i32).max(0) as usize;
             let timeout_ms = x3 as i32;
-            match get_state(uc.get_data_mut())
-                .2
-                .net
-                .epoll_wait(x0 as i32, max_ev, timeout_ms)
-            {
+            let (errno_addr, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (
+                    table.errno_addr,
+                    vfs.net.epoll_wait(x0 as i32, max_ev, timeout_ms),
+                )
+            };
+            match res {
                 Ok(ready) => {
                     for (i, (ev, dt)) in ready.iter().enumerate() {
                         let mut buf = [0u8; 16];
@@ -1215,7 +1275,7 @@ where
                     }
                     ready.len() as u64
                 }
-                Err(_) => (-1i64) as u64,
+                Err(e) => c_errno_ret(uc, errno_addr, e),
             }
         }
         HleBuiltin::Eventfd => {
@@ -1244,7 +1304,6 @@ where
             }
         }
         HleBuiltin::Getaddrinfo => {
-            // int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
             let node = if x0 != 0 {
                 read_guest_cstr(uc, x0, 256)
             } else {
@@ -1260,49 +1319,138 @@ where
                 "https" => 443,
                 _ => 0,
             });
+            let (hint_family, hint_socktype, hint_protocol) = if x2 != 0 {
+                let mut h = [0u8; 16];
+                if uc.mem_read(x2, &mut h).is_ok() {
+                    (
+                        i32::from_le_bytes(h[4..8].try_into().unwrap()),
+                        i32::from_le_bytes(h[8..12].try_into().unwrap()),
+                        i32::from_le_bytes(h[12..16].try_into().unwrap()),
+                    )
+                } else {
+                    (0, 0, 0)
+                }
+            } else {
+                (0, 0, 0)
+            };
             let resolved = get_state(uc.get_data_mut()).2.net.resolve_host(&node, port);
             match resolved {
                 Ok(addrs) if !addrs.is_empty() => {
-                    let first = addrs[0];
-                    let sa_bytes = crate::os::net::serialize_sockaddr(first);
-                    let family: i32 = match first {
-                        std::net::SocketAddr::V4(_) => crate::os::net::AF_INET,
-                        std::net::SocketAddr::V6(_) => crate::os::net::AF_INET6,
+                    let socktype = if hint_socktype != 0 {
+                        hint_socktype
+                    } else {
+                        crate::os::net::SOCK_STREAM
                     };
-                    // struct addrinfo on AArch64 = 48 bytes:
-                    // 0: ai_flags(i32), 4: ai_family(i32), 8: ai_socktype(i32), 12: ai_protocol(i32),
-                    // 16: ai_addrlen(u32), 20: pad(4), 24: ai_addr(*mut sockaddr), 32: ai_canonname, 40: ai_next
-                    let (ai_ptr, sa_ptr) = {
-                        let (_, mem, _) = get_state(uc.get_data_mut());
-                        let ai = mem.alloc_heap(48).unwrap_or(0);
-                        let sa = mem.alloc_heap(sa_bytes.len() as u64).unwrap_or(0);
-                        (ai, sa)
-                    };
-                    if ai_ptr != 0 && sa_ptr != 0 && x3 != 0 {
+                    let mapped: Vec<std::net::SocketAddr> = addrs
+                        .into_iter()
+                        .map(|addr| {
+                            if hint_family == crate::os::net::AF_INET6 {
+                                match addr {
+                                    std::net::SocketAddr::V4(v4) => {
+                                        let ip6 = if v4.ip().is_loopback() {
+                                            std::net::Ipv6Addr::LOCALHOST
+                                        } else {
+                                            v4.ip().to_ipv6_mapped()
+                                        };
+                                        std::net::SocketAddr::new(
+                                            std::net::IpAddr::V6(ip6),
+                                            v4.port(),
+                                        )
+                                    }
+                                    v6 => v6,
+                                }
+                            } else {
+                                addr
+                            }
+                        })
+                        .collect();
+                    let mut next_ptr: u64 = 0;
+                    let mut alloc_ok = true;
+                    for addr in mapped.into_iter().rev() {
+                        let sa_bytes = crate::os::net::serialize_sockaddr(addr);
+                        let family: i32 = match addr {
+                            std::net::SocketAddr::V4(_) => crate::os::net::AF_INET,
+                            std::net::SocketAddr::V6(_) => crate::os::net::AF_INET6,
+                        };
+                        let (ai_ptr, sa_ptr) = {
+                            let (_, mem, _) = get_state(uc.get_data_mut());
+                            let ai = mem.alloc_heap(48).unwrap_or(0);
+                            let sa = mem.alloc_heap(sa_bytes.len() as u64).unwrap_or(0);
+                            (ai, sa)
+                        };
+                        if ai_ptr == 0 || sa_ptr == 0 {
+                            alloc_ok = false;
+                            break;
+                        }
                         let _ = uc.mem_write(sa_ptr, &sa_bytes);
                         let mut ai = [0u8; 48];
                         ai[4..8].copy_from_slice(&family.to_le_bytes());
-                        ai[8..12].copy_from_slice(&crate::os::net::SOCK_STREAM.to_le_bytes());
+                        ai[8..12].copy_from_slice(&socktype.to_le_bytes());
+                        ai[12..16].copy_from_slice(&hint_protocol.to_le_bytes());
                         ai[16..20].copy_from_slice(&(sa_bytes.len() as u32).to_le_bytes());
-                        ai[24..32].copy_from_slice(&sa_ptr.to_le_bytes());
+                        ai[32..40].copy_from_slice(&sa_ptr.to_le_bytes());
+                        ai[40..48].copy_from_slice(&next_ptr.to_le_bytes());
                         let _ = uc.mem_write(ai_ptr, &ai);
-                        let _ = uc.mem_write(x3, &ai_ptr.to_le_bytes());
+                        next_ptr = ai_ptr;
+                    }
+                    if alloc_ok && next_ptr != 0 && x3 != 0 {
+                        let _ = uc.mem_write(x3, &next_ptr.to_le_bytes());
                         0
                     } else {
-                        (-10i64) as u64 // EAI_MEMORY
+                        6 // EAI_MEMORY
                     }
                 }
-                _ => (-2i64) as u64, // EAI_NONAME
+                _ => 8, // EAI_NONAME
             }
         }
         HleBuiltin::Freeaddrinfo => {
-            if x0 != 0 {
-                let sa_ptr = read_guest_u64(uc, x0 + 24);
+            let mut cur = x0;
+            while cur != 0 {
+                let sa_ptr = read_guest_u64(uc, cur + 32);
+                let next_ptr = read_guest_u64(uc, cur + 40);
                 let (_, mem, _) = get_state(uc.get_data_mut());
                 if sa_ptr != 0 {
                     mem.free_heap(sa_ptr);
                 }
-                mem.free_heap(x0);
+                mem.free_heap(cur);
+                cur = next_ptr;
+            }
+            0
+        }
+        HleBuiltin::Fcntl => {
+            let fd = x0 as i32;
+            let cmd = x1 as i32;
+            let arg = x2 as u32;
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            match cmd {
+                3 => {
+                    if vfs.net.is_nonblocking(fd) {
+                        crate::os::net::O_NONBLOCK as u64
+                    } else {
+                        0
+                    }
+                }
+                4 => {
+                    if vfs.net.contains_fd(fd) {
+                        vfs.net
+                            .set_nonblocking(fd, (arg & crate::os::net::O_NONBLOCK) != 0);
+                    }
+                    0
+                }
+                _ => 0,
+            }
+        }
+        HleBuiltin::Ioctl => {
+            let fd = x0 as i32;
+            let req = x1;
+            let argp = x2;
+            if req == crate::os::net::FIONBIO {
+                let mut val_buf = [0u8; 4];
+                if argp != 0 && uc.mem_read(argp, &mut val_buf).is_ok() {
+                    let nb = u32::from_le_bytes(val_buf) != 0;
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    let _ = vfs.net.set_nonblocking(fd, nb);
+                }
             }
             0
         }
