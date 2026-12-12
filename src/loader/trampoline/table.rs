@@ -63,11 +63,20 @@ pub(crate) struct AssetDirStream {
 #[derive(Debug, Clone)]
 pub struct DlModuleEntry {
     pub name: String,
+    pub aliases: Vec<String>,
     pub base_addr: u64,
     pub image_size: u64,
     pub phdr_addr: u64,
     pub phnum: u16,
     pub symbols: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingDlopen {
+    pub raw_path: String,
+    pub ext_fd: i32,
+    pub ext_offset: i64,
+    pub lr: u64,
 }
 
 /// HLE 跳板表：将外部符号或热点函数映射到 `TRAMPOLINE_BASE + slot * 4`
@@ -90,6 +99,7 @@ pub struct TrampolineTable {
     pub(super) prop_infos: HashMap<u64, PropInfoEntry>,
     pub(super) loaded_modules: Vec<DlModuleEntry>,
     pub(super) last_dlerror: Option<String>,
+    pub(crate) pending_dlopen: Option<PendingDlopen>,
     pub(super) lcg48_state: u64,
     pub(super) unimplemented_hits: HashMap<String, u64>,
     pub errno_addr: u64,
@@ -150,6 +160,7 @@ impl TrampolineTable {
             prop_infos: HashMap::new(),
             loaded_modules: Vec::new(),
             last_dlerror: None,
+            pending_dlopen: None,
             lcg48_state: 0x0000_1234_ABCD_330E,
             unimplemented_hits: HashMap::new(),
             errno_addr: crate::cpu::TLS_BASE + 0x100,
@@ -170,6 +181,7 @@ impl TrampolineTable {
         self.egl_str_cache.clear();
         self.dl_phdr_cache = None;
         self.last_egl_error = 0x3000;
+        self.pending_dlopen = None;
     }
 
     /// 捕获与 Guest 堆地址强绑定的 HLE 运行时句柄/状态快照（供 `EmuSnapshot` 恢复，避免回滚后出现悬空 Guest 堆指针）
@@ -252,6 +264,24 @@ impl TrampolineTable {
             self.loaded_modules.push(entry);
         }
         self.dl_phdr_cache = None;
+    }
+
+    pub fn module_index_by_name(&self, name: &str) -> Option<usize> {
+        self.loaded_modules
+            .iter()
+            .position(|m| m.name == name || m.aliases.iter().any(|a| a == name))
+    }
+
+    pub fn add_module_alias(&mut self, idx: usize, alias: String) {
+        if let Some(m) = self.loaded_modules.get_mut(idx) {
+            if !alias.is_empty() && m.name != alias && !m.aliases.contains(&alias) {
+                m.aliases.push(alias);
+            }
+        }
+    }
+
+    pub fn set_last_dlerror(&mut self, msg: Option<String>) {
+        self.last_dlerror = msg;
     }
 
     /// 推进标准 POSIX 48-bit LCG (`X_{n+1} = (0x5DEECE66D * X_n + 0xB) mod 2^48`)

@@ -11,8 +11,8 @@ use super::builtin::{HleBuiltin, ARM64_RET_INSN, TRAMPOLINE_BASE};
 use super::dispatch::{lookup_or_init_data_symbol, HleCallArgs, HleExecResult};
 use super::hle_helpers::{c_errno_ret, linux_prot_to_uc, write_aarch64_stat};
 use super::table::{
-    AssetDirStream, AssetStream, DirStream, MmapFileBacking, PropInfoEntry, TrampolineTable,
-    DL_ITERATE_STUB_ADDR, PROP_CALLBACK_STUB_ADDR,
+    AssetDirStream, AssetStream, DirStream, MmapFileBacking, PendingDlopen, PropInfoEntry,
+    TrampolineTable, DL_ITERATE_STUB_ADDR, PROP_CALLBACK_STUB_ADDR,
 };
 
 pub(crate) fn collect_shared_backings_all(
@@ -171,7 +171,7 @@ where
     F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
 {
     let HleCallArgs {
-        x0, x1, x2, x3, x4, ..
+        x0, x1, x2, x3, x4, lr, ..
     } = *args;
     let ret: u64 = match builtin {
         HleBuiltin::Open => {
@@ -235,6 +235,12 @@ where
                 Ok(data) => {
                     if !data.is_empty() && x1 != 0 {
                         let _ = uc.mem_write(x1, &data);
+                        let flush_exec = get_state(uc.get_data_mut())
+                            .1
+                            .has_exec_page_in(x1, data.len() as u64);
+                        if flush_exec {
+                            let _ = uc.flush_cache(x1, x1.saturating_add(data.len() as u64));
+                        }
                     }
                     data.len() as u64
                 }
@@ -277,6 +283,12 @@ where
                 Some(data) => {
                     if !data.is_empty() && x1 != 0 {
                         let _ = uc.mem_write(x1, &data);
+                        let flush_exec = get_state(uc.get_data_mut())
+                            .1
+                            .has_exec_page_in(x1, data.len() as u64);
+                        if flush_exec {
+                            let _ = uc.flush_cache(x1, x1.saturating_add(data.len() as u64));
+                        }
                     }
                     data.len() as u64
                 }
@@ -584,6 +596,43 @@ where
             *get_state(uc.get_data_mut()).1 = tmp_mem;
             0
         }
+        HleBuiltin::Mprotect => {
+            // int mprotect(void *addr, size_t len, int prot)
+            let aligned_addr = align_down(x0, PAGE_SIZE);
+            let aligned_len = align_up(x1, PAGE_SIZE);
+            let perms = linux_prot_to_uc(x2);
+            if aligned_len == 0 {
+                return HleExecResult::Return(0);
+            }
+            let mut tmp_mem =
+                std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
+            let res = tmp_mem.mprotect(uc, aligned_addr, aligned_len, perms);
+            *get_state(uc.get_data_mut()).1 = tmp_mem;
+            if res.is_ok() {
+                0
+            } else {
+                let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                c_errno_ret(uc, errno_addr, crate::os::vfs::EINVAL)
+            }
+        }
+        HleBuiltin::ClearCache => {
+            if x1 > x0 {
+                let _ = uc.flush_cache(x0, x1);
+            }
+            0
+        }
+        HleBuiltin::MemfdCreate => {
+            // int memfd_create(const char *name, unsigned int flags)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if x0 == 0 {
+                return HleExecResult::Return(c_errno_ret(uc, errno_addr, -14));
+            }
+            let name = read_guest_cstr(uc, x0, 256);
+            let res = get_state(uc.get_data_mut())
+                .2
+                .memfd_create(&name, x1 as u32);
+            c_errno_ret(uc, errno_addr, res)
+        }
         HleBuiltin::Fsync => {
             let fd = x0 as i32;
             let (target_path, errno_addr) = {
@@ -634,46 +683,54 @@ where
                 0
             }
         }
-        HleBuiltin::Dlopen => {
+        HleBuiltin::Dlopen | HleBuiltin::AndroidDlopenExt => {
             // void* dlopen(const char* filename, int flags)
+            // void* android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo)
             const DL_HANDLE_MAIN: u64 = 0xD100_0000;
-            const DL_HANDLE_SYS: u64 = 0xD1FF_0001;
-            if x0 == 0 {
+            const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
+            const ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET: u64 = 0x20;
+            let mut ext_fd: i32 = -1;
+            let mut ext_offset: i64 = 0;
+            if matches!(builtin, HleBuiltin::AndroidDlopenExt) && x2 != 0 {
+                let mut ext_buf = [0u8; 40];
+                if uc.mem_read(x2, &mut ext_buf).is_ok() {
+                    let ext_flags = u64::from_le_bytes(ext_buf[0..8].try_into().unwrap());
+                    if (ext_flags & ANDROID_DLEXT_USE_LIBRARY_FD) != 0 {
+                        ext_fd = i32::from_le_bytes(ext_buf[28..32].try_into().unwrap());
+                        if (ext_flags & ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET) != 0 {
+                            ext_offset = i64::from_le_bytes(ext_buf[32..40].try_into().unwrap());
+                        }
+                    }
+                }
+            }
+            if x0 == 0 && ext_fd < 0 {
                 DL_HANDLE_MAIN
             } else {
-                let raw = read_guest_cstr(uc, x0, 512);
-                let base = raw.rsplit('/').next().unwrap_or(&raw);
-                let (table, _, _) = get_state(uc.get_data_mut());
-                if let Some(idx) = table
-                    .loaded_modules
-                    .iter()
-                    .position(|m| m.name == raw || m.name == base)
-                {
-                    table.last_dlerror = None;
-                    DL_HANDLE_MAIN + 1 + (idx as u64)
-                } else if matches!(
-                    base,
-                    "libc.so"
-                        | "libm.so"
-                        | "libdl.so"
-                        | "liblog.so"
-                        | "libz.so"
-                        | "libandroid.so"
-                        | "libc++.so"
-                        | "libc++_shared.so"
-                        | "libstdc++.so"
-                        | "libnativewindow.so"
-                        | "libEGL.so"
-                        | "libGLESv2.so"
-                        | "libGLESv3.so"
-                        | "libGLESv1_CM.so"
-                ) {
-                    table.last_dlerror = None;
-                    DL_HANDLE_SYS
+                let raw = if x0 != 0 {
+                    read_guest_cstr(uc, x0, 512)
                 } else {
-                    table.last_dlerror = Some(format!("library \"{raw}\" not found"));
-                    0
+                    String::new()
+                };
+                let base = raw.rsplit('/').next().unwrap_or(&raw);
+                let is_proc_fd = raw.starts_with("/proc/");
+                let (table, _, _) = get_state(uc.get_data_mut());
+                if ext_fd < 0 {
+                    if let Some(idx) = table.loaded_modules.iter().position(|m| {
+                        m.name == raw
+                            || m.aliases.iter().any(|a| a == &raw)
+                            || (!is_proc_fd && !base.is_empty() && m.name == base)
+                    }) {
+                        table.last_dlerror = None;
+                        return HleExecResult::Return(DL_HANDLE_MAIN + 1 + (idx as u64));
+                    }
                 }
+                table.pending_dlopen = Some(PendingDlopen {
+                    raw_path: raw,
+                    ext_fd,
+                    ext_offset,
+                    lr,
+                });
+                return HleExecResult::EarlyReturn;
             }
         }
         HleBuiltin::Dlsym => {

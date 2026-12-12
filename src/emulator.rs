@@ -31,11 +31,16 @@ use crate::diag::EnvDiag;
 use crate::error::{EmuError, EmuResult};
 use crate::jni::env::{JNI_TRAMPOLINE_BASE, JNI_TRAMPOLINE_SIZE};
 use crate::jni::{DefaultJniHandler, JObjectRef, JniHandler, JniVm};
-use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
+use crate::loader::trampoline::{PendingDlopen, TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
 #[cfg(feature = "apk")]
 use crate::loader::ApkPackage;
-use crate::loader::{dispatch_trampoline_slot, DynamicLinker, LoadedModule, TrampolineTable};
+use crate::loader::{
+    dispatch_trampoline_slot, DynamicLibraryCapture, DynamicLinker, LoadedModule, TrampolineTable,
+};
 use crate::memory::{MemoryManager, PAGE_SIZE};
+use crate::native_hooks::{
+    NativeHookInfo, NativeHookManager, NativeHookSpec, NativeHookStateSnapshot,
+};
 use crate::os::syscall::{attach_syscall_hook_with_tables, dispatch_syscall_with_tables};
 use crate::os::task::{WORKER_STACK_SIZE, WORKER_TLS_SIZE};
 use crate::os::{DeviceProfile, ThreadBlockState, ThreadYieldRequest, VirtualFs, MAIN_THREAD_TID};
@@ -71,6 +76,7 @@ pub struct EmuState {
     /// 指示当前 `TraceLevel::Fast` 的 `UC_HOOK_BLOCK` 是否晚于 `ActiveTimeTravelRecorder` 注册，
     /// 用于录制器在 `max_insns` 边界改写 `PC` 触发重译时精确避免 `Fast` 双重提交（含自循环 TB）
     pub(crate) fast_block_after_ttd_recorder: bool,
+    pub(crate) active_call_depth: usize,
 }
 
 impl EmuState {
@@ -273,6 +279,10 @@ fn attach_builtin_code_hooks(
                     }
                 }
             }
+            let dlopen_pending = uc.get_data().trampolines.pending_dlopen.is_some();
+            if dlopen_pending {
+                let _ = uc.emu_stop();
+            }
         },
     )?;
     let jni_id = uc.add_code_hook(
@@ -304,6 +314,10 @@ fn attach_builtin_code_hooks(
                 d.tracer.mark_regs_dirty();
             }
             if yielded {
+                let _ = uc.emu_stop();
+            }
+            let dlopen_pending = uc.get_data().trampolines.pending_dlopen.is_some();
+            if dlopen_pending {
                 let _ = uc.emu_stop();
             }
         },
@@ -499,6 +513,7 @@ impl AndroidEmulatorBuilder {
             manual_stop: false,
             tt_stopped_at_pc: false,
             fast_block_after_ttd_recorder: false,
+            active_call_depth: 0,
         };
         let mut engine: CpuEngine<EmuState> = match self.backend {
             BackendKind::Unicorn => {
@@ -588,6 +603,7 @@ impl AndroidEmulatorBuilder {
         state.manual_stop = false;
         state.tt_stopped_at_pc = false;
         state.fast_block_after_ttd_recorder = false;
+        state.active_call_depth = 0;
 
         // 3. Unicorn 后端挂载 Syscall / HLE / JNI Hook；非 Unicorn 后端通过 SVC #imm16 统一外部循环分派
         let (trampoline_hook_id, jni_hook_id) = if let Some(uc) = engine.as_unicorn_mut() {
@@ -619,8 +635,14 @@ impl AndroidEmulatorBuilder {
                     63 | 67 => {
                         let ret = uc.reg_read(RegisterARM64::X0).unwrap_or(0) as i64;
                         if ret > 0 {
-                            uc.get_data_mut()
-                                .invalidate_all_tracer_insn_range(args[1], ret as usize);
+                            let flush_exec = {
+                                let d = uc.get_data_mut();
+                                d.invalidate_all_tracer_insn_range(args[1], ret as usize);
+                                d.mem.has_exec_page_in(args[1], ret as u64)
+                            };
+                            if flush_exec {
+                                let _ = uc.flush_cache(args[1], args[1].saturating_add(ret as u64));
+                            }
                         }
                     }
                     215 | 216 | 222 | 226 => {
@@ -656,6 +678,7 @@ impl AndroidEmulatorBuilder {
             max_instructions: 0,
             last_crash: None,
             active_ext_call_depth: std::rc::Rc::new(std::cell::Cell::new(0)),
+            native_hooks: NativeHookManager::new(),
         };
 
         if self.auto_attach_trace {
@@ -688,6 +711,7 @@ pub struct AndroidEmulator {
     max_instructions: usize,
     last_crash: Option<CrashReport>,
     active_ext_call_depth: std::rc::Rc<std::cell::Cell<usize>>,
+    native_hooks: NativeHookManager,
 }
 
 impl AndroidEmulator {
@@ -793,6 +817,7 @@ impl AndroidEmulator {
                 .filter_map(|m| self.linker.get_module(m))
                 .map(|m| crate::loader::trampoline::DlModuleEntry {
                     name: m.name.clone(),
+                    aliases: Vec::new(),
                     base_addr: m.base_addr,
                     image_size: m.image_size,
                     phdr_addr: m.phdr_addr,
@@ -805,6 +830,8 @@ impl AndroidEmulator {
                 tramp.register_loaded_module(entry);
             }
         }
+        self.native_hooks
+            .resolve_pending_for_linker(&mut self.engine, &self.linker)?;
 
         if run_init_array {
             // 按依赖拓扑顺序依次执行所有新加载模块（含 DT_NEEDED 依赖）的 .init_array
@@ -1475,95 +1502,124 @@ impl AndroidEmulator {
         remaining_us: u64,
         max_insns: usize,
     ) -> EmuResult<SchedStepResult> {
+        let cur_depth = self.active_ext_call_depth.get();
+        self.engine.get_data_mut().active_call_depth = cur_depth;
+
         if !self.engine.uses_svc_trampolines() {
             self.sync_tracer_hooks_if_filter_changed()?;
-            let exec_res = {
-                let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
+            let step_deadline =
+                (remaining_us > 0).then(|| Instant::now() + Duration::from_micros(remaining_us));
+            let mut step_pc = cur_pc;
+            loop {
+                let iter_timeout_us = if let Some(dl) = step_deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        let fault_pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(step_pc);
+                        return Ok(SchedStepResult::ExternalTimeout { pc: fault_pc });
+                    }
+                    dl.saturating_duration_since(now).as_micros().max(1) as u64
+                } else {
+                    0
+                };
+                let exec_res = {
+                    let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
+                    {
+                        let d = uc.get_data_mut();
+                        d.tracer.clear_pending_fast_block();
+                        d.tracer.mark_regs_dirty();
+                        d.vfs.unhandled_intr = None;
+                        d.trampolines.pending_dlopen = None;
+                    }
+                    let res = uc.emu_start(step_pc, RET_MAGIC_ADDR, iter_timeout_us, max_insns);
+                    {
+                        let handle = uc.get_handle();
+                        let d = uc.get_data_mut();
+                        let is_fault = res.is_err() || d.vfs.unhandled_intr.is_some();
+                        d.tracer.flush_pending_at_emu_exit(handle, is_fault);
+                        d.tracer.mark_regs_dirty();
+                    }
+                    res
+                };
+                if let Some((intno, fault_pc)) = self.engine.get_data_mut().vfs.unhandled_intr.take()
                 {
-                    let d = uc.get_data_mut();
-                    d.tracer.clear_pending_fast_block();
-                    d.tracer.mark_regs_dirty();
+                    if let Some(ref rec) = self.tt_recorder {
+                        rec.on_guest_crash();
+                    }
+                    let report = CrashReport::capture(
+                        &self.engine,
+                        &self.linker,
+                        &self.engine.get_data().mem,
+                        self.engine.get_data().vfs.breadcrumbs(),
+                        format!("Unicorn(UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x})"),
+                    );
+                    tracing::error!(
+                        target: "runidbg::crash",
+                        pc = format_args!("0x{:016x}", report.pc),
+                        location = %report.pc_location,
+                        reason = %report.reason,
+                        "\n{report}"
+                    );
+                    self.last_crash = Some(report.clone());
+                    return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
+                        report,
+                    ))));
                 }
-                uc.get_data_mut().vfs.unhandled_intr = None;
-                let res = uc.emu_start(cur_pc, RET_MAGIC_ADDR, remaining_us, max_insns);
-                {
-                    let handle = uc.get_handle();
-                    let d = uc.get_data_mut();
-                    let is_fault = res.is_err() || d.vfs.unhandled_intr.is_some();
-                    d.tracer.flush_pending_at_emu_exit(handle, is_fault);
-                    d.tracer.mark_regs_dirty();
+                if let Err(uc_err) = exec_res {
+                    if let Some(ref rec) = self.tt_recorder {
+                        rec.on_guest_crash();
+                    }
+                    let report = CrashReport::capture(
+                        &self.engine,
+                        &self.linker,
+                        &self.engine.get_data().mem,
+                        self.engine.get_data().vfs.breadcrumbs(),
+                        format!("Unicorn({uc_err:?})"),
+                    );
+                    tracing::error!(
+                        target: "runidbg::crash",
+                        pc = format_args!("0x{:016x}", report.pc),
+                        location = %report.pc_location,
+                        reason = %report.reason,
+                        "\n{report}"
+                    );
+                    self.last_crash = Some(report.clone());
+                    return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
+                        report,
+                    ))));
+                } else if let Some(ref rec) = self.tt_recorder {
+                    rec.on_emu_exit();
                 }
-                res
-            };
-            if let Some((intno, fault_pc)) = self.engine.get_data_mut().vfs.unhandled_intr.take() {
-                if let Some(ref rec) = self.tt_recorder {
-                    rec.on_guest_crash();
+                if let Some(req) = self.engine.get_data_mut().trampolines.pending_dlopen.take() {
+                    let next_pc = self.handle_pending_dlopen(req)?;
+                    self.engine.get_data_mut().active_call_depth = cur_depth;
+                    if next_pc == RET_MAGIC_ADDR {
+                        return Ok(SchedStepResult::RetMagic);
+                    }
+                    step_pc = next_pc;
+                    continue;
                 }
-                let report = CrashReport::capture(
-                    &self.engine,
-                    &self.linker,
-                    &self.engine.get_data().mem,
-                    self.engine.get_data().vfs.breadcrumbs(),
-                    format!("Unicorn(UNHANDLED_EXCP intno={intno} at 0x{fault_pc:016x})"),
-                );
-                tracing::error!(
-                    target: "runidbg::crash",
-                    pc = format_args!("0x{:016x}", report.pc),
-                    location = %report.pc_location,
-                    reason = %report.reason,
-                    "\n{report}"
-                );
-                self.last_crash = Some(report.clone());
-                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
-                    report,
-                ))));
-            }
-            if let Err(uc_err) = exec_res {
-                if let Some(ref rec) = self.tt_recorder {
-                    rec.on_guest_crash();
+                if self.engine.get_data().jni.pending_yield.is_some() {
+                    return Ok(SchedStepResult::JniYield);
                 }
-                let report = CrashReport::capture(
-                    &self.engine,
-                    &self.linker,
-                    &self.engine.get_data().mem,
-                    self.engine.get_data().vfs.breadcrumbs(),
-                    format!("Unicorn({uc_err:?})"),
-                );
-                tracing::error!(
-                    target: "runidbg::crash",
-                    pc = format_args!("0x{:016x}", report.pc),
-                    location = %report.pc_location,
-                    reason = %report.reason,
-                    "\n{report}"
-                );
-                self.last_crash = Some(report.clone());
-                return Ok(SchedStepResult::Crash(EmuError::GuestCrash(Box::new(
-                    report,
-                ))));
-            } else if let Some(ref rec) = self.tt_recorder {
-                rec.on_emu_exit();
+                let pending_yield = self
+                    .engine
+                    .get_data_mut()
+                    .trampolines
+                    .threads
+                    .pending_yield
+                    .take();
+                if let Some(req) = pending_yield {
+                    return Ok(SchedStepResult::Yield(req));
+                }
+                if self.engine.get_data().manual_stop || self.engine.get_data().vfs.stop_requested {
+                    return Ok(SchedStepResult::ManualStop);
+                }
+                let end_pc = self.engine.reg_read(RegisterARM64::PC)?;
+                if end_pc == RET_MAGIC_ADDR {
+                    return Ok(SchedStepResult::RetMagic);
+                }
+                return Ok(SchedStepResult::EndWithoutRetMagic { end_pc });
             }
-            if self.engine.get_data().jni.pending_yield.is_some() {
-                return Ok(SchedStepResult::JniYield);
-            }
-            let pending_yield = self
-                .engine
-                .get_data_mut()
-                .trampolines
-                .threads
-                .pending_yield
-                .take();
-            if let Some(req) = pending_yield {
-                return Ok(SchedStepResult::Yield(req));
-            }
-            if self.engine.get_data().manual_stop || self.engine.get_data().vfs.stop_requested {
-                return Ok(SchedStepResult::ManualStop);
-            }
-            let end_pc = self.engine.reg_read(RegisterARM64::PC)?;
-            if end_pc == RET_MAGIC_ADDR {
-                return Ok(SchedStepResult::RetMagic);
-            }
-            return Ok(SchedStepResult::EndWithoutRetMagic { end_pc });
         }
 
         let step_deadline =
@@ -1630,6 +1686,17 @@ impl AndroidEmulator {
                             (&mut s.trampolines, &mut s.mem, &mut s.vfs)
                         });
                         let _ = self.engine.get_data_mut().trampolines.drain_hle_events();
+                        if let Some(req) =
+                            self.engine.get_data_mut().trampolines.pending_dlopen.take()
+                        {
+                            let ret_pc = self.handle_pending_dlopen(req)?;
+                            self.engine.get_data_mut().active_call_depth = cur_depth;
+                            if ret_pc == RET_MAGIC_ADDR {
+                                return Ok(SchedStepResult::RetMagic);
+                            }
+                            step_pc = ret_pc;
+                            continue;
+                        }
                         let pending_yield = self
                             .engine
                             .get_data_mut()
@@ -1917,6 +1984,11 @@ impl AndroidEmulator {
             state
         };
 
+        let depth_cur = self.active_ext_call_depth.get();
+        self.active_ext_call_depth.set(depth_cur + 1);
+        let _depth_guard = ExtCallDepthGuard(self.active_ext_call_depth.clone());
+        let call_depth = depth_cur + 1;
+
         let mut insn_count = 0u64;
         let nested_res = (|| -> EmuResult<u64> {
             let nested_sp = if outer_ctx.sp > 0x4000 {
@@ -1929,8 +2001,12 @@ impl AndroidEmulator {
             let step_res = self.run_scheduled_step(pc, self.exec_timeout_us, self.max_instructions);
             insn_count = self.finish_ext_insn_counter(counter).0;
             match step_res? {
-                SchedStepResult::RetMagic
-                | SchedStepResult::ManualStop
+                SchedStepResult::RetMagic => {
+                    self.native_hooks
+                        .flush_ret_magic_leaves(&mut self.engine, call_depth);
+                    self.engine.reg_read(RegisterARM64::X0)
+                }
+                SchedStepResult::ManualStop
                 | SchedStepResult::Yield(_)
                 | SchedStepResult::JniYield => self.engine.reg_read(RegisterARM64::X0),
                 SchedStepResult::EndWithoutRetMagic { end_pc } => {
@@ -2273,11 +2349,15 @@ impl AndroidEmulator {
             let step_us = remaining_us.unwrap_or(0);
             match self.run_scheduled_step(cur_pc, step_us, self.max_instructions) {
                 Ok(SchedStepResult::JniYield) => Ok(LoopOutcome::YieldJni),
-                Ok(
-                    SchedStepResult::RetMagic
-                    | SchedStepResult::ManualStop
-                    | SchedStepResult::Yield(_),
-                ) => self
+                Ok(SchedStepResult::RetMagic) => {
+                    let depth = self.active_ext_call_depth.get();
+                    self.native_hooks
+                        .flush_ret_magic_leaves(&mut self.engine, depth);
+                    self.engine
+                        .reg_read(RegisterARM64::X0)
+                        .map(LoopOutcome::Done)
+                }
+                Ok(SchedStepResult::ManualStop | SchedStepResult::Yield(_)) => self
                     .engine
                     .reg_read(RegisterARM64::X0)
                     .map(LoopOutcome::Done),
@@ -2328,10 +2408,14 @@ impl AndroidEmulator {
                     match self.run_scheduled_step(cur_pc, rem_us, step_insns)? {
                         SchedStepResult::JniYield => return Ok(LoopOutcome::YieldJni),
                         SchedStepResult::RetMagic => {
-                            let retval = self.engine.reg_read(RegisterARM64::X0)?;
                             if active_tid == MAIN_THREAD_TID {
+                                let depth = self.active_ext_call_depth.get();
+                                self.native_hooks
+                                    .flush_ret_magic_leaves(&mut self.engine, depth);
+                                let retval = self.engine.reg_read(RegisterARM64::X0)?;
                                 return Ok(LoopOutcome::Done(retval));
                             }
+                            let retval = self.engine.reg_read(RegisterARM64::X0)?;
                             self.handle_worker_exit(active_tid, retval)?;
                         }
                         SchedStepResult::Yield(req) => {
@@ -2486,6 +2570,10 @@ impl AndroidEmulator {
         {
             return self.call_address_reentrant(pc, gp, fp, stack, count_insns, debug);
         }
+        let depth_cur = self.active_ext_call_depth.get();
+        self.active_ext_call_depth.set(depth_cur + 1);
+        let _depth_guard = ExtCallDepthGuard(self.active_ext_call_depth.clone());
+        let call_depth = depth_cur + 1;
         {
             let d = self.engine.get_data_mut();
             d.trampolines.threads.ensure_main_thread(
@@ -2568,10 +2656,12 @@ impl AndroidEmulator {
 
                 match self.run_scheduled_step(cur_pc, remaining_us, step_insns)? {
                     SchedStepResult::RetMagic => {
-                        let retval = self.engine.reg_read(RegisterARM64::X0)?;
                         if active_tid == MAIN_THREAD_TID {
-                            return Ok(retval);
+                            self.native_hooks
+                                .flush_ret_magic_leaves(&mut self.engine, call_depth);
+                            return self.engine.reg_read(RegisterARM64::X0);
                         }
+                        let retval = self.engine.reg_read(RegisterARM64::X0)?;
                         self.handle_worker_exit(active_tid, retval)?;
                     }
                     SchedStepResult::Yield(req) => {
@@ -3073,13 +3163,15 @@ impl AndroidEmulator {
     /// 捕获完整 CPU + 可写内存 + 模拟堆分配器 + JNI 引用表 + HLE 句柄表 + VFS FD 表快照（供批量回放或常驻重置）
     pub fn capture_snapshot(&self) -> EmuResult<EmuSnapshot> {
         let data = self.engine.get_data();
-        EmuSnapshot::capture_full_with_trampolines(
+        let mut snap = EmuSnapshot::capture_full_with_trampolines(
             &self.engine,
             &data.mem,
             &data.jni,
             &data.trampolines,
             &data.vfs,
-        )
+        )?;
+        snap.set_native_hooks(self.native_hooks.capture_state());
+        Ok(snap)
     }
 
     /// 完整回滚至指定快照状态（同步恢复 CPU、可写内存、堆指针/空闲链表、JNI 引用表、HLE 句柄表与 VFS FD 表）
@@ -3104,6 +3196,12 @@ impl AndroidEmulator {
                 tid
             };
             let _ = self.swap_active_thread_tracer(restored_tid);
+            self.native_hooks
+                .rebind_after_restore(&mut self.engine, &self.linker)?;
+            if let Some(hook_snap) = snapshot.native_hooks() {
+                self.native_hooks
+                    .restore_state(&mut self.engine, hook_snap)?;
+            }
         }
         {
             let d = self.engine.get_data_mut();
@@ -3204,6 +3302,8 @@ impl AndroidEmulator {
         res?;
 
         self.linker.restore_tape_state(linker_state);
+        self.native_hooks
+            .rebind_after_restore(&mut self.engine, &self.linker)?;
         self.cpu = cpu_layout;
         self.engine
             .get_data_mut()
@@ -3699,6 +3799,245 @@ impl AndroidEmulator {
 
     pub fn linker(&self) -> &DynamicLinker {
         &self.linker
+    }
+
+    pub fn dynamic_captures(&self) -> &[DynamicLibraryCapture] {
+        self.linker.dynamic_captures()
+    }
+
+    pub fn add_native_hook(&mut self, spec: NativeHookSpec) -> EmuResult<u64> {
+        self.native_hooks
+            .add_hook(&mut self.engine, &self.linker, spec)
+    }
+
+    pub fn remove_native_hook(&mut self, id: u64) -> bool {
+        self.native_hooks.remove_hook(&mut self.engine, id)
+    }
+
+    pub fn clear_native_hooks(&mut self) {
+        self.native_hooks.clear(&mut self.engine);
+    }
+
+    pub fn list_native_hooks(&self) -> Vec<NativeHookInfo> {
+        self.native_hooks.list()
+    }
+
+    pub fn native_hook_hits(&self, id: u64) -> Option<u64> {
+        self.native_hooks.hook_hits(id)
+    }
+
+    pub fn capture_native_hook_state(&self) -> NativeHookStateSnapshot {
+        self.native_hooks.capture_state()
+    }
+
+    pub fn restore_native_hook_state(&mut self, snap: &NativeHookStateSnapshot) -> EmuResult<()> {
+        self.native_hooks.restore_state(&mut self.engine, snap)
+    }
+
+    fn handle_pending_dlopen(&mut self, req: PendingDlopen) -> EmuResult<u64> {
+        const DL_HANDLE_MAIN: u64 = 0xD100_0000;
+        const DL_HANDLE_SYS: u64 = 0xD1FF_0001;
+
+        self.sync_dirty_mmap_backings();
+
+        let base = req
+            .raw_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&req.raw_path)
+            .to_string();
+
+        let resolved: Option<(String, Vec<u8>)> = if req.ext_fd >= 0 {
+            self.engine
+                .get_data()
+                .vfs
+                .read_fd_bytes(req.ext_fd, req.ext_offset.max(0) as usize)
+        } else {
+            let vfs_hit = self
+                .engine
+                .get_data_mut()
+                .vfs
+                .read_file_bytes_with_name(&req.raw_path);
+            if vfs_hit.is_some() {
+                vfs_hit
+            } else if let Some(mem_bytes) = self.linker.get_memory_library(&base) {
+                Some((base.clone(), mem_bytes.to_vec()))
+            } else if let Some(path) = self.linker.find_in_search_paths(&base) {
+                std::fs::read(&path)
+                    .ok()
+                    .map(|b| (path.to_string_lossy().into_owned(), b))
+            } else {
+                None
+            }
+        };
+
+        let Some((source_path, bytes)) = resolved else {
+            let is_sys_stub = req.ext_fd < 0
+                && matches!(
+                    base.as_str(),
+                    "libc.so"
+                        | "libm.so"
+                        | "libdl.so"
+                        | "liblog.so"
+                        | "libz.so"
+                        | "libandroid.so"
+                        | "libc++.so"
+                        | "libc++_shared.so"
+                        | "libstdc++.so"
+                        | "libnativewindow.so"
+                        | "libEGL.so"
+                        | "libGLESv2.so"
+                        | "libGLESv3.so"
+                        | "libGLESv1_CM.so"
+                );
+            let handle = if is_sys_stub {
+                self.engine.get_data_mut().trampolines.set_last_dlerror(None);
+                DL_HANDLE_SYS
+            } else {
+                self.engine
+                    .get_data_mut()
+                    .trampolines
+                    .set_last_dlerror(Some(format!("library \"{}\" not found", req.raw_path)));
+                0
+            };
+            self.engine.reg_write(RegisterARM64::X0, handle)?;
+            return Ok(req.lr);
+        };
+
+        let prepared = crate::loader::elf::prepare_elf_bytes(&bytes);
+        let soname = goblin::elf::Elf::parse(&prepared)
+            .ok()
+            .and_then(|e| e.soname.map(str::to_owned))
+            .filter(|s| !s.is_empty());
+
+        let mod_name = if req.ext_fd >= 0 || req.raw_path.starts_with("/proc/") || req.raw_path.is_empty() {
+            soname.unwrap_or_else(|| {
+                let cleaned = source_path.trim_start_matches('/');
+                if cleaned.is_empty() {
+                    format!("dlopen_mem_{}", self.linker.load_order().len())
+                } else {
+                    cleaned.to_string()
+                }
+            })
+        } else if !base.is_empty() {
+            base.clone()
+        } else {
+            soname.unwrap_or_else(|| req.raw_path.clone())
+        };
+
+        if let Some(existing) = self.linker.get_module(&mod_name).cloned() {
+            let tramp = &mut self.engine.get_data_mut().trampolines;
+            let idx = tramp.module_index_by_name(&existing.name);
+            if let Some(i) = idx {
+                tramp.add_module_alias(i, req.raw_path);
+                tramp.add_module_alias(i, source_path);
+                tramp.set_last_dlerror(None);
+                self.engine
+                    .reg_write(RegisterARM64::X0, DL_HANDLE_MAIN + 1 + (i as u64))?;
+            } else {
+                tramp.set_last_dlerror(Some(format!("module `{}` missing in table", existing.name)));
+                self.engine.reg_write(RegisterARM64::X0, 0)?;
+            }
+            return Ok(req.lr);
+        }
+
+        let prev_loaded = self.linker.load_order().len();
+        let mut mem = std::mem::replace(
+            &mut self.engine.get_data_mut().mem,
+            MemoryManager::new(0, 0),
+        );
+        let mut trampolines = std::mem::take(&mut self.engine.get_data_mut().trampolines);
+        let load_res = self.linker.load_bytes(
+            &mut self.engine,
+            &mut mem,
+            &self.cpu,
+            &mut trampolines,
+            &bytes,
+            mod_name.clone(),
+            false,
+            false,
+        );
+        {
+            let d = self.engine.get_data_mut();
+            d.mem = mem;
+            d.trampolines = trampolines;
+            d.invalidate_all_tracer_insn_caches();
+        }
+        let loaded_mod = match load_res {
+            Ok(m) => m,
+            Err(err) => {
+                self.engine
+                    .get_data_mut()
+                    .trampolines
+                    .set_last_dlerror(Some(err.to_string()));
+                self.engine.reg_write(RegisterARM64::X0, 0)?;
+                return Ok(req.lr);
+            }
+        };
+
+        let mut init_fns = Vec::new();
+        let mut cache_ranges = Vec::new();
+        {
+            let new_mods: Vec<LoadedModule> = self.linker.load_order()[prev_loaded..]
+                .iter()
+                .filter_map(|m| self.linker.get_module(m).cloned())
+                .collect();
+            for m in &new_mods {
+                let mut aliases = Vec::new();
+                if m.name == loaded_mod.name {
+                    if !req.raw_path.is_empty() && req.raw_path != m.name {
+                        aliases.push(req.raw_path.clone());
+                    }
+                    if !source_path.is_empty()
+                        && source_path != m.name
+                        && !aliases.contains(&source_path)
+                    {
+                        aliases.push(source_path.clone());
+                    }
+                }
+                self.engine
+                    .get_data_mut()
+                    .trampolines
+                    .register_loaded_module(crate::loader::trampoline::DlModuleEntry {
+                        name: m.name.clone(),
+                        aliases,
+                        base_addr: m.base_addr,
+                        image_size: m.image_size,
+                        phdr_addr: m.phdr_addr,
+                        phnum: m.phnum,
+                        symbols: m.symbols.clone(),
+                    });
+                cache_ranges.push((m.base_addr, m.base_addr.saturating_add(m.image_size)));
+                init_fns.extend(m.init_array.iter().copied().filter(|&a| a != 0));
+            }
+        }
+        self.linker.record_dynamic_capture(DynamicLibraryCapture {
+            name: loaded_mod.name.clone(),
+            path: source_path,
+            base_addr: loaded_mod.base_addr,
+            image_size: loaded_mod.image_size,
+            bytes,
+        });
+        for (start, end) in cache_ranges {
+            let _ = self.engine.flush_cache(start, end);
+        }
+        self.native_hooks
+            .resolve_pending_for_linker(&mut self.engine, &self.linker)?;
+
+        for init_fn in init_fns {
+            let _ = self.call_address(init_fn, &[]);
+        }
+
+        let handle = {
+            let tramp = &mut self.engine.get_data_mut().trampolines;
+            tramp.set_last_dlerror(None);
+            tramp
+                .module_index_by_name(&loaded_mod.name)
+                .map(|i| DL_HANDLE_MAIN + 1 + (i as u64))
+                .unwrap_or(0)
+        };
+        self.engine.reg_write(RegisterARM64::X0, handle)?;
+        Ok(req.lr)
     }
 
     pub fn sync_dirty_mmap_backings(&mut self) {

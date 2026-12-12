@@ -244,7 +244,8 @@ where
                     } else {
                         0
                     };
-                    let (tramp, _, _) = get_state(uc.get_data_mut());
+                    let (tramp, mem, _) = get_state(uc.get_data_mut());
+                    let flush_exec = mem.has_exec_page_in(x0, len as u64);
                     tramp.push_hle_event(crate::tracer::HleOpEvent {
                         kind: crate::tracer::ExtKind::HleMemcpy,
                         subop_or_byte: subop,
@@ -254,6 +255,9 @@ where
                         len: x2,
                         caller_pc,
                     });
+                    if flush_exec {
+                        let _ = uc.flush_cache(x0, x0.saturating_add(len as u64));
+                    }
                 }
             }
             x0
@@ -264,7 +268,8 @@ where
                 let byte = (x1 & 0xFF) as u8;
                 let buf = vec![byte; len];
                 if uc.mem_write(x0, &buf).is_ok() {
-                    let (tramp, _, _) = get_state(uc.get_data_mut());
+                    let (tramp, mem, _) = get_state(uc.get_data_mut());
+                    let flush_exec = mem.has_exec_page_in(x0, len as u64);
                     tramp.push_hle_event(crate::tracer::HleOpEvent {
                         kind: crate::tracer::ExtKind::HleMemset,
                         subop_or_byte: byte,
@@ -274,6 +279,9 @@ where
                         len: x2,
                         caller_pc,
                     });
+                    if flush_exec {
+                        let _ = uc.flush_cache(x0, x0.saturating_add(len as u64));
+                    }
                 }
             }
             x0
@@ -283,7 +291,8 @@ where
             if len > 0 {
                 let buf = vec![0u8; len];
                 if uc.mem_write(x0, &buf).is_ok() {
-                    let (tramp, _, _) = get_state(uc.get_data_mut());
+                    let (tramp, mem, _) = get_state(uc.get_data_mut());
+                    let flush_exec = mem.has_exec_page_in(x0, len as u64);
                     tramp.push_hle_event(crate::tracer::HleOpEvent {
                         kind: crate::tracer::ExtKind::HleMemset,
                         subop_or_byte: 0,
@@ -293,6 +302,9 @@ where
                         len: x1,
                         caller_pc,
                     });
+                    if flush_exec {
+                        let _ = uc.flush_cache(x0, x0.saturating_add(len as u64));
+                    }
                 }
             }
             0
@@ -709,7 +721,9 @@ where
             let base = (x2 as u32).clamp(0, 36);
             let trimmed = s.trim();
             let parsed = if base == 0 {
-                if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
+                if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
                 {
                     i64::from_str_radix(hex, 16).unwrap_or(0)
                 } else {
@@ -1153,7 +1167,11 @@ where
             let (table, _, vfs) = get_state(uc.get_data_mut());
             let fd = table.stdio_streams.get(&fp).map(|st| st.fd).unwrap_or(1);
             let w = vfs.write(fd, s.as_bytes());
-            if w < 0 { (-1i64) as u64 } else { w as u64 }
+            if w < 0 {
+                (-1i64) as u64
+            } else {
+                w as u64
+            }
         }
         HleBuiltin::Fgetc => {
             let (table, _, vfs) = get_state(uc.get_data_mut());

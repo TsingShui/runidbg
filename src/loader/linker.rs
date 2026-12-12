@@ -32,6 +32,16 @@ struct StagedModule {
     bytes: Vec<u8>,
 }
 
+/// 动态加载（`dlopen` / `android_dlopen_ext`）捕获到的库镜像记录
+#[derive(Debug, Clone)]
+pub struct DynamicLibraryCapture {
+    pub name: String,
+    pub path: String,
+    pub base_addr: u64,
+    pub image_size: u64,
+    pub bytes: Vec<u8>,
+}
+
 /// 动态链接器可序列化状态（供 `.rtape` 磁带持久化）
 #[derive(Debug, Clone)]
 pub(crate) struct LinkerTapeState {
@@ -44,6 +54,7 @@ pub(crate) struct LinkerTapeState {
     pub next_tls_offset: u64,
     pub search_paths: Vec<String>,
     pub memory_libs: Vec<(String, Vec<u8>)>,
+    pub dynamic_captures: Vec<DynamicLibraryCapture>,
 }
 
 /// 双轨混合动态链接器
@@ -68,6 +79,7 @@ pub struct DynamicLinker {
     hle_overrides: HashSet<String>,
     /// 静态 TLS 偏移分配游标（相对于 `TPIDR_EL0`）
     next_tls_offset: u64,
+    dynamic_captures: Vec<DynamicLibraryCapture>,
 }
 
 impl Default for DynamicLinker {
@@ -109,6 +121,7 @@ impl DynamicLinker {
             next_app_base: APP_MODULE_BASE,
             hle_overrides,
             next_tls_offset: 0x3000, // 避开前部 Bionic 固定槽位与 pthread/errno 区
+            dynamic_captures: Vec::new(),
         }
     }
 
@@ -147,6 +160,20 @@ impl DynamicLinker {
             .iter()
             .filter_map(|name| self.modules.get(name).cloned())
             .collect()
+    }
+
+    pub fn dynamic_captures(&self) -> &[DynamicLibraryCapture] {
+        &self.dynamic_captures
+    }
+
+    pub(crate) fn record_dynamic_capture(&mut self, cap: DynamicLibraryCapture) {
+        if !self
+            .dynamic_captures
+            .iter()
+            .any(|c| c.base_addr == cap.base_addr)
+        {
+            self.dynamic_captures.push(cap);
+        }
     }
 
     /// 按模块名或别名（basename / `DT_SONAME`）查询已加载的 `LoadedModule`
@@ -193,6 +220,7 @@ impl DynamicLinker {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            dynamic_captures: self.dynamic_captures.clone(),
         }
     }
 
@@ -229,6 +257,7 @@ impl DynamicLinker {
             }
         }
         self.memory_libs = state.memory_libs.into_iter().collect();
+        self.dynamic_captures = state.dynamic_captures;
     }
 
     /// 从文件路径加载目标 `.so`（递归加载 `DT_NEEDED` 依赖，并可选执行 `.init_array`）
@@ -667,7 +696,7 @@ impl DynamicLinker {
         Ok(())
     }
 
-    fn find_in_search_paths(&self, lib_name: &str) -> Option<PathBuf> {
+    pub fn find_in_search_paths(&self, lib_name: &str) -> Option<PathBuf> {
         for dir in &self.search_paths {
             let candidate = dir.join(lib_name);
             if candidate.is_file() {

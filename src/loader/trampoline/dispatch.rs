@@ -16,6 +16,7 @@ pub(super) struct HleCallArgs {
     pub x3: u64,
     pub x4: u64,
     pub x5: u64,
+    pub lr: u64,
     pub caller_pc: u64,
 }
 
@@ -68,7 +69,11 @@ where
 }
 
 /// 在 HLE 回调上下文中查询已分配数据符号；若为内置数据符号且尚未延迟重建（例如从旧版 `.rtape` 恢复），按需触发初始化
-pub(super) fn lookup_or_init_data_symbol<B, D, F>(uc: &mut B, get_state: &mut F, name: &str) -> Option<u64>
+pub(super) fn lookup_or_init_data_symbol<B, D, F>(
+    uc: &mut B,
+    get_state: &mut F,
+    name: &str,
+) -> Option<u64>
 where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
@@ -90,7 +95,6 @@ where
     *mem_ref = tmp_mem;
     res
 }
-
 
 /// 执行具体的原生 Rust HLE 逻辑，并按 AAPCS64 将返回值写入 X0
 fn execute_hle_builtin<B, D, F>(uc: &mut B, builtin: HleBuiltin, get_state: &mut F)
@@ -123,6 +127,7 @@ where
         x3,
         x4,
         x5,
+        lr,
         caller_pc,
     };
 

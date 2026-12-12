@@ -4,9 +4,7 @@ use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
 
-use unicorn_engine::hook::sys::{
-    uc_engine, uc_error, uc_mem_read, uc_reg_read, uc_reg_read_batch,
-};
+use unicorn_engine::hook::sys::{uc_engine, uc_error, uc_mem_read, uc_reg_read, uc_reg_read_batch};
 use unicorn_engine::RegisterARM64;
 
 use crate::error::EmuResult;
@@ -102,7 +100,6 @@ const TRACKED_SIMD_REG_IDS: [i32; 32] = [
     RegisterARM64::Q30 as i32,
     RegisterARM64::Q31 as i32,
 ];
-
 
 #[inline(always)]
 unsafe fn uc_read_all_32_regs(handle: *mut uc_engine, out: &mut [u64; 32]) {
@@ -232,7 +229,6 @@ unsafe fn uc_read_insn_u32(handle: *mut uc_engine, addr: u64) -> Option<u32> {
         None
     }
 }
-
 
 /// 高性能分层双流二进制 Trace 引擎
 pub struct BinaryTracer {
@@ -943,8 +939,7 @@ impl BinaryTracer {
             slab_off = filled.slab_off;
             has_cache_sync |= filled.has_cache_sync();
             let slab_len_after = self.code_cache.get().fast_opcode_slab.len();
-            if slab_off == u32::MAX
-                || (slab_off as usize).saturating_add(n_insns) > slab_len_after
+            if slab_off == u32::MAX || (slab_off as usize).saturating_add(n_insns) > slab_len_after
             {
                 return;
             }
@@ -984,7 +979,10 @@ impl BinaryTracer {
                 }
                 FastRangeSet::Multi(ranges) => {
                     let last_pc = commit_end_pc - 4;
-                    if ranges.iter().any(|&(lo, hi)| start_pc >= lo && last_pc <= hi) {
+                    if ranges
+                        .iter()
+                        .any(|&(lo, hi)| start_pc >= lo && last_pc <= hi)
+                    {
                         let ops = &slab[base_off..base_off + n_insns];
                         push_fast_records_bulk(
                             &mut self.sink,
@@ -1293,7 +1291,11 @@ impl BinaryTracer {
     /// 供时间旅行录制器在 `UC_HOOK_BLOCK` 中通过写 `PC = addr` 强制重译边界 TB 时调用，
     /// 根据两者 `UC_HOOK_BLOCK` 的注册先后精确消除 `TraceLevel::Fast` 双重提交（含自循环 TB）。
     #[inline]
-    pub(crate) fn abort_fast_block_for_retranslate(&mut self, addr: u64, fast_after_recorder: bool) {
+    pub(crate) fn abort_fast_block_for_retranslate(
+        &mut self,
+        addr: u64,
+        fast_after_recorder: bool,
+    ) {
         if self.level != TraceLevel::Fast {
             return;
         }
@@ -1305,9 +1307,8 @@ impl BinaryTracer {
         }
     }
 
-    /// JS 指令级 Hook（`hook.code` / `hook.replace` / `hook.attach`）回调前拆分挂起块：
+    /// 指令级 Hook 回调前拆分挂起块：
     /// 提交 `addr` 之前的全部已执行指令，返回当前 TB 的排他尾部供回调后按需恢复。
-    #[cfg(feature = "js")]
     #[inline]
     pub(crate) fn pause_pending_at_code_hook(
         &mut self,
@@ -1350,9 +1351,8 @@ impl BinaryTracer {
         res
     }
 
-    /// JS 指令级 Hook 回调返回后恢复挂起块后半段 `[addr, tb_end)`：
+    /// 指令级 Hook 回调返回后恢复挂起块后半段 `[addr, tb_end)`：
     /// 若回调内调用了 `emu.stop()` 或改写了 `PC` 则不恢复；若切换了 `trace.pause()/resume()` 则按新状态生效。
-    #[cfg(feature = "js")]
     #[inline]
     pub(crate) fn resume_pending_after_code_hook(
         &mut self,
@@ -1532,7 +1532,11 @@ impl BinaryTracer {
         } else {
             (FULL_REG_MASK, FULL_REG_MASK, true)
         };
-        let flags = if writes_nzcv { INSN_FLAG_WRITES_NZCV } else { 0 };
+        let flags = if writes_nzcv {
+            INSN_FLAG_WRITES_NZCV
+        } else {
+            0
+        };
         let cache = self.code_cache.get_mut();
         cache.insn_cache[idx] = InsnCacheEntry {
             pc: addr,
@@ -1915,7 +1919,11 @@ impl BinaryTracer {
             self.stats.total_insns += 1;
             self.last_seq_low32 = seq as u32;
             self.last_pc = addr;
-            let level_tag = if self.stats.recorded_insns == 0 { 1u8 } else { 0u8 };
+            let level_tag = if self.stats.recorded_insns == 0 {
+                1u8
+            } else {
+                0u8
+            };
             self.push_idx(TraceRecord {
                 pc: addr,
                 opcode,
@@ -1990,7 +1998,8 @@ impl BinaryTracer {
                 let mut vals = [0u64; 4];
                 let mut idxs = [0u8; 4];
                 // SAFETY: `handle` 有效且 `sample_mask.count_ones() <= 4`
-                let count = unsafe { uc_read_masked_small(handle, sample_mask, &mut vals, &mut idxs) };
+                let count =
+                    unsafe { uc_read_masked_small(handle, sample_mask, &mut vals, &mut idxs) };
                 for k in 0..count {
                     let r = idxs[k] as usize;
                     let cur = vals[k];

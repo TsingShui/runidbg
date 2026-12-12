@@ -1194,6 +1194,38 @@ impl VirtualFs {
             );
         }
 
+        // 2b. `/proc/self/fd/<N>` 符号链接直开
+        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
+            if let Ok(target_fd) = fd_str.parse::<i32>() {
+                if let Some(existing) = self.fds.get(&target_fd).cloned() {
+                    return match existing.kind {
+                        OpenFileKind::Overlay { .. } => {
+                            if flags & O_TRUNC != 0 {
+                                if let Some(buf) = self.overlay_files.get_mut(&existing.path) {
+                                    buf.clear();
+                                }
+                            }
+                            self.alloc_fd(existing.path, OpenFileKind::Overlay { cursor: 0 })
+                        }
+                        OpenFileKind::Buffer { mut data, .. } => {
+                            if flags & O_TRUNC != 0 {
+                                data.clear();
+                            }
+                            self.alloc_fd(existing.path, OpenFileKind::Buffer { data, cursor: 0 })
+                        }
+                        OpenFileKind::Directory { entries, .. } => {
+                            self.alloc_fd(existing.path, OpenFileKind::Directory { entries, cursor: 0 })
+                        }
+                        OpenFileKind::Urandom => self.alloc_fd(existing.path, OpenFileKind::Urandom),
+                        OpenFileKind::StdStream { is_stderr } => {
+                            self.alloc_fd(existing.path, OpenFileKind::StdStream { is_stderr })
+                        }
+                    };
+                }
+            }
+            return ENOENT;
+        }
+
         // 3. 内存 Overlay 文件（支持 O_TRUNC 与直接读写共享）
         if let Some(buf) = self.overlay_files.get_mut(&path) {
             if flags & O_TRUNC != 0 {
@@ -1243,6 +1275,77 @@ impl VirtualFs {
         self.breadcrumbs.push(format!("[VFS ENOENT] open({path})"));
         tracing::debug!(target: "runidbg::syscall", path = %path, "open 返回 ENOENT");
         ENOENT
+    }
+
+    /// 创建匿名内存文件描述符（Linux `memfd_create` 系统调用 279）
+    pub fn memfd_create(&mut self, name: &str, flags: u32) -> i64 {
+        const MFD_ALLOWED_MASK: u32 = 0x0007 | (0x3F << 26);
+        if (flags & !MFD_ALLOWED_MASK) != 0 {
+            return EINVAL;
+        }
+        let trimmed: String = name.chars().take(240).collect();
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        let path = format!("/memfd:{trimmed}#{fd}");
+        self.fds.insert(
+            fd,
+            OpenFile {
+                path,
+                kind: OpenFileKind::Buffer {
+                    data: Vec::new(),
+                    cursor: 0,
+                },
+            },
+        );
+        fd as i64
+    }
+
+    /// 按 FD 编号读取完整缓冲/Overlay 字节（供 `android_dlopen_ext` 与 `/proc/self/fd/<N>` 加载使用）
+    pub fn read_fd_bytes(&self, fd: i32, offset: usize) -> Option<(String, Vec<u8>)> {
+        let file = self.fds.get(&fd)?;
+        let data: &[u8] = match &file.kind {
+            OpenFileKind::Buffer { data, .. } => data.as_slice(),
+            OpenFileKind::Overlay { .. } => self.overlay_files.get(&file.path)?.as_slice(),
+            _ => return None,
+        };
+        let slice = if offset >= data.len() {
+            Vec::new()
+        } else {
+            data[offset..].to_vec()
+        };
+        Some((file.path.clone(), slice))
+    }
+
+    /// 按虚拟路径或 `/proc/self/fd/<N>` 读取文件字节（供动态 `dlopen` 加载器使用）
+    pub fn read_file_bytes_with_name(&mut self, raw_path: &str) -> Option<(String, Vec<u8>)> {
+        let path = self.normalize_path(raw_path);
+        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
+            if let Ok(fd) = fd_str.parse::<i32>() {
+                return self.read_fd_bytes(fd, 0);
+            }
+            return None;
+        }
+        if let Some(data) = self.overlay_files.get(&path) {
+            return Some((path, data.clone()));
+        }
+        if self.is_tt_replaying() {
+            return self
+                .replay_host_files
+                .get(&path)
+                .map(|data| (path, data.clone()));
+        }
+        for (prefix, host_root) in &self.sysroot_mounts {
+            if let Some(rel) = Self::strip_mount_prefix(&path, prefix) {
+                let host_path = host_root.join(rel);
+                if let Ok(data) = fs::read(&host_path) {
+                    if let Some(bus) = &self.tt_bus {
+                        bus.record_host_file(&path, &data);
+                    }
+                    return Some((path, data));
+                }
+            }
+        }
+        None
     }
 
     fn alloc_fd(&mut self, path: String, kind: OpenFileKind) -> i64 {
@@ -1720,7 +1823,7 @@ impl VirtualFs {
         EBADF
     }
 
-    /// 将 `mmap` 脏页写回 Overlay 文件（即使原 FD 已关闭也能按路径写回）
+    /// 将 `mmap` 脏页写回 Overlay 文件或 memfd（即使原 FD 已关闭也能按路径写回 Overlay）
     pub fn write_at_path(&mut self, raw_path: &str, offset: usize, bytes: &[u8]) {
         let path = self.normalize_path(raw_path);
         if let Some(data) = self.overlay_files.get_mut(&path) {
@@ -1729,6 +1832,21 @@ impl VirtualFs {
                 data.resize(end, 0);
             }
             data[offset..end].copy_from_slice(bytes);
+            return;
+        }
+        if path.starts_with("/memfd:") {
+            for file in self.fds.values_mut() {
+                if file.path == path {
+                    if let OpenFileKind::Buffer { data, .. } = &mut file.kind {
+                        let end = offset + bytes.len();
+                        if end > data.len() {
+                            data.resize(end, 0);
+                        }
+                        data[offset..end].copy_from_slice(bytes);
+                    }
+                    break;
+                }
+            }
         }
     }
 

@@ -32,7 +32,7 @@ use crate::jni::types::{
 };
 use crate::loader::dex::{DexClassInfo, DexFieldInfo, DexMethodInfo, DexValue};
 use crate::loader::elf::LoadedModule;
-use crate::loader::linker::LinkerTapeState;
+use crate::loader::linker::{DynamicLibraryCapture, LinkerTapeState};
 use crate::loader::trampoline::{
     AssetDirStream, AssetStream, DirStream, DlModuleEntry, MmapFileBacking, PropInfoEntry,
     StdioStream, TrampolineTapeState, TRAMPOLINE_SIZE,
@@ -49,7 +49,7 @@ use crate::os::vfs::{OpenFile, OpenFileKind, VfsTapeState};
 
 /// 磁带文件魔数与版本号
 pub const TAPE_MAGIC: &[u8; 8] = b"RTAPE001";
-pub const TAPE_VERSION: u32 = 4;
+pub const TAPE_VERSION: u32 = 5;
 const TAPE_FLAG_ZLIB: u32 = 1 << 0;
 
 const CHUNK_BASE_CHECKPOINT: u32 = 1;
@@ -1242,6 +1242,14 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.str(alias)?;
         w.str(canonical)?;
     }
+    w.len_u32(c.linker.dynamic_captures.len())?;
+    for cap in &c.linker.dynamic_captures {
+        w.str(&cap.name)?;
+        w.str(&cap.path)?;
+        w.u64(cap.base_addr);
+        w.u64(cap.image_size);
+        w.bytes(&cap.bytes)?;
+    }
 
     // 6. Trampolines
     w.len_u32(c.trampolines.slot_names.len())?;
@@ -1323,6 +1331,10 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
     w.len_u32(c.trampolines.loaded_modules.len())?;
     for m in &c.trampolines.loaded_modules {
         w.str(&m.name)?;
+        w.len_u32(m.aliases.len())?;
+        for a in &m.aliases {
+            w.str(a)?;
+        }
         w.u64(m.base_addr);
         w.u64(m.image_size);
         w.u64(m.phdr_addr);
@@ -1715,6 +1727,17 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     for _ in 0..al_len {
         aliases.push((r.str()?, r.str()?));
     }
+    let (dc_len, dc_cap) = r.read_count(28)?;
+    let mut dynamic_captures = Vec::with_capacity(dc_cap);
+    for _ in 0..dc_len {
+        dynamic_captures.push(DynamicLibraryCapture {
+            name: r.str()?,
+            path: r.str()?,
+            base_addr: r.u64()?,
+            image_size: r.u64()?,
+            bytes: r.bytes()?,
+        });
+    }
     let linker = LinkerTapeState {
         modules,
         aliases,
@@ -1725,6 +1748,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         next_tls_offset,
         search_paths,
         memory_libs,
+        dynamic_captures,
     };
 
     // 6. Trampolines
@@ -1859,6 +1883,11 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     let mut loaded_modules = Vec::with_capacity(dl_cap);
     for _ in 0..dl_len {
         let name = r.str()?;
+        let (ma_len, ma_cap) = r.read_count(4)?;
+        let mut mod_aliases = Vec::with_capacity(ma_cap);
+        for _ in 0..ma_len {
+            mod_aliases.push(r.str()?);
+        }
         let base_addr = r.u64()?;
         let image_size = r.u64()?;
         let phdr_addr = r.u64()?;
@@ -1870,6 +1899,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         }
         loaded_modules.push(DlModuleEntry {
             name,
+            aliases: mod_aliases,
             base_addr,
             image_size,
             phdr_addr,

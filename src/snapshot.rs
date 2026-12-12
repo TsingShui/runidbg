@@ -6,6 +6,7 @@ use crate::error::EmuResult;
 use crate::jni::env::{JniSnapshot, JniVm};
 use crate::loader::trampoline::{TrampolineSnapshot, TrampolineTable};
 use crate::memory::{HeapSnapshot, MemoryManager};
+use crate::native_hooks::NativeHookStateSnapshot;
 use crate::os::vfs::{VfsFdSnapshot, VirtualFs};
 
 /// 完整虚拟机状态快照（CPU 全量寄存器 + 可写内存页镜像 + 模拟堆分配器元数据 + 可选 JNI 引用表 + HLE 句柄表 + VFS FD 表）
@@ -21,6 +22,7 @@ pub struct EmuSnapshot {
     jni: Option<JniSnapshot>,
     trampolines: Option<TrampolineSnapshot>,
     vfs_fds: Option<VfsFdSnapshot>,
+    native_hooks: Option<NativeHookStateSnapshot>,
 }
 
 impl EmuSnapshot {
@@ -83,7 +85,16 @@ impl EmuSnapshot {
             jni,
             trampolines,
             vfs_fds,
+            native_hooks: None,
         })
+    }
+
+    pub(crate) fn set_native_hooks(&mut self, hooks: NativeHookStateSnapshot) {
+        self.native_hooks = Some(hooks);
+    }
+
+    pub(crate) fn native_hooks(&self) -> Option<&NativeHookStateSnapshot> {
+        self.native_hooks.as_ref()
     }
 
     /// 极速回滚 CPU 寄存器与全部可写内存页到快照时刻（底层兼容接口）
@@ -120,7 +131,14 @@ impl EmuSnapshot {
     pub(crate) fn restore_full_with_trampolines<B, D>(
         &self,
         uc: &mut B,
-        get_state: impl Fn(&mut D) -> (&mut MemoryManager, &mut JniVm, &mut TrampolineTable, &mut VirtualFs),
+        get_state: impl Fn(
+            &mut D,
+        ) -> (
+            &mut MemoryManager,
+            &mut JniVm,
+            &mut TrampolineTable,
+            &mut VirtualFs,
+        ),
     ) -> EmuResult<()>
     where
         B: BackendWithData<D> + ?Sized,

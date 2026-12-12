@@ -1,6 +1,6 @@
+use crate::backend::CpuBackend;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use unicorn_engine::unicorn_const::Prot;
-use crate::backend::CpuBackend;
 
 use crate::error::{EmuError, EmuResult};
 
@@ -57,9 +57,21 @@ pub struct VmaRegion {
 impl VmaRegion {
     /// 格式化为标准 Linux `/proc/self/maps` 权限字段（如 `r-xp`、`rw-p`）
     fn perms_str(&self) -> String {
-        let r = if (self.perms.0 & Prot::READ.0) != 0 { 'r' } else { '-' };
-        let w = if (self.perms.0 & Prot::WRITE.0) != 0 { 'w' } else { '-' };
-        let x = if (self.perms.0 & Prot::EXEC.0) != 0 { 'x' } else { '-' };
+        let r = if (self.perms.0 & Prot::READ.0) != 0 {
+            'r'
+        } else {
+            '-'
+        };
+        let w = if (self.perms.0 & Prot::WRITE.0) != 0 {
+            'w'
+        } else {
+            '-'
+        };
+        let x = if (self.perms.0 & Prot::EXEC.0) != 0 {
+            'x'
+        } else {
+            '-'
+        };
         format!("{r}{w}{x}p")
     }
 }
@@ -116,13 +128,14 @@ impl BumpAllocator {
                 requested: size,
                 available,
             })?;
-        let alloc_size = total_req
-            .checked_add(15)
-            .map(|v| v & !15u64)
-            .ok_or(EmuError::OutOfMemory {
-                requested: size,
-                available,
-            })?;
+        let alloc_size =
+            total_req
+                .checked_add(15)
+                .map(|v| v & !15u64)
+                .ok_or(EmuError::OutOfMemory {
+                    requested: size,
+                    available,
+                })?;
 
         let align_raw_for = |start: u64| -> Option<u64> {
             let with_prefix = start.checked_add(prefix)?;
@@ -456,7 +469,12 @@ impl MemoryManager {
     }
 
     /// 模拟 Linux `munmap`：解除指定页范围映射并清理 VMA 元数据
-    pub fn munmap<B: CpuBackend + ?Sized>(&mut self, uc: &mut B, addr: u64, size: u64) -> EmuResult<()> {
+    pub fn munmap<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        addr: u64,
+        size: u64,
+    ) -> EmuResult<()> {
         if size == 0 {
             return Ok(());
         }
@@ -497,6 +515,7 @@ impl MemoryManager {
         let end = align_up(addr + size, PAGE_SIZE);
 
         uc.mem_protect(start, end - start, perms)?;
+        let _ = uc.flush_cache(start, end);
 
         // 更新受影响区间的权限（支持区间分裂）
         let overlapping: Vec<VmaRegion> = self
@@ -543,6 +562,17 @@ impl MemoryManager {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
 
         Ok(())
+    }
+
+    /// 判断指定地址区间是否与任意可执行 VMA 重叠（供代码页写入自动刷清 JIT 缓存）
+    pub fn has_exec_page_in(&self, addr: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let end = addr.saturating_add(size);
+        self.regions
+            .values()
+            .any(|r| r.start < end && r.end > addr && (r.perms.0 & Prot::EXEC.0) != 0)
     }
 
     /// 模拟 Linux `brk` 系统调用：查询或扩展堆边界
@@ -792,9 +822,7 @@ impl MemoryManager {
         if (HOST_SCRATCH_BASE..HOST_SCRATCH_BASE + HOST_SCRATCH_SIZE).contains(&ptr) {
             return self.host_scratch.free(ptr);
         }
-        if ptr >= self.heap.base() + HEAP_HEADER_SIZE
-            && self.heap.free(ptr - HEAP_HEADER_SIZE)
-        {
+        if ptr >= self.heap.base() + HEAP_HEADER_SIZE && self.heap.free(ptr - HEAP_HEADER_SIZE) {
             return true;
         }
         self.heap.free(ptr)
@@ -960,9 +988,7 @@ impl MemoryManager {
         }
         for &p in target_pages.keys() {
             if (p & (PAGE_SIZE - 1)) != 0 || !(MIN_GUEST_VA..MAX_GUEST_VA).contains(&p) {
-                return Err(EmuError::Backend(format!(
-                    "磁带包含非法页地址: 0x{p:x}"
-                )));
+                return Err(EmuError::Backend(format!("磁带包含非法页地址: 0x{p:x}")));
             }
             desired_pages.insert(p);
             page_perms.entry(p).or_insert(Prot::ALL);
@@ -1076,14 +1102,24 @@ impl MemoryManager {
     }
 
     /// 读取指定地址内存到新 Vec
-    pub fn read<B: CpuBackend + ?Sized>(&self, uc: &B, addr: u64, size: usize) -> EmuResult<Vec<u8>> {
+    pub fn read<B: CpuBackend + ?Sized>(
+        &self,
+        uc: &B,
+        addr: u64,
+        size: usize,
+    ) -> EmuResult<Vec<u8>> {
         let mut buf = vec![0u8; size];
         self.read_into(uc, addr, &mut buf)?;
         Ok(buf)
     }
 
     /// 零分配读取指定地址内存到已有切片
-    pub fn read_into<B: CpuBackend + ?Sized>(&self, uc: &B, addr: u64, buf: &mut [u8]) -> EmuResult<()> {
+    pub fn read_into<B: CpuBackend + ?Sized>(
+        &self,
+        uc: &B,
+        addr: u64,
+        buf: &mut [u8],
+    ) -> EmuResult<()> {
         uc.mem_read(addr, buf)
             .map_err(|_| EmuError::UnmappedMemory {
                 addr,
@@ -1092,7 +1128,12 @@ impl MemoryManager {
     }
 
     /// 向模拟内存写入字节切片
-    pub fn write<B: CpuBackend + ?Sized>(&self, uc: &mut B, addr: u64, data: &[u8]) -> EmuResult<()> {
+    pub fn write<B: CpuBackend + ?Sized>(
+        &self,
+        uc: &mut B,
+        addr: u64,
+        data: &[u8],
+    ) -> EmuResult<()> {
         uc.mem_write(addr, data)
             .map_err(|_| EmuError::UnmappedMemory {
                 addr,
@@ -1108,12 +1149,22 @@ impl MemoryManager {
     }
 
     /// 写入小端 64 位整数
-    pub fn write_u64<B: CpuBackend + ?Sized>(&self, uc: &mut B, addr: u64, val: u64) -> EmuResult<()> {
+    pub fn write_u64<B: CpuBackend + ?Sized>(
+        &self,
+        uc: &mut B,
+        addr: u64,
+        val: u64,
+    ) -> EmuResult<()> {
         self.write(uc, addr, &val.to_le_bytes())
     }
 
     /// 写入小端 32 位整数
-    pub fn write_u32<B: CpuBackend + ?Sized>(&self, uc: &mut B, addr: u64, val: u32) -> EmuResult<()> {
+    pub fn write_u32<B: CpuBackend + ?Sized>(
+        &self,
+        uc: &mut B,
+        addr: u64,
+        val: u32,
+    ) -> EmuResult<()> {
         self.write(uc, addr, &val.to_le_bytes())
     }
 
@@ -1156,7 +1207,12 @@ impl MemoryManager {
     }
 
     /// 向模拟内存写入以 `\0` 结尾的 C 字符串
-    pub fn write_c_string<B: CpuBackend + ?Sized>(&self, uc: &mut B, addr: u64, s: &str) -> EmuResult<()> {
+    pub fn write_c_string<B: CpuBackend + ?Sized>(
+        &self,
+        uc: &mut B,
+        addr: u64,
+        s: &str,
+    ) -> EmuResult<()> {
         let mut buf = Vec::with_capacity(s.len() + 1);
         buf.extend_from_slice(s.as_bytes());
         buf.push(0);

@@ -84,6 +84,7 @@ pub const SYS_MADVISE: u64 = 233;
 pub const SYS_ACCEPT4: u64 = 242;
 pub const SYS_PRLIMIT64: u64 = 261;
 pub const SYS_GETRANDOM: u64 = 278;
+pub const SYS_MEMFD_CREATE: u64 = 279;
 pub const SYS_MKDIRAT: u64 = 34;
 pub const SYS_UNLINKAT: u64 = 35;
 pub const SYS_STATFS: u64 = 43;
@@ -815,10 +816,24 @@ where
             let aligned_addr = align_down(args[0], PAGE_SIZE);
             let aligned_len = align_up(args[1], PAGE_SIZE);
             let perms = linux_prot_to_uc(args[2]);
-            if aligned_len > 0 && uc.mem_protect(aligned_addr, aligned_len, perms).is_err() {
-                return EINVAL;
+            if aligned_len > 0 {
+                let mut tmp_mem =
+                    std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
+                let res = tmp_mem.mprotect(uc, aligned_addr, aligned_len, perms);
+                *get_state(uc.get_data_mut()).0 = tmp_mem;
+                if res.is_err() {
+                    return EINVAL;
+                }
             }
             0
+        }
+        SYS_MEMFD_CREATE => {
+            if args[0] == 0 {
+                return -14; // -EFAULT
+            }
+            let name = read_guest_c_string(uc, args[0], 256);
+            let flags = args[1] as u32;
+            get_state(uc.get_data_mut()).1.memfd_create(&name, flags)
         }
         SYS_SCHED_YIELD => {
             let (_, _, threads, _) = get_state(uc.get_data_mut());
