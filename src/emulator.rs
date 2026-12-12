@@ -1858,14 +1858,14 @@ impl AndroidEmulator {
             std::rc::Rc<std::cell::Cell<u64>>,
             std::rc::Rc<std::cell::Cell<usize>>,
         )>,
-    ) -> (u64, usize, bool) {
+    ) -> (u64, usize) {
         if let Some((hook, count, bp_idx)) = counter {
             if let Some(uc) = self.engine.as_unicorn_mut() {
                 let _ = uc.remove_hook(hook);
             }
-            (count.get(), bp_idx.get(), true)
+            (count.get(), bp_idx.get())
         } else {
-            (0, 0, false)
+            (0, 0)
         }
     }
 
@@ -2391,17 +2391,9 @@ impl AndroidEmulator {
             })()
         };
 
-        let (mut insn_count, next_bp_idx, had_hook) = self.finish_ext_insn_counter(counter);
+        let (insn_count, next_bp_idx) = self.finish_ext_insn_counter(counter);
 
         if let Ok(LoopOutcome::YieldJni) = outcome {
-            if had_hook {
-                insn_count += 1;
-                if trace_limit != 0 && insn_count == u64::from(trace_limit) {
-                    if let Some(uc) = self.engine.as_unicorn_mut() {
-                        uc.get_data().tracer.switch_handle().set_active(false);
-                    }
-                }
-            }
             let pending = self
                 .engine
                 .get_data_mut()

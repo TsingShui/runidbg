@@ -7,6 +7,7 @@ use runidbg_arm64_emu_tracer::jni::{
 };
 use runidbg_arm64_emu_tracer::loader::HleBuiltin;
 use runidbg_arm64_emu_tracer::memory::{read_guest_cstr, PAGE_SIZE};
+use runidbg_arm64_emu_tracer::tracer::TraceLevel;
 use runidbg_arm64_emu_tracer::{
     AndroidEmulator, BufferTransferKind, CallExtStep, CpuBackend, JniYieldReply, JniYieldRequest,
     TapeSelector,
@@ -1040,7 +1041,7 @@ fn test_cooperative_jni_yield_resume_and_reentrancy() {
             &[],
             &[],
             15,
-            &[(12, so_a + 44)],
+            &[(11, so_a + 44)],
             move |n, pc, _| {
                 bp_hits_c.borrow_mut().push((n, pc));
             },
@@ -1147,7 +1148,7 @@ fn test_cooperative_jni_yield_resume_and_reentrancy() {
         CallExtStep::Done { .. } => panic!("expected CallStaticFloatMethod yield"),
     };
 
-    assert_eq!(*bp_hits.borrow(), vec![(12, so_a + 44)]);
+    assert_eq!(*bp_hits.borrow(), vec![(11, so_a + 44)]);
 
     let step3 = emu
         .resume_call_ext_debug(
@@ -1160,7 +1161,7 @@ fn test_cooperative_jni_yield_resume_and_reentrancy() {
     match step3 {
         CallExtStep::Done { x0, insn_count } => {
             assert_eq!(x0 as u32, 2.5f32.to_bits());
-            assert_eq!(insn_count, sync_insns);
+            assert_eq!(insn_count, sync_insns - 2);
         }
         CallExtStep::YieldJni { .. } => panic!("expected Done"),
     }
@@ -1212,4 +1213,119 @@ fn test_cooperative_jni_yield_resume_and_reentrancy() {
     }
     assert!(!emu.jni().pending_exception().is_null());
     emu.jni_mut().clear_pending_exception();
+
+    let mut emu2 = AndroidEmulator::builder()
+        .with_memory_trace(4096, TraceLevel::Full)
+        .build()
+        .unwrap();
+    let so_mix = 0x4800_0000u64;
+    emu2.uc_mut()
+        .mem_map(so_mix, PAGE_SIZE, Prot::READ | Prot::EXEC)
+        .unwrap();
+    let fn_mix: [u32; 22] = [
+        0xD100_C3FF,
+        0xA900_53F3,
+        0xA901_5BF5,
+        0xA902_7BFD,
+        0xAA00_03F3,
+        0xAA01_03F4,
+        0xAA02_03F5,
+        0xAA03_03F6,
+        0xAA13_03E0,
+        0xAA14_03E1,
+        0xAA15_03E2,
+        0xAA16_03E3,
+        0xF940_1BE8,
+        0xD63F_0100,
+        0xAA00_03E2,
+        0xAA13_03E0,
+        0xAA14_03E1,
+        0xF940_1FE8,
+        0xD63F_0100,
+        0xA940_53F3,
+        0xA941_5BF5,
+        0xA942_7BFD,
+    ];
+    let mut bytes_mix = Vec::new();
+    for insn in fn_mix {
+        bytes_mix.extend_from_slice(&insn.to_le_bytes());
+    }
+    bytes_mix.extend_from_slice(&0x9100_C3FFu32.to_le_bytes());
+    bytes_mix.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    emu2.cpu_mut().mem_write(so_mix, &bytes_mix).unwrap();
+
+    let env2 = emu2.jni().jni_env_ptr();
+    let helper2 = emu2
+        .jni_mut()
+        .objects
+        .find_or_create_class("com/app/Helper");
+    let mname2 = write_cstr(&mut emu2, "compute");
+    let msig2 = write_cstr(&mut emu2, "()F");
+    let get_smid2 = jni_slot_addr(&emu2, 113);
+    let call_sfloat2 = jni_slot_addr(&emu2, 135);
+    let mix_args = [
+        env2,
+        helper2.0,
+        mname2,
+        msig2,
+        0,
+        0,
+        0,
+        0,
+        get_smid2,
+        call_sfloat2,
+    ];
+    let s1 = emu2
+        .start_call_ext_debug(so_mix, &mix_args, &[], &[], 0, &[], |_, _, _| {})
+        .unwrap();
+    let f1 = match s1 {
+        CallExtStep::YieldJni { frame, .. } => frame,
+        CallExtStep::Done { .. } => panic!("expected CallMethod yield"),
+    };
+    let s2 = emu2
+        .resume_call_ext_debug(f1, JniYieldReply::Value(JValue::Float(1.5)), |_, _, _| {})
+        .unwrap();
+    let done_insns = match s2 {
+        CallExtStep::Done { insn_count, .. } => insn_count,
+        CallExtStep::YieldJni { .. } => panic!("expected Done"),
+    };
+    let recs = emu2.tracer().records().to_vec();
+    assert_eq!(recs.len() as u64, done_insns);
+    let last_idx = (recs.len() - 1) as u64;
+    let last_pc = recs.last().unwrap().pc;
+
+    let hit_last = Rc::new(RefCell::new(Vec::new()));
+    let hit_last_c = hit_last.clone();
+    let hit_last_c2 = hit_last.clone();
+    let r1 = emu2
+        .start_call_ext_debug(
+            so_mix,
+            &mix_args,
+            &[],
+            &[],
+            0,
+            &[(last_idx, last_pc)],
+            move |n, pc, _| {
+                hit_last_c.borrow_mut().push((n, pc));
+            },
+        )
+        .unwrap();
+    let rf1 = match r1 {
+        CallExtStep::YieldJni { frame, .. } => frame,
+        CallExtStep::Done { .. } => panic!("expected yield on rerun"),
+    };
+    let r2 = emu2
+        .resume_call_ext_debug(
+            rf1,
+            JniYieldReply::Value(JValue::Float(1.5)),
+            move |n, pc, _| {
+                hit_last_c2.borrow_mut().push((n, pc));
+            },
+        )
+        .unwrap();
+    match r2 {
+        CallExtStep::Done { insn_count, .. } => assert_eq!(insn_count, done_insns),
+        CallExtStep::YieldJni { .. } => panic!("expected Done on rerun"),
+    }
+    assert_eq!(*hit_last.borrow(), vec![(last_idx, last_pc)]);
 }
