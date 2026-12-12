@@ -317,6 +317,11 @@ impl VirtualFs {
         self.buffer_observer.is_some()
     }
 
+    #[inline]
+    pub fn active_trace_insn(&self) -> Option<usize> {
+        self.active_trace_insn
+    }
+
     pub(crate) fn notify_buffer_transfer(
         &mut self,
         kind: BufferTransferKind,

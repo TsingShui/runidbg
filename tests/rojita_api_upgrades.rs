@@ -7,7 +7,10 @@ use runidbg_arm64_emu_tracer::jni::{
 };
 use runidbg_arm64_emu_tracer::loader::HleBuiltin;
 use runidbg_arm64_emu_tracer::memory::{read_guest_cstr, PAGE_SIZE};
-use runidbg_arm64_emu_tracer::{AndroidEmulator, BufferTransferKind, CpuBackend, TapeSelector};
+use runidbg_arm64_emu_tracer::{
+    AndroidEmulator, BufferTransferKind, CallExtStep, CpuBackend, JniYieldReply, JniYieldRequest,
+    TapeSelector,
+};
 use unicorn_engine::unicorn_const::Prot;
 
 fn alloc_rw(emu: &mut AndroidEmulator, size: usize) -> u64 {
@@ -910,4 +913,303 @@ fn test_debug_hook_linker_heap_and_defer_fields() {
     emu.jni_mut().defer_fields_to_handler = false;
     emu.seek_tape(&tape, &TapeSelector::Latest).unwrap();
     assert!(emu.jni().defer_fields_to_handler);
+}
+
+#[test]
+fn test_cooperative_jni_yield_resume_and_reentrancy() {
+    let mut emu = AndroidEmulator::builder().build().unwrap();
+    emu.attach_tracer(0, u64::MAX).unwrap();
+    assert!(emu.vfs().active_trace_insn().is_none());
+
+    emu.jni_mut().defer_fields_to_handler = true;
+    emu.jni_mut().jni_tracer.enabled = true;
+
+    let so_a = 0x4700_0000u64;
+    let so_c = 0x4701_0000u64;
+    emu.uc_mut()
+        .mem_map(so_a, PAGE_SIZE, Prot::READ | Prot::EXEC)
+        .unwrap();
+    emu.uc_mut()
+        .mem_map(so_c, PAGE_SIZE, Prot::READ | Prot::EXEC)
+        .unwrap();
+
+    let fn_a: [u32; 22] = [
+        0xD100_C3FF,
+        0xA900_53F3,
+        0xA901_5BF5,
+        0xA902_7BFD,
+        0xAA00_03F3,
+        0xAA01_03F4,
+        0xAA02_03F5,
+        0xAA03_03F6,
+        0xAA13_03E0,
+        0xAA14_03E1,
+        0xD63F_02C0,
+        0xAA00_03F4,
+        0xAA13_03E0,
+        0xAA14_03E1,
+        0xAA15_03E2,
+        0xF940_1BE8,
+        0xD63F_0100,
+        0x1E26_0000,
+        0xA940_53F3,
+        0xA941_5BF5,
+        0xA942_7BFD,
+        0x9100_C3FF,
+    ];
+    let mut bytes_a = Vec::new();
+    for insn in fn_a {
+        bytes_a.extend_from_slice(&insn.to_le_bytes());
+    }
+    bytes_a.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    emu.cpu_mut().mem_write(so_a, &bytes_a).unwrap();
+
+    let fn_c: [u32; 7] = [
+        0xD100_43FF,
+        0xA900_7BFD,
+        0xD63F_0060,
+        0x9100_1C00,
+        0xA940_7BFD,
+        0x9100_43FF,
+        0xD65F_03C0,
+    ];
+    let mut bytes_c = Vec::new();
+    for insn in fn_c {
+        bytes_c.extend_from_slice(&insn.to_le_bytes());
+    }
+    emu.cpu_mut().mem_write(so_c, &bytes_c).unwrap();
+
+    let env_ptr = emu.jni().jni_env_ptr();
+    let find_cls_fn = jni_slot_addr(&emu, 6);
+    let get_smid_fn = jni_slot_addr(&emu, 113);
+    let call_sfloat_fn = jni_slot_addr(&emu, 135);
+    let get_sfid_fn = jni_slot_addr(&emu, 144);
+    let get_sint_fn = jni_slot_addr(&emu, 150);
+
+    let cls_name_ptr = write_cstr(&mut emu, "com/app/Widget");
+    let helper_cls = emu.jni_mut().objects.find_or_create_class("com/app/Helper");
+    let mname = write_cstr(&mut emu, "compute");
+    let msig = write_cstr(&mut emu, "()F");
+    let mid_float = emu
+        .call_address(get_smid_fn, &[env_ptr, helper_cls.0, mname, msig])
+        .unwrap();
+    let fname = write_cstr(&mut emu, "VAL");
+    let fsig = write_cstr(&mut emu, "I");
+    let fid_int = emu
+        .call_address(get_sfid_fn, &[env_ptr, helper_cls.0, fname, fsig])
+        .unwrap();
+
+    let (_, sync_insns) = emu
+        .call_address_ext_debug(
+            so_a,
+            &[
+                env_ptr,
+                cls_name_ptr,
+                mid_float,
+                find_cls_fn,
+                0,
+                0,
+                0,
+                0,
+                call_sfloat_fn,
+            ],
+            &[],
+            &[],
+            0,
+            &[],
+            |_, _, _| {},
+        )
+        .unwrap();
+
+    let bp_hits = Rc::new(RefCell::new(Vec::new()));
+    let bp_hits_c = bp_hits.clone();
+    let step1 = emu
+        .start_call_ext_debug(
+            so_a,
+            &[
+                env_ptr,
+                cls_name_ptr,
+                mid_float,
+                find_cls_fn,
+                0,
+                0,
+                0,
+                0,
+                call_sfloat_fn,
+            ],
+            &[],
+            &[],
+            15,
+            &[(12, so_a + 44)],
+            move |n, pc, _| {
+                bp_hits_c.borrow_mut().push((n, pc));
+            },
+        )
+        .unwrap();
+
+    let frame1 = match step1 {
+        CallExtStep::YieldJni { request, frame } => {
+            match request {
+                JniYieldRequest::FindClass { name } => assert_eq!(name, "com/app/Widget"),
+                other => panic!("expected FindClass yield, got {other:?}"),
+            }
+            assert_eq!(frame.lr(), so_a + 44);
+            assert!(frame.trace_insn().is_some());
+            frame
+        }
+        CallExtStep::Done { .. } => panic!("expected FindClass yield"),
+    };
+
+    let tmp_heap = emu.alloc_heap(64).unwrap();
+    assert_ne!(tmp_heap, 0);
+    assert!(emu.free_heap(tmp_heap));
+    let mid_tape = emu.capture_tape("mid_yield").unwrap();
+    assert_eq!(mid_tape.len(), 1);
+
+    let step_c1 = emu
+        .start_call_ext_debug(
+            so_c,
+            &[env_ptr, helper_cls.0, fid_int, get_sint_fn],
+            &[],
+            &[],
+            0,
+            &[],
+            |_, _, _| {},
+        )
+        .unwrap();
+    let frame_c1 = match step_c1 {
+        CallExtStep::YieldJni { request, frame } => {
+            match request {
+                JniYieldRequest::GetField {
+                    class_name,
+                    obj,
+                    field,
+                } => {
+                    assert_eq!(class_name, "com/app/Helper");
+                    assert!(obj.is_none());
+                    assert_eq!(field.name, "VAL");
+                }
+                other => panic!("expected GetField yield, got {other:?}"),
+            }
+            frame
+        }
+        CallExtStep::Done { .. } => panic!("expected GetStaticIntField yield in SO(C)"),
+    };
+    let step_c2 = emu
+        .resume_call_ext_debug(
+            frame_c1,
+            JniYieldReply::Value(JValue::Int(70)),
+            |_, _, _| {},
+        )
+        .unwrap();
+    match step_c2 {
+        CallExtStep::Done { x0, insn_count } => {
+            assert_eq!(x0, 77);
+            assert!(insn_count >= 7);
+        }
+        CallExtStep::YieldJni { .. } => panic!("expected SO(C) Done"),
+    }
+
+    let widget_cls = emu.jni_mut().objects.find_or_create_class("com/app/Widget");
+    let bp_hits_c2 = bp_hits.clone();
+    let step2 = emu
+        .resume_call_ext_debug(
+            frame1,
+            JniYieldReply::Value(JValue::Object(widget_cls)),
+            move |n, pc, _| {
+                bp_hits_c2.borrow_mut().push((n, pc));
+            },
+        )
+        .unwrap();
+
+    let frame2 = match step2 {
+        CallExtStep::YieldJni { request, frame } => {
+            match request {
+                JniYieldRequest::CallMethod {
+                    class_name,
+                    obj,
+                    nonvirtual,
+                    method,
+                    args,
+                    ret_sig,
+                } => {
+                    assert_eq!(class_name, "com/app/Widget");
+                    assert!(obj.is_none());
+                    assert!(!nonvirtual);
+                    assert_eq!(method.name, "compute");
+                    assert!(args.is_empty());
+                    assert_eq!(ret_sig, 'F');
+                }
+                other => panic!("expected CallMethod yield, got {other:?}"),
+            }
+            frame
+        }
+        CallExtStep::Done { .. } => panic!("expected CallStaticFloatMethod yield"),
+    };
+
+    assert_eq!(*bp_hits.borrow(), vec![(12, so_a + 44)]);
+
+    let step3 = emu
+        .resume_call_ext_debug(
+            frame2,
+            JniYieldReply::Value(JValue::Float(2.5)),
+            |_, _, _| {},
+        )
+        .unwrap();
+
+    match step3 {
+        CallExtStep::Done { x0, insn_count } => {
+            assert_eq!(x0 as u32, 2.5f32.to_bits());
+            assert_eq!(insn_count, sync_insns);
+        }
+        CallExtStep::YieldJni { .. } => panic!("expected Done"),
+    }
+
+    assert!(!emu.tracer().is_active());
+    assert!(emu
+        .jni()
+        .jni_tracer
+        .events()
+        .iter()
+        .any(|e| e.op == "FindClass" && e.class_name == "com/app/Widget"));
+    assert!(emu
+        .jni()
+        .jni_tracer
+        .events()
+        .iter()
+        .any(|e| e.op == "CallStaticFloatMethod" && e.member == "compute"));
+
+    let exc_cls = emu
+        .jni_mut()
+        .objects
+        .find_or_create_class("java/lang/Exception");
+    let exc_obj = emu.jni_mut().objects.add_local(JObject::Custom {
+        class_name: "java/lang/Exception".into(),
+        fields: Default::default(),
+    });
+    let step_exc = emu
+        .start_call_ext_debug(
+            so_c,
+            &[env_ptr, exc_cls.0, fid_int, get_sint_fn],
+            &[],
+            &[],
+            0,
+            &[],
+            |_, _, _| {},
+        )
+        .unwrap();
+    let frame_exc = match step_exc {
+        CallExtStep::YieldJni { frame, .. } => frame,
+        _ => panic!("expected yield"),
+    };
+    let done_exc = emu
+        .resume_call_ext_debug(frame_exc, JniYieldReply::Exception(exc_obj), |_, _, _| {})
+        .unwrap();
+    emu.jni_mut().objects.delete_local(exc_obj);
+    match done_exc {
+        CallExtStep::Done { x0, .. } => assert_eq!(x0, 7),
+        _ => panic!("expected Done"),
+    }
+    assert!(!emu.jni().pending_exception().is_null());
+    emu.jni_mut().clear_pending_exception();
 }

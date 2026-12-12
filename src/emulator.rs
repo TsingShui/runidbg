@@ -109,9 +109,77 @@ struct ExtDebugHook {
     on_pause: Box<dyn FnMut(u64, u64, &mut dyn CpuBackend)>,
 }
 
+struct OuterCallState {
+    outer_ctx: crate::backend::GenericCpuContext,
+    outer_tid: u64,
+    outer_errno_addr: u64,
+    outer_vfs_tid: u32,
+    outer_pending_yield: Option<ThreadYieldRequest>,
+    outer_manual_stop: bool,
+    outer_vfs_stop: bool,
+    outer_tt_stopped: bool,
+    outer_in_scheduler_loop: bool,
+    outer_yield_on_jni: bool,
+}
+
+struct ExtCallDepthGuard(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Drop for ExtCallDepthGuard {
+    fn drop(&mut self) {
+        let cur = self.0.get();
+        if cur > 0 {
+            self.0.set(cur - 1);
+        }
+    }
+}
+
+pub struct SuspendedExtCall {
+    saved_ctx: crate::backend::GenericCpuContext,
+    outer: Option<Box<OuterCallState>>,
+    active_tid: u64,
+    switches: usize,
+    remaining_us: Option<u64>,
+    trace_limit: u32,
+    breakpoints: Vec<(u64, u64)>,
+    next_bp_idx: usize,
+    insn_count: u64,
+    is_reentrant: bool,
+    prev_yield_on_jni: bool,
+    trace_insn: Option<usize>,
+    lr: u64,
+    meta: crate::jni::env::JniYieldMeta,
+    depth_guard: Option<ExtCallDepthGuard>,
+}
+
+impl SuspendedExtCall {
+    pub fn trace_insn(&self) -> Option<usize> {
+        self.trace_insn
+    }
+
+    pub fn lr(&self) -> u64 {
+        self.lr
+    }
+
+    pub fn insn_count(&self) -> u64 {
+        self.insn_count
+    }
+}
+
+pub enum CallExtStep {
+    Done {
+        x0: u64,
+        insn_count: u64,
+    },
+    YieldJni {
+        request: crate::jni::env::JniYieldRequest,
+        frame: SuspendedExtCall,
+    },
+}
+
 enum SchedStepResult {
     RetMagic,
     Yield(ThreadYieldRequest),
+    JniYield,
     ManualStop,
     EndWithoutRetMagic { end_pc: u64 },
     ExternalTimeout { pc: u64 },
@@ -220,7 +288,9 @@ fn attach_builtin_code_hooks(
                 let handle = uc.get_handle();
                 let d = uc.get_data_mut();
                 d.tracer.flush_pending_before_pc(handle, addr);
-                d.vfs.active_trace_insn = if d.vfs.has_buffer_observer() && d.tracer.is_active() {
+                d.vfs.active_trace_insn = if (d.vfs.has_buffer_observer() || d.jni.yield_on_jni)
+                    && d.tracer.is_active()
+                {
                     Some(d.tracer.records().len())
                 } else {
                     None
@@ -229,10 +299,14 @@ fn attach_builtin_code_hooks(
             crate::jni::env::dispatch_jni_slot_with_clock(uc, addr, &mut |s| {
                 (&mut s.jni, &mut s.mem, &mut s.vfs)
             });
+            let yielded = uc.get_data().jni.pending_yield.is_some();
             {
                 let d = uc.get_data_mut();
                 d.vfs.active_trace_insn = None;
                 d.tracer.mark_regs_dirty();
+            }
+            if yielded {
+                let _ = uc.emu_stop();
             }
         },
     )?;
@@ -576,6 +650,7 @@ impl AndroidEmulatorBuilder {
             exec_timeout_us: 0,
             max_instructions: 0,
             last_crash: None,
+            active_ext_call_depth: std::rc::Rc::new(std::cell::Cell::new(0)),
         };
 
         if self.auto_attach_trace {
@@ -607,6 +682,7 @@ pub struct AndroidEmulator {
     exec_timeout_us: u64,
     max_instructions: usize,
     last_crash: Option<CrashReport>,
+    active_ext_call_depth: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl AndroidEmulator {
@@ -928,7 +1004,7 @@ impl AndroidEmulator {
                         let retval = self.engine.reg_read(RegisterARM64::X0)?;
                         self.handle_worker_exit(next_tid, retval)?;
                     }
-                    SchedStepResult::ManualStop => {
+                    SchedStepResult::ManualStop | SchedStepResult::JniYield => {
                         let d = self.engine.get_data_mut();
                         d.manual_stop = false;
                         d.vfs.stop_requested = false;
@@ -1461,6 +1537,9 @@ impl AndroidEmulator {
             } else if let Some(ref rec) = self.tt_recorder {
                 rec.on_emu_exit();
             }
+            if self.engine.get_data().jni.pending_yield.is_some() {
+                return Ok(SchedStepResult::JniYield);
+            }
             let pending_yield = self
                 .engine
                 .get_data_mut()
@@ -1565,11 +1644,26 @@ impl AndroidEmulator {
                     }
                     SVC_IMM_JNI_TRAMPOLINE => {
                         let slot_addr = next_pc.wrapping_sub(4);
+                        {
+                            let d = self.engine.get_data_mut();
+                            d.vfs.active_trace_insn = if (d.vfs.has_buffer_observer()
+                                || d.jni.yield_on_jni)
+                                && d.tracer.is_active()
+                            {
+                                Some(d.tracer.records().len())
+                            } else {
+                                None
+                            };
+                        }
                         crate::jni::env::dispatch_jni_slot_with_clock(
                             &mut self.engine,
                             slot_addr,
                             &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
                         );
+                        self.engine.get_data_mut().vfs.active_trace_insn = None;
+                        if self.engine.get_data().jni.pending_yield.is_some() {
+                            return Ok(SchedStepResult::JniYield);
+                        }
                         if self.engine.get_data().manual_stop
                             || self.engine.get_data().vfs.stop_requested
                             || self.engine.is_stop_requested()
@@ -1698,8 +1792,16 @@ impl AndroidEmulator {
     fn install_ext_insn_counter(
         &mut self,
         count_insns: bool,
+        initial_count: u64,
+        initial_bp_idx: usize,
         debug: Option<ExtDebugHook>,
-    ) -> EmuResult<Option<(UcHookId, std::rc::Rc<std::cell::Cell<u64>>)>> {
+    ) -> EmuResult<
+        Option<(
+            UcHookId,
+            std::rc::Rc<std::cell::Cell<u64>>,
+            std::rc::Rc<std::cell::Cell<usize>>,
+        )>,
+    > {
         if !count_insns && debug.is_none() {
             return Ok(None);
         }
@@ -1711,19 +1813,26 @@ impl AndroidEmulator {
             }
             return Ok(None);
         };
-        let count = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let count = std::rc::Rc::new(std::cell::Cell::new(initial_count));
+        let bp_idx = std::rc::Rc::new(std::cell::Cell::new(initial_bp_idx));
         let c = count.clone();
+        let b = bp_idx.clone();
         let hook = if let Some(dbg) = debug {
             let switch = uc.get_data().tracer.switch_handle();
-            let mut stops = dbg.breakpoints.into_iter();
-            let mut next_bp = stops.next();
+            let breakpoints = dbg.breakpoints;
             let trace_limit = dbg.trace_limit;
             let mut on_pause = dbg.on_pause;
             uc.add_code_hook(1, 0, move |uc, pc, _| {
+                if uc.get_data().jni.pending_yield.is_some() {
+                    return;
+                }
                 let n = c.get();
-                if next_bp == Some((n, pc)) {
-                    next_bp = stops.next();
-                    on_pause(n, pc, uc);
+                let idx = b.get();
+                if let Some(&bp) = breakpoints.get(idx) {
+                    if bp == (n, pc) {
+                        b.set(idx + 1);
+                        on_pause(n, pc, uc);
+                    }
                 }
                 let next_n = n + 1;
                 c.set(next_n);
@@ -1732,24 +1841,31 @@ impl AndroidEmulator {
                 }
             })?
         } else {
-            uc.add_code_hook(1, 0, move |_, _, _| {
+            uc.add_code_hook(1, 0, move |uc, _, _| {
+                if uc.get_data().jni.pending_yield.is_some() {
+                    return;
+                }
                 c.set(c.get() + 1);
             })?
         };
-        Ok(Some((hook, count)))
+        Ok(Some((hook, count, bp_idx)))
     }
 
     fn finish_ext_insn_counter(
         &mut self,
-        counter: Option<(UcHookId, std::rc::Rc<std::cell::Cell<u64>>)>,
-    ) -> u64 {
-        if let Some((hook, count)) = counter {
+        counter: Option<(
+            UcHookId,
+            std::rc::Rc<std::cell::Cell<u64>>,
+            std::rc::Rc<std::cell::Cell<usize>>,
+        )>,
+    ) -> (u64, usize, bool) {
+        if let Some((hook, count, bp_idx)) = counter {
             if let Some(uc) = self.engine.as_unicorn_mut() {
                 let _ = uc.remove_hook(hook);
             }
-            count.get()
+            (count.get(), bp_idx.get(), true)
         } else {
-            0
+            (0, 0, false)
         }
     }
 
@@ -1798,13 +1914,14 @@ impl AndroidEmulator {
                 self.cpu.stack_top
             };
             self.prepare_call_ext_at(nested_sp, gp, fp, stack)?;
-            let counter = self.install_ext_insn_counter(count_insns, debug)?;
+            let counter = self.install_ext_insn_counter(count_insns, 0, 0, debug)?;
             let step_res = self.run_scheduled_step(pc, self.exec_timeout_us, self.max_instructions);
-            insn_count = self.finish_ext_insn_counter(counter);
+            insn_count = self.finish_ext_insn_counter(counter).0;
             match step_res? {
                 SchedStepResult::RetMagic
                 | SchedStepResult::ManualStop
-                | SchedStepResult::Yield(_) => self.engine.reg_read(RegisterARM64::X0),
+                | SchedStepResult::Yield(_)
+                | SchedStepResult::JniYield => self.engine.reg_read(RegisterARM64::X0),
                 SchedStepResult::EndWithoutRetMagic { end_pc } => {
                     let stopped = {
                         let d = self.engine.get_data();
@@ -1879,6 +1996,478 @@ impl AndroidEmulator {
         self.call_address_inner(pc, gp, fp, stack, true, Some(debug))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_call_ext_debug(
+        &mut self,
+        pc: u64,
+        gp: &[u64],
+        fp: &[u64],
+        stack: &[u8],
+        trace_limit: u32,
+        breakpoints: &[(u64, u64)],
+        on_pause: impl FnMut(u64, u64, &mut dyn CpuBackend) + 'static,
+    ) -> EmuResult<CallExtStep> {
+        self.flush_pending_fast_block();
+        let depth_cur = self.active_ext_call_depth.get();
+        self.active_ext_call_depth.set(depth_cur + 1);
+        let depth_guard = ExtCallDepthGuard(self.active_ext_call_depth.clone());
+
+        let is_reentrant =
+            self.engine.get_data().trampolines.threads.in_scheduler_loop || depth_cur > 0;
+        let breakpoints_vec = breakpoints.to_vec();
+        let on_pause_box: Box<dyn FnMut(u64, u64, &mut dyn CpuBackend)> = Box::new(on_pause);
+
+        if is_reentrant {
+            let outer_ctx = capture_generic_context(&self.engine)?;
+            let outer = {
+                let d = self.engine.get_data_mut();
+                let outer = Box::new(OuterCallState {
+                    outer_ctx,
+                    outer_tid: d.trampolines.threads.current_tid,
+                    outer_errno_addr: d.trampolines.errno_addr,
+                    outer_vfs_tid: d.vfs.tid,
+                    outer_pending_yield: d.trampolines.threads.pending_yield.take(),
+                    outer_manual_stop: d.manual_stop,
+                    outer_vfs_stop: d.vfs.stop_requested,
+                    outer_tt_stopped: d.tt_stopped_at_pc,
+                    outer_in_scheduler_loop: d.trampolines.threads.in_scheduler_loop,
+                    outer_yield_on_jni: d.jni.yield_on_jni,
+                });
+                d.trampolines.threads.in_scheduler_loop = false;
+                d.manual_stop = false;
+                d.vfs.stop_requested = false;
+                d.tt_stopped_at_pc = false;
+                d.jni.pending_yield = None;
+                d.jni.yield_on_jni = true;
+                outer
+            };
+            let nested_sp = if outer.outer_ctx.sp > 0x4000 {
+                (outer.outer_ctx.sp - 0x200) & !0xFu64
+            } else {
+                self.cpu.stack_top
+            };
+            if let Err(err) = self.prepare_call_ext_at(nested_sp, gp, fp, stack) {
+                self.restore_outer_call_state(&outer);
+                return Err(err);
+            }
+            let remaining_us = (self.exec_timeout_us > 0).then_some(self.exec_timeout_us);
+            let active_tid = outer.outer_tid;
+            let prev_yield = outer.outer_yield_on_jni;
+            return self.run_ext_debug_loop(
+                pc,
+                true,
+                prev_yield,
+                Some(outer),
+                depth_guard,
+                active_tid,
+                0,
+                remaining_us,
+                trace_limit,
+                breakpoints_vec,
+                0,
+                0,
+                on_pause_box,
+            );
+        }
+
+        let prev_yield_on_jni = {
+            let d = self.engine.get_data_mut();
+            let prev = d.jni.yield_on_jni;
+            d.trampolines.threads.ensure_main_thread(
+                self.cpu.stack_base,
+                self.cpu.stack_top,
+                self.cpu.tls_base,
+                self.cpu.errno_addr,
+            );
+            d.trampolines.threads.current_tid = MAIN_THREAD_TID;
+            d.trampolines.threads.pending_yield = None;
+            d.trampolines.errno_addr = self.cpu.errno_addr;
+            d.vfs.tid = MAIN_THREAD_TID as u32;
+            if let Some(mt) = d.trampolines.threads.thread_mut(MAIN_THREAD_TID) {
+                mt.state = ThreadBlockState::Running;
+                mt.saved_ctx = None;
+                mt.pending_resume_ret = None;
+                mt.pending_resume_errno = None;
+            }
+            d.manual_stop = false;
+            d.vfs.stop_requested = false;
+            d.tt_stopped_at_pc = false;
+            d.jni.pending_yield = None;
+            d.jni.yield_on_jni = true;
+            d.invalidate_all_tracer_insn_caches();
+            prev
+        };
+        if let Err(err) = self.swap_active_thread_tracer(MAIN_THREAD_TID) {
+            self.engine.get_data_mut().jni.yield_on_jni = prev_yield_on_jni;
+            return Err(err);
+        }
+        if let Err(err) = self.prepare_call_ext_at(self.cpu.stack_top, gp, fp, stack) {
+            self.engine.get_data_mut().jni.yield_on_jni = prev_yield_on_jni;
+            return Err(err);
+        }
+        self.last_crash = None;
+
+        if let Some(ref rec) = self.tt_recorder {
+            if rec.recorded_insns() > 0 {
+                self.engine.reg_write(RegisterARM64::PC, pc)?;
+                rec.record_call_boundary(&self.engine, &self.cpu, &self.linker)?;
+            }
+        }
+        self.engine
+            .get_data_mut()
+            .trampolines
+            .threads
+            .in_scheduler_loop = true;
+
+        let remaining_us = (self.exec_timeout_us > 0).then_some(self.exec_timeout_us);
+        self.run_ext_debug_loop(
+            pc,
+            false,
+            prev_yield_on_jni,
+            None,
+            depth_guard,
+            MAIN_THREAD_TID,
+            0,
+            remaining_us,
+            trace_limit,
+            breakpoints_vec,
+            0,
+            0,
+            on_pause_box,
+        )
+    }
+
+    pub fn resume_call_ext_debug(
+        &mut self,
+        mut frame: SuspendedExtCall,
+        reply: crate::jni::env::JniYieldReply,
+        on_pause: impl FnMut(u64, u64, &mut dyn CpuBackend) + 'static,
+    ) -> EmuResult<CallExtStep> {
+        self.flush_pending_fast_block();
+        let depth_guard = frame
+            .depth_guard
+            .take()
+            .unwrap_or_else(|| ExtCallDepthGuard(self.active_ext_call_depth.clone()));
+
+        if let Err(err) = restore_generic_context(&mut self.engine, &frame.saved_ctx) {
+            if let Some(ref outer) = frame.outer {
+                self.restore_outer_call_state(outer);
+            } else {
+                self.engine.get_data_mut().jni.yield_on_jni = frame.prev_yield_on_jni;
+            }
+            return Err(err);
+        }
+        let _ = self.swap_active_thread_tracer(frame.active_tid);
+        {
+            let d = self.engine.get_data_mut();
+            d.invalidate_all_tracer_insn_caches();
+            d.mark_all_tracers_regs_dirty();
+            d.trampolines.threads.in_scheduler_loop = !frame.is_reentrant;
+            d.trampolines.threads.current_tid = frame.active_tid;
+            d.trampolines.threads.pending_yield = None;
+            d.vfs.tid = frame.active_tid as u32;
+            if let Some(t) = d.trampolines.threads.thread(frame.active_tid) {
+                d.trampolines.errno_addr = t.errno_addr;
+            }
+            d.manual_stop = false;
+            d.vfs.stop_requested = false;
+            d.tt_stopped_at_pc = false;
+            d.jni.pending_yield = None;
+            d.jni.yield_on_jni = true;
+        }
+        if let Err(err) =
+            crate::jni::env::apply_jni_yield_reply(&mut self.engine, &frame.meta, reply, &mut |s| {
+                (&mut s.jni, &mut s.mem, Some(&mut s.vfs))
+            })
+        {
+            if let Some(ref outer) = frame.outer {
+                self.restore_outer_call_state(outer);
+            } else {
+                let d = self.engine.get_data_mut();
+                d.trampolines.threads.in_scheduler_loop = false;
+                d.jni.yield_on_jni = frame.prev_yield_on_jni;
+            }
+            return Err(err);
+        }
+        self.engine.reg_write(RegisterARM64::PC, frame.lr)?;
+
+        self.run_ext_debug_loop(
+            frame.lr,
+            frame.is_reentrant,
+            frame.prev_yield_on_jni,
+            frame.outer.take(),
+            depth_guard,
+            frame.active_tid,
+            frame.switches,
+            frame.remaining_us,
+            frame.trace_limit,
+            frame.breakpoints,
+            frame.next_bp_idx,
+            frame.insn_count,
+            Box::new(on_pause),
+        )
+    }
+
+    fn restore_outer_call_state(&mut self, outer: &OuterCallState) {
+        let _ = restore_generic_context(&mut self.engine, &outer.outer_ctx);
+        let _ = self.swap_active_thread_tracer(outer.outer_tid);
+        let d = self.engine.get_data_mut();
+        d.tracer.mark_regs_dirty();
+        d.trampolines.threads.in_scheduler_loop = outer.outer_in_scheduler_loop;
+        d.trampolines.threads.current_tid = outer.outer_tid;
+        d.trampolines.threads.pending_yield = outer.outer_pending_yield.clone();
+        d.trampolines.errno_addr = outer.outer_errno_addr;
+        d.vfs.tid = outer.outer_vfs_tid;
+        d.manual_stop = outer.outer_manual_stop;
+        d.vfs.stop_requested = outer.outer_vfs_stop;
+        d.tt_stopped_at_pc = outer.outer_tt_stopped;
+        d.jni.pending_yield = None;
+        d.jni.yield_on_jni = outer.outer_yield_on_jni;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_ext_debug_loop(
+        &mut self,
+        start_pc: u64,
+        is_reentrant: bool,
+        prev_yield_on_jni: bool,
+        outer: Option<Box<OuterCallState>>,
+        depth_guard: ExtCallDepthGuard,
+        mut active_tid: u64,
+        mut switches: usize,
+        remaining_us: Option<u64>,
+        trace_limit: u32,
+        breakpoints: Vec<(u64, u64)>,
+        initial_bp_idx: usize,
+        initial_count: u64,
+        on_pause: Box<dyn FnMut(u64, u64, &mut dyn CpuBackend)>,
+    ) -> EmuResult<CallExtStep> {
+        let debug = (trace_limit != 0 || !breakpoints.is_empty()).then(|| ExtDebugHook {
+            trace_limit,
+            breakpoints: breakpoints.clone(),
+            on_pause,
+        });
+        let counter = self.install_ext_insn_counter(true, initial_count, initial_bp_idx, debug)?;
+        let deadline = remaining_us.map(|us| Instant::now() + Duration::from_micros(us));
+        let max_switches = self.engine.get_data().trampolines.threads.max_switches;
+        let mut cur_pc = start_pc;
+
+        enum LoopOutcome {
+            Done(u64),
+            YieldJni,
+        }
+
+        let outcome: EmuResult<LoopOutcome> = if is_reentrant {
+            let step_us = remaining_us.unwrap_or(0);
+            match self.run_scheduled_step(cur_pc, step_us, self.max_instructions) {
+                Ok(SchedStepResult::JniYield) => Ok(LoopOutcome::YieldJni),
+                Ok(
+                    SchedStepResult::RetMagic
+                    | SchedStepResult::ManualStop
+                    | SchedStepResult::Yield(_),
+                ) => self
+                    .engine
+                    .reg_read(RegisterARM64::X0)
+                    .map(LoopOutcome::Done),
+                Ok(SchedStepResult::EndWithoutRetMagic { end_pc }) => {
+                    let stopped = {
+                        let d = self.engine.get_data();
+                        d.manual_stop || d.vfs.stop_requested
+                    };
+                    if (self.exec_timeout_us > 0 || self.max_instructions > 0) && !stopped {
+                        Err(self.capture_timeout_error(end_pc))
+                    } else {
+                        self.engine
+                            .reg_read(RegisterARM64::X0)
+                            .map(LoopOutcome::Done)
+                    }
+                }
+                Ok(SchedStepResult::ExternalTimeout { pc: fault_pc }) => {
+                    Err(self.capture_timeout_error(fault_pc))
+                }
+                Ok(SchedStepResult::Crash(err)) | Err(err) => Err(err),
+            }
+        } else {
+            (|| -> EmuResult<LoopOutcome> {
+                loop {
+                    let rem_us = match deadline {
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                let fault_pc =
+                                    self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
+                                return Err(self.capture_timeout_error(fault_pc));
+                            }
+                            dl.duration_since(now).as_micros().max(1) as u64
+                        }
+                        None => 0,
+                    };
+                    let step_insns = if active_tid == MAIN_THREAD_TID {
+                        self.max_instructions
+                    } else {
+                        let slice = self.engine.get_data().trampolines.threads.slice_insns;
+                        if self.max_instructions > 0 {
+                            slice.min(self.max_instructions)
+                        } else {
+                            slice
+                        }
+                    };
+
+                    match self.run_scheduled_step(cur_pc, rem_us, step_insns)? {
+                        SchedStepResult::JniYield => return Ok(LoopOutcome::YieldJni),
+                        SchedStepResult::RetMagic => {
+                            let retval = self.engine.reg_read(RegisterARM64::X0)?;
+                            if active_tid == MAIN_THREAD_TID {
+                                return Ok(LoopOutcome::Done(retval));
+                            }
+                            self.handle_worker_exit(active_tid, retval)?;
+                        }
+                        SchedStepResult::Yield(req) => {
+                            self.handle_thread_yield(active_tid, req)?;
+                        }
+                        SchedStepResult::ManualStop => {
+                            return self
+                                .engine
+                                .reg_read(RegisterARM64::X0)
+                                .map(LoopOutcome::Done);
+                        }
+                        SchedStepResult::EndWithoutRetMagic { end_pc } => {
+                            if active_tid == MAIN_THREAD_TID {
+                                if (self.exec_timeout_us > 0 || self.max_instructions > 0)
+                                    && !self.engine.get_data().manual_stop
+                                    && !self.engine.get_data().vfs.stop_requested
+                                {
+                                    return Err(self.capture_timeout_error(end_pc));
+                                }
+                                return self
+                                    .engine
+                                    .reg_read(RegisterARM64::X0)
+                                    .map(LoopOutcome::Done);
+                            }
+                            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                return Err(self.capture_timeout_error(end_pc));
+                            }
+                            let mut ctx = capture_generic_context(&self.engine)?;
+                            ctx.pc = end_pc;
+                            let threads = &mut self.engine.get_data_mut().trampolines.threads;
+                            if let Some(t) = threads.thread_mut(active_tid) {
+                                t.saved_ctx = Some(ctx);
+                                t.executed_slices += 1;
+                            }
+                            threads.push_ready(active_tid);
+                        }
+                        SchedStepResult::ExternalTimeout { pc: fault_pc } => {
+                            if active_tid != MAIN_THREAD_TID
+                                && deadline.is_none_or(|dl| Instant::now() < dl)
+                                && self.max_instructions == 0
+                            {
+                                let mut ctx = capture_generic_context(&self.engine)?;
+                                ctx.pc = fault_pc;
+                                let threads = &mut self.engine.get_data_mut().trampolines.threads;
+                                if let Some(t) = threads.thread_mut(active_tid) {
+                                    t.saved_ctx = Some(ctx);
+                                    t.executed_slices += 1;
+                                }
+                                threads.push_ready(active_tid);
+                            } else {
+                                return Err(self.capture_timeout_error(fault_pc));
+                            }
+                        }
+                        SchedStepResult::Crash(err) => return Err(err),
+                    }
+
+                    switches += 1;
+                    if switches >= max_switches {
+                        let fault_pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
+                        return Err(self.capture_timeout_error(fault_pc));
+                    }
+                    let Some(next_tid) = self.pick_next_runnable_thread(false) else {
+                        let fault_pc = self.engine.reg_read(RegisterARM64::PC).unwrap_or(cur_pc);
+                        return Err(self.capture_timeout_error(fault_pc));
+                    };
+                    active_tid = next_tid;
+                    cur_pc = self.switch_to_thread(next_tid)?;
+                }
+            })()
+        };
+
+        let (mut insn_count, next_bp_idx, had_hook) = self.finish_ext_insn_counter(counter);
+
+        if let Ok(LoopOutcome::YieldJni) = outcome {
+            if had_hook {
+                insn_count += 1;
+                if trace_limit != 0 && insn_count == u64::from(trace_limit) {
+                    if let Some(uc) = self.engine.as_unicorn_mut() {
+                        uc.get_data().tracer.switch_handle().set_active(false);
+                    }
+                }
+            }
+            let pending = self
+                .engine
+                .get_data_mut()
+                .jni
+                .pending_yield
+                .take()
+                .expect("pending JNI yield");
+            let saved_ctx = capture_generic_context(&self.engine)?;
+            let rem_us =
+                deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_micros() as u64);
+            {
+                let d = self.engine.get_data_mut();
+                d.trampolines.threads.in_scheduler_loop = false;
+                d.jni.yield_on_jni = prev_yield_on_jni;
+                d.manual_stop = false;
+                d.vfs.stop_requested = false;
+                d.tt_stopped_at_pc = false;
+            }
+            return Ok(CallExtStep::YieldJni {
+                request: pending.request,
+                frame: SuspendedExtCall {
+                    saved_ctx,
+                    outer,
+                    active_tid,
+                    switches,
+                    remaining_us: rem_us,
+                    trace_limit,
+                    breakpoints,
+                    next_bp_idx,
+                    insn_count,
+                    is_reentrant,
+                    prev_yield_on_jni,
+                    trace_insn: pending.trace_insn,
+                    lr: pending.lr,
+                    meta: pending.meta,
+                    depth_guard: Some(depth_guard),
+                },
+            });
+        }
+
+        if let Some(ref outer_state) = outer {
+            self.restore_outer_call_state(outer_state);
+        } else {
+            {
+                let d = self.engine.get_data_mut();
+                d.trampolines.threads.in_scheduler_loop = false;
+                d.trampolines.threads.pending_yield = None;
+                d.trampolines.threads.current_tid = MAIN_THREAD_TID;
+                d.trampolines.errno_addr = self.cpu.errno_addr;
+                d.vfs.tid = MAIN_THREAD_TID as u32;
+                d.manual_stop = false;
+                d.vfs.stop_requested = false;
+                d.jni.pending_yield = None;
+                d.jni.yield_on_jni = prev_yield_on_jni;
+            }
+            let _ = self.swap_active_thread_tracer(MAIN_THREAD_TID);
+        }
+        drop(depth_guard);
+
+        match outcome {
+            Ok(LoopOutcome::Done(x0)) => Ok(CallExtStep::Done { x0, insn_count }),
+            Ok(LoopOutcome::YieldJni) => unreachable!(),
+            Err(err) => Err(err),
+        }
+    }
+
     fn call_address_inner(
         &mut self,
         pc: u64,
@@ -1888,7 +2477,9 @@ impl AndroidEmulator {
         count_insns: bool,
         debug: Option<ExtDebugHook>,
     ) -> EmuResult<(u64, u64)> {
-        if self.engine.get_data().trampolines.threads.in_scheduler_loop {
+        if self.engine.get_data().trampolines.threads.in_scheduler_loop
+            || self.active_ext_call_depth.get() > 0
+        {
             return self.call_address_reentrant(pc, gp, fp, stack, count_insns, debug);
         }
         {
@@ -1943,7 +2534,7 @@ impl AndroidEmulator {
         let mut active_tid = MAIN_THREAD_TID;
         let mut cur_pc = pc;
         let mut switches = 0usize;
-        let counter = self.install_ext_insn_counter(count_insns, debug)?;
+        let counter = self.install_ext_insn_counter(count_insns, 0, 0, debug)?;
 
         let call_res = (|| -> EmuResult<u64> {
             loop {
@@ -1981,7 +2572,7 @@ impl AndroidEmulator {
                     SchedStepResult::Yield(req) => {
                         self.handle_thread_yield(active_tid, req)?;
                     }
-                    SchedStepResult::ManualStop => {
+                    SchedStepResult::ManualStop | SchedStepResult::JniYield => {
                         return self.engine.reg_read(RegisterARM64::X0);
                     }
                     SchedStepResult::EndWithoutRetMagic { end_pc } => {
@@ -2040,7 +2631,7 @@ impl AndroidEmulator {
             }
         })();
 
-        let insn_count = self.finish_ext_insn_counter(counter);
+        let insn_count = self.finish_ext_insn_counter(counter).0;
         {
             let d = self.engine.get_data_mut();
             d.trampolines.threads.in_scheduler_loop = false;
