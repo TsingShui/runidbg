@@ -36,11 +36,9 @@ use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
 use crate::loader::ApkPackage;
 use crate::loader::{dispatch_trampoline_slot, DynamicLinker, LoadedModule, TrampolineTable};
 use crate::memory::{MemoryManager, PAGE_SIZE};
+use crate::os::syscall::{attach_syscall_hook_with_tables, dispatch_syscall_with_tables};
 use crate::os::task::{WORKER_STACK_SIZE, WORKER_TLS_SIZE};
-use crate::os::{
-    attach_syscall_hook_with_post, dispatch_syscall, DeviceProfile, ThreadBlockState,
-    ThreadYieldRequest, VirtualFs, MAIN_THREAD_TID,
-};
+use crate::os::{DeviceProfile, ThreadBlockState, ThreadYieldRequest, VirtualFs, MAIN_THREAD_TID};
 use crate::snapshot::EmuSnapshot;
 use crate::tape::{
     is_zero_page, Tape, TapeCheckpointInfo, TapeFullState, TapeMeta, TapeSelector, TapeSummary,
@@ -593,9 +591,16 @@ impl AndroidEmulatorBuilder {
 
         // 3. Unicorn 后端挂载 Syscall / HLE / JNI Hook；非 Unicorn 后端通过 SVC #imm16 统一外部循环分派
         let (trampoline_hook_id, jni_hook_id) = if let Some(uc) = engine.as_unicorn_mut() {
-            attach_syscall_hook_with_post(
+            attach_syscall_hook_with_tables(
                 uc,
-                |s| (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads),
+                |s| {
+                    (
+                        &mut s.mem,
+                        &mut s.vfs,
+                        &mut s.trampolines.threads,
+                        Some(&mut s.trampolines.mmap_backings),
+                    )
+                },
                 |uc, nr, args| {
                     {
                         let handle = uc.get_handle();
@@ -1316,6 +1321,7 @@ impl AndroidEmulator {
         for p in ptrs {
             let _ = self.engine.mem_write(p, &final_retval.to_le_bytes());
         }
+        self.engine.get_data_mut().jni.detach_thread(worker_tid);
         Ok(())
     }
 
@@ -1589,8 +1595,13 @@ impl AndroidEmulator {
                             self.engine.reg_read(RegisterARM64::X4)?,
                             self.engine.reg_read(RegisterARM64::X5)?,
                         ];
-                        let ret = dispatch_syscall(&mut self.engine, nr, args, &mut |s| {
-                            (&mut s.mem, &mut s.vfs, &mut s.trampolines.threads)
+                        let ret = dispatch_syscall_with_tables(&mut self.engine, nr, args, &mut |s| {
+                            (
+                                &mut s.mem,
+                                &mut s.vfs,
+                                &mut s.trampolines.threads,
+                                Some(&mut s.trampolines.mmap_backings),
+                            )
                         });
                         let pending_yield = self
                             .engine
@@ -2083,6 +2094,7 @@ impl AndroidEmulator {
             d.trampolines.threads.pending_yield = None;
             d.trampolines.errno_addr = self.cpu.errno_addr;
             d.vfs.tid = MAIN_THREAD_TID as u32;
+            d.jni.attach_thread(MAIN_THREAD_TID);
             if let Some(mt) = d.trampolines.threads.thread_mut(MAIN_THREAD_TID) {
                 mt.state = ThreadBlockState::Running;
                 mt.saved_ctx = None;
@@ -2486,6 +2498,7 @@ impl AndroidEmulator {
             d.trampolines.threads.pending_yield = None;
             d.trampolines.errno_addr = self.cpu.errno_addr;
             d.vfs.tid = MAIN_THREAD_TID as u32;
+            d.jni.attach_thread(MAIN_THREAD_TID);
             if let Some(mt) = d.trampolines.threads.thread_mut(MAIN_THREAD_TID) {
                 mt.state = ThreadBlockState::Running;
                 mt.saved_ctx = None;
@@ -3686,6 +3699,20 @@ impl AndroidEmulator {
 
     pub fn linker(&self) -> &DynamicLinker {
         &self.linker
+    }
+
+    pub fn sync_dirty_mmap_backings(&mut self) {
+        let slices = crate::loader::trampoline::hle_dl_vfs::collect_shared_backings_all(
+            &self.engine.get_data().trampolines.mmap_backings,
+        );
+        if slices.is_empty() {
+            return;
+        }
+        let writes = crate::loader::trampoline::hle_dl_vfs::read_mmap_slices(&mut self.engine, slices);
+        let vfs = &mut self.engine.get_data_mut().vfs;
+        for (path, off, buf) in writes {
+            vfs.write_at_path(&path, off, &buf);
+        }
     }
 }
 

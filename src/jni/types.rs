@@ -3,6 +3,8 @@ use std::collections::HashMap;
 /// JNI 标准状态码与常量
 pub const JNI_OK: i32 = 0;
 pub const JNI_ERR: i32 = -1;
+pub const JNI_EDETACHED: i32 = -2;
+pub const JNI_EVERSION: i32 = -3;
 pub const JNI_VERSION_1_6: i32 = 0x0001_0006;
 pub const JNI_FALSE: u64 = 0;
 pub const JNI_TRUE: u64 = 1;
@@ -327,6 +329,7 @@ pub struct ObjectTable {
     local_refs: HashMap<u64, usize>,
     global_refs: HashMap<u64, usize>,
     class_cache: HashMap<String, JObjectRef>,
+    array_element_classes: HashMap<u64, String>,
     /// `PushLocalFrame` / `PopLocalFrame` 每帧局部引用账本（记录该帧内新建或 retain 的 `(handle, count)`）
     local_frames: Vec<HashMap<u64, usize>>,
 }
@@ -382,7 +385,22 @@ impl ObjectTable {
             local_refs: HashMap::new(),
             global_refs: HashMap::new(),
             class_cache: HashMap::new(),
+            array_element_classes: HashMap::new(),
             local_frames: Vec::new(),
+        }
+    }
+
+    pub fn set_object_array_element_class(&mut self, r: JObjectRef, class_name: String) {
+        if !r.is_null() {
+            self.array_element_classes.insert(r.0, class_name);
+        }
+    }
+
+    pub fn object_array_element_class(&self, r: JObjectRef) -> Option<&str> {
+        if r.is_null() {
+            None
+        } else {
+            self.array_element_classes.get(&r.0).map(String::as_str)
         }
     }
 
@@ -478,6 +496,7 @@ impl ObjectTable {
                 if self.is_referenced_by_container(JObjectRef(h)) {
                     next_pending.push(h);
                 } else if let Some(obj) = self.objects.remove(&h) {
+                    self.array_element_classes.remove(&h);
                     removed += 1;
                     progress = true;
                     Self::collect_child_refs(&obj, &mut next_pending);
@@ -703,6 +722,11 @@ impl ObjectTable {
                 .iter()
                 .map(|(k, &v)| (k.clone(), v))
                 .collect(),
+            array_element_classes: self
+                .array_element_classes
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
             local_frames: self
                 .local_frames
                 .iter()
@@ -732,6 +756,7 @@ impl ObjectTable {
                 .filter(|&(_, cnt)| cnt > 0)
                 .collect(),
             class_cache: raw.class_cache.into_iter().collect(),
+            array_element_classes: raw.array_element_classes.into_iter().collect(),
             local_frames,
         }
     }
@@ -789,6 +814,12 @@ impl ObjectTable {
                 added_class_cache.push((name.clone(), r));
             }
         }
+        let mut added_array_element_classes = Vec::new();
+        for (&id, cls) in &self.array_element_classes {
+            if before.array_element_classes.get(&id) != Some(cls) {
+                added_array_element_classes.push((id, cls.clone()));
+            }
+        }
         let local_frames = (self.local_frames != before.local_frames).then(|| {
             self.local_frames
                 .iter()
@@ -803,6 +834,7 @@ impl ObjectTable {
             removed_local_refs,
             updated_global_refs,
             added_class_cache,
+            added_array_element_classes,
             local_frames,
         }
     }
@@ -812,6 +844,7 @@ impl ObjectTable {
         self.next_handle = delta.next_handle;
         for &id in &delta.removed_objects {
             self.objects.remove(&id);
+            self.array_element_classes.remove(&id);
         }
         for (id, obj) in &delta.upserted_objects {
             self.objects.insert(*id, obj.clone());
@@ -838,6 +871,9 @@ impl ObjectTable {
         for (name, r) in &delta.added_class_cache {
             self.class_cache.insert(name.clone(), *r);
         }
+        for (id, cls) in &delta.added_array_element_classes {
+            self.array_element_classes.insert(*id, cls.clone());
+        }
         if let Some(ref frames) = delta.local_frames {
             self.local_frames = frames
                 .iter()
@@ -857,6 +893,7 @@ pub struct ObjectTableDelta {
     pub removed_local_refs: Vec<u64>,
     pub updated_global_refs: Vec<(u64, usize)>,
     pub added_class_cache: Vec<(String, JObjectRef)>,
+    pub added_array_element_classes: Vec<(u64, String)>,
     pub local_frames: Option<Vec<Vec<(u64, usize)>>>,
 }
 
@@ -868,6 +905,7 @@ pub(crate) struct ObjectTableRaw {
     pub local_refs: Vec<(u64, usize)>,
     pub global_refs: Vec<(u64, usize)>,
     pub class_cache: Vec<(String, JObjectRef)>,
+    pub array_element_classes: Vec<(u64, String)>,
     pub local_frames: Vec<Vec<(u64, usize)>>,
 }
 

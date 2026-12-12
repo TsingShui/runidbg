@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
@@ -11,7 +11,8 @@ use crate::error::EmuResult;
 use crate::jni::handler::{DefaultJniHandler, JniContext, JniHandler};
 use crate::jni::types::{
     decode_mutf8, FieldDesc, JObject, JObjectRef, JValue, MethodDesc, ObjectTable,
-    RegisteredNative, JNI_ABORT, JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6,
+    RegisteredNative, JNI_ABORT, JNI_EDETACHED, JNI_ERR, JNI_EVERSION, JNI_FALSE, JNI_OK, JNI_TRUE,
+    JNI_VERSION_1_6,
 };
 use crate::jni::va_list::{read_varargs_direct, read_varargs_jvalue_array, read_varargs_va_list};
 use crate::loader::dex::{is_system_or_array_class, DexIndex, DexValue};
@@ -347,6 +348,7 @@ pub(crate) struct JniTapeState {
     pub pending_exception: JObjectRef,
     pub utf_buffers: Vec<(u64, JObjectRef)>,
     pub array_buffers: Vec<(u64, JObjectRef, usize)>,
+    pub attached_threads: Vec<u64>,
 }
 
 /// JNI 运行时可变状态快照（供 `EmuSnapshot` 完整回滚对象表、注册表、方法/字段表与临时缓冲映射）
@@ -356,6 +358,7 @@ pub struct JniSnapshot {
     pub pending_exception: JObjectRef,
     pub utf_buffers: HashMap<u64, JObjectRef>,
     pub array_buffers: HashMap<u64, (JObjectRef, usize)>,
+    pub attached_threads: HashSet<u64>,
     pub static_fields: HashMap<(String, String), JValue>,
     pub registered_natives: Vec<RegisteredNative>,
     pub methods: HashMap<u64, MethodDesc>,
@@ -511,6 +514,7 @@ pub struct JniVm {
     initialized: bool,
     pub(crate) yield_on_jni: bool,
     pub(crate) pending_yield: Option<PendingJniYield>,
+    attached_threads: HashSet<u64>,
 }
 
 impl Default for JniVm {
@@ -546,7 +550,20 @@ impl JniVm {
             initialized: false,
             yield_on_jni: false,
             pending_yield: None,
+            attached_threads: HashSet::from([crate::os::MAIN_THREAD_TID]),
         }
+    }
+
+    pub fn attach_thread(&mut self, tid: u64) {
+        self.attached_threads.insert(tid);
+    }
+
+    pub fn detach_thread(&mut self, tid: u64) {
+        self.attached_threads.remove(&tid);
+    }
+
+    pub fn is_thread_attached(&self, tid: u64) -> bool {
+        self.attached_threads.contains(&tid)
     }
 
     /// 设置类静态字段（类名自动归一化 `.` -> `/`；对象引用自动持有 GlobalRef 避免被 PopLocalFrame 回收）
@@ -642,6 +659,7 @@ impl JniVm {
             pending_exception: self.pending_exception,
             utf_buffers: self.utf_buffers.clone(),
             array_buffers: self.array_buffers.clone(),
+            attached_threads: self.attached_threads.clone(),
             static_fields: self.static_fields.clone(),
             registered_natives: self.registered_natives.clone(),
             methods: self.methods.clone(),
@@ -659,6 +677,7 @@ impl JniVm {
         self.pending_exception = snap.pending_exception;
         self.utf_buffers = snap.utf_buffers.clone();
         self.array_buffers = snap.array_buffers.clone();
+        self.attached_threads = snap.attached_threads.clone();
         self.static_fields = snap.static_fields.clone();
         self.registered_natives = snap.registered_natives.clone();
         self.methods = snap.methods.clone();
@@ -820,6 +839,7 @@ impl JniVm {
                 .iter()
                 .map(|(&a, &(r, l))| (a, r, l))
                 .collect(),
+            attached_threads: self.attached_threads.iter().copied().collect(),
         }
     }
 
@@ -878,6 +898,7 @@ impl JniVm {
             .into_iter()
             .map(|(a, r, l)| (a, (r, l)))
             .collect();
+        self.attached_threads = state.attached_threads.into_iter().collect();
         self.initialized = true;
         self.yield_on_jni = false;
         self.pending_yield = None;
@@ -1052,7 +1073,7 @@ where
     let raw_slot = ((slot_addr - JNI_TRAMPOLINE_BASE) / 4) as usize;
     let env_range = ENV_TRAMPOLINE_SLOT_OFFSET..ENV_TRAMPOLINE_SLOT_OFFSET + ENV_SLOT_COUNT;
     if raw_slot < VM_SLOT_COUNT {
-        dispatch_java_vm(uc, raw_slot, get_state);
+        dispatch_java_vm(uc, raw_slot, crate::os::MAIN_THREAD_TID, get_state);
         true
     } else if env_range.contains(&raw_slot) {
         dispatch_jni_env(uc, raw_slot - ENV_TRAMPOLINE_SLOT_OFFSET, &mut |d| {
@@ -1081,7 +1102,8 @@ where
     let raw_slot = ((slot_addr - JNI_TRAMPOLINE_BASE) / 4) as usize;
     let env_range = ENV_TRAMPOLINE_SLOT_OFFSET..ENV_TRAMPOLINE_SLOT_OFFSET + ENV_SLOT_COUNT;
     if raw_slot < VM_SLOT_COUNT {
-        dispatch_java_vm(uc, raw_slot, &mut |d| {
+        let current_tid = get_state(uc.get_data_mut()).2.tid as u64;
+        dispatch_java_vm(uc, raw_slot, current_tid, &mut |d| {
             let (vm, mem, _) = get_state(d);
             (vm, mem)
         });
@@ -1204,19 +1226,25 @@ where
 }
 
 /// 分派 `JavaVM` (`JNIInvokeInterface`) 方法
-fn dispatch_java_vm<B, D, F>(uc: &mut B, slot: usize, get_state: &mut F)
+fn dispatch_java_vm<B, D, F>(uc: &mut B, slot: usize, current_tid: u64, get_state: &mut F)
 where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut JniVm, &mut MemoryManager),
 {
     let x1 = uc.reg_read(RegisterARM64::X1).unwrap_or(0);
+    let x2 = uc.reg_read(RegisterARM64::X2).unwrap_or(0) as i32;
     let ret: i32 = match slot {
-        // 3: DestroyJavaVM, 5: DetachCurrentThread
-        3 | 5 => JNI_OK,
-        // 4: AttachCurrentThread, 6: GetEnv, 7: AttachCurrentThreadAsDaemon
-        4 | 6 | 7 => {
+        3 => JNI_OK,
+        5 => {
+            get_state(uc.get_data_mut()).0.detach_thread(current_tid);
+            JNI_OK
+        }
+        4 | 7 => {
             let env_ptr = {
                 let (vm, _) = get_state(uc.get_data_mut());
+                if x1 != 0 {
+                    vm.attach_thread(current_tid);
+                }
                 vm.jni_env_ptr()
             };
             if x1 != 0 {
@@ -1224,6 +1252,29 @@ where
                 JNI_OK
             } else {
                 JNI_ERR
+            }
+        }
+        6 => {
+            if x1 == 0 {
+                JNI_ERR
+            } else if !matches!(
+                x2,
+                0x0001_0001 | 0x0001_0002 | 0x0001_0004 | 0x0001_0006
+            ) {
+                let _ = uc.mem_write(x1, &0u64.to_le_bytes());
+                JNI_EVERSION
+            } else {
+                let (attached, env_ptr) = {
+                    let (vm, _) = get_state(uc.get_data_mut());
+                    (vm.is_thread_attached(current_tid), vm.jni_env_ptr())
+                };
+                if attached {
+                    let _ = uc.mem_write(x1, &env_ptr.to_le_bytes());
+                    JNI_OK
+                } else {
+                    let _ = uc.mem_write(x1, &0u64.to_le_bytes());
+                    JNI_EDETACHED
+                }
             }
         }
         _ => {
@@ -3063,11 +3114,16 @@ where
         // 172: NewObjectArray
         172 => {
             let len = (x1 as i32).max(0) as usize;
-            get_state(uc.get_data_mut())
-                .0
-                .objects
-                .add_local(JObject::ObjectArray(vec![JObjectRef(x3); len]))
-                .0
+            let (vm, _, _) = get_state(uc.get_data_mut());
+            let elem_cls = match vm.objects.get(JObjectRef(x2)) {
+                Some(JObject::Class { name }) => Some(name.clone()),
+                _ => None,
+            };
+            let arr_ref = vm.objects.add_local(JObject::ObjectArray(vec![JObjectRef(x3); len]));
+            if let Some(cls) = elem_cls {
+                vm.objects.set_object_array_element_class(arr_ref, cls);
+            }
+            arr_ref.0
         }
 
         // 173: GetObjectArrayElement（返回新的局部引用计数，避免 DeleteLocalRef 破坏数组元素）

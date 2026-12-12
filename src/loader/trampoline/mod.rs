@@ -1,6 +1,6 @@
 mod builtin;
 mod dispatch;
-mod hle_dl_vfs;
+pub(crate) mod hle_dl_vfs;
 mod hle_helpers;
 mod hle_libc;
 mod hle_sync;

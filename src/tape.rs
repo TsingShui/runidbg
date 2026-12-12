@@ -1261,6 +1261,7 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.str(&mb.path)?;
         w.u64(mb.offset as u64);
         w.u64(mb.len as u64);
+        w.bool(mb.shared);
     }
     w.len_u32(c.trampolines.stdio_streams.len())?;
     for (ptr, st) in &c.trampolines.stdio_streams {
@@ -1400,6 +1401,10 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.u64(addr);
         w.u64(r.0);
         w.u64(len as u64);
+    }
+    w.len_u32(c.jni.attached_threads.len())?;
+    for &tid in &c.jni.attached_threads {
+        w.u64(tid);
     }
 
     // 8. VFS & Net
@@ -1752,6 +1757,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
                 path: r.str()?,
                 offset: r.usize_from_u64()?,
                 len: r.usize_from_u64()?,
+                shared: r.bool()?,
             },
         ));
     }
@@ -1998,6 +2004,11 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     for _ in 0..arr_len {
         array_buffers.push((r.u64()?, JObjectRef(r.u64()?), r.usize_from_u64()?));
     }
+    let (att_len, att_cap) = r.read_count(8)?;
+    let mut attached_threads = Vec::with_capacity(att_cap);
+    for _ in 0..att_len {
+        attached_threads.push(r.u64()?);
+    }
     let jni = JniTapeState {
         package_name: jni_pkg,
         device_profile: jni_device,
@@ -2015,6 +2026,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         pending_exception,
         utf_buffers,
         array_buffers,
+        attached_threads,
     };
 
     // 8. VFS & Net
@@ -3196,6 +3208,11 @@ fn encode_object_table(w: &mut BinWriter<'_>, t: &ObjectTableRaw) -> EmuResult<(
             w.len_u32(cnt)?;
         }
     }
+    w.len_u32(t.array_element_classes.len())?;
+    for (id, cls) in &t.array_element_classes {
+        w.u64(*id);
+        w.str(cls)?;
+    }
     Ok(())
 }
 
@@ -3243,12 +3260,18 @@ fn decode_object_table(r: &mut BinReader<'_>) -> EmuResult<ObjectTableRaw> {
         }
         local_frames.push(entries);
     }
+    let (aec_len, aec_cap) = r.read_count(12)?;
+    let mut array_element_classes = Vec::with_capacity(aec_cap);
+    for _ in 0..aec_len {
+        array_element_classes.push((r.u64()?, r.str()?));
+    }
     Ok(ObjectTableRaw {
         next_handle,
         objects,
         local_refs,
         global_refs,
         class_cache,
+        array_element_classes,
         local_frames,
     })
 }
@@ -3702,6 +3725,11 @@ fn encode_event_log(out: &mut Vec<u8>, log: &TapeEventLog) -> EmuResult<()> {
                     w.str(name)?;
                     w.u64(r.0);
                 }
+                w.len_u32(delta.added_array_element_classes.len())?;
+                for (id, cls) in &delta.added_array_element_classes {
+                    w.u64(*id);
+                    w.str(cls)?;
+                }
                 match &delta.local_frames {
                     Some(frames) => {
                         w.u8(1);
@@ -3817,6 +3845,11 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
                 for _ in 0..cc_len {
                     added_class_cache.push((r.str()?, JObjectRef(r.u64()?)));
                 }
+                let (aec_len, aec_cap) = r.read_count(12)?;
+                let mut added_array_element_classes = Vec::with_capacity(aec_cap);
+                for _ in 0..aec_len {
+                    added_array_element_classes.push((r.u64()?, r.str()?));
+                }
                 let local_frames = match r.u8()? {
                     0 => None,
                     1 => {
@@ -3854,6 +3887,7 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
                         removed_local_refs,
                         updated_global_refs,
                         added_class_cache,
+                        added_array_element_classes,
                         local_frames,
                     },
                 }

@@ -78,6 +78,7 @@ pub enum HleBuiltin {
     Mmap,
     Munmap,
     Msync,
+    Fsync,
     // Android / 系统 / zlib 杂项
     SystemPropertyGet,
     AndroidLogWrite,
@@ -124,6 +125,11 @@ pub enum HleBuiltin {
     MathBinaryF64(&'static str),
     // Pthread 协作式线程与 TLS
     PthreadSelf,
+    PthreadEqual,
+    PthreadAttrInit,
+    PthreadAttrDestroy,
+    PthreadAttrSetDetachState,
+    PthreadAttrGetDetachState,
     PthreadOnce,
     PthreadKeyCreate,
     PthreadKeyDelete,
@@ -446,6 +452,11 @@ impl HleBuiltin {
             "atan2" => Some(Self::MathBinaryF64("atan2")),
             "hypot" => Some(Self::MathBinaryF64("hypot")),
             "pthread_self" => Some(Self::PthreadSelf),
+            "pthread_equal" => Some(Self::PthreadEqual),
+            "pthread_attr_init" => Some(Self::PthreadAttrInit),
+            "pthread_attr_destroy" => Some(Self::PthreadAttrDestroy),
+            "pthread_attr_setdetachstate" => Some(Self::PthreadAttrSetDetachState),
+            "pthread_attr_getdetachstate" => Some(Self::PthreadAttrGetDetachState),
             "pthread_once" => Some(Self::PthreadOnce),
             "pthread_key_create" => Some(Self::PthreadKeyCreate),
             "pthread_key_delete" => Some(Self::PthreadKeyDelete),
@@ -607,6 +618,7 @@ impl HleBuiltin {
             "__system_property_find" => Some(Self::SystemPropertyFind),
             "__system_property_read" => Some(Self::SystemPropertyRead),
             "__system_property_read_callback" => Some(Self::SystemPropertyReadCallback),
+            "fsync" | "fdatasync" => Some(Self::Fsync),
             "flock"
             | "madvise"
             | "newlocale"
@@ -617,8 +629,6 @@ impl HleBuiltin {
             | "chown"
             | "chmod"
             | "fchmod"
-            | "fsync"
-            | "fdatasync"
             | "alarm"
             | "prctl"
             | "eglGetProcAddress"
@@ -626,9 +636,6 @@ impl HleBuiltin {
             | "openlog"
             | "closelog"
             | "syslog"
-            | "pthread_attr_init"
-            | "pthread_attr_destroy"
-            | "pthread_attr_setdetachstate"
             | "pthread_attr_setstacksize"
             | "pthread_setname_np"
             | "pthread_getname_np"

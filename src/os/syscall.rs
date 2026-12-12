@@ -1,10 +1,17 @@
+use std::collections::HashMap;
+
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
 use crate::backend::{BackendWithData, CpuBackend};
 
 use crate::error::EmuResult;
-use crate::memory::{read_guest_cstr as read_guest_c_string, MemoryManager};
+use crate::loader::trampoline::hle_dl_vfs::{
+    clip_mmap_backings_after_truncate, collect_shared_backings_for_path,
+    collect_shared_backings_in_range, read_mmap_slices, take_munmap_shared_backings,
+};
+use crate::loader::trampoline::MmapFileBacking;
+use crate::memory::{align_down, align_up, read_guest_cstr as read_guest_c_string, MemoryManager, PAGE_SIZE};
 use crate::os::net::{
     parse_sockaddr, serialize_sockaddr, AF_INET, FIONBIO, O_NONBLOCK, SIOCGIFADDR, SIOCGIFCONF,
     SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFNETMASK,
@@ -86,7 +93,10 @@ pub const SYS_FACCESSAT: u64 = 48;
 pub const SYS_GETDENTS64: u64 = 61;
 pub const SYS_PREAD64: u64 = 67;
 pub const SYS_PWRITE64: u64 = 68;
+pub const SYS_FSYNC: u64 = 82;
+pub const SYS_FDATASYNC: u64 = 83;
 pub const SYS_SYSINFO: u64 = 179;
+pub const SYS_MSYNC: u64 = 227;
 pub const SYS_FACCESSAT2: u64 = 439;
 
 /// 构造 Linux AArch64 64-bit `struct sysinfo`（112 字节，`mem_unit = 1`），供 `SYS_sysinfo` 与 libc `sysinfo()` 共用
@@ -172,14 +182,62 @@ where
 pub fn attach_syscall_hook_with_post<'a, D, F, I, P>(
     uc: &mut Unicorn<'a, D>,
     mut get_state: F,
-    mut interceptor: I,
-    mut post_hook: P,
+    interceptor: I,
+    post_hook: P,
 ) -> EmuResult<UcHookId>
 where
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager) + 'a,
     I: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) -> Option<u64> + 'a,
     P: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) + 'a,
 {
+    attach_syscall_hook_inner(
+        uc,
+        move |d| {
+            let (mem, vfs, threads) = get_state(d);
+            (mem, vfs, threads, None)
+        },
+        interceptor,
+        post_hook,
+    )
+}
+
+pub(crate) fn attach_syscall_hook_with_tables<'a, D, F, I, P>(
+    uc: &mut Unicorn<'a, D>,
+    get_state: F,
+    interceptor: I,
+    post_hook: P,
+) -> EmuResult<UcHookId>
+where
+    F: FnMut(&mut D) -> (
+            &mut MemoryManager,
+            &mut VirtualFs,
+            &mut ThreadManager,
+            Option<&mut HashMap<u64, MmapFileBacking>>,
+        ) + 'a,
+    I: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) -> Option<u64> + 'a,
+    P: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) + 'a,
+{
+    attach_syscall_hook_inner(uc, get_state, interceptor, post_hook)
+}
+
+fn attach_syscall_hook_inner<'a, D, F, I, P>(
+    uc: &mut Unicorn<'a, D>,
+    mut get_state: F,
+    interceptor: I,
+    post_hook: P,
+) -> EmuResult<UcHookId>
+where
+    F: FnMut(&mut D) -> (
+            &mut MemoryManager,
+            &mut VirtualFs,
+            &mut ThreadManager,
+            Option<&mut HashMap<u64, MmapFileBacking>>,
+        ) + 'a,
+    I: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) -> Option<u64> + 'a,
+    P: FnMut(&mut Unicorn<'_, D>, u64, &[u64; 6]) + 'a,
+{
+    let mut interceptor = interceptor;
+    let mut post_hook = post_hook;
     let hook_id = uc.add_intr_hook(move |uc, intno| {
         if intno != ARM64_EXCP_SWI {
             let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
@@ -204,7 +262,7 @@ where
             return;
         }
 
-        let ret = dispatch_syscall(uc, nr, args, &mut get_state);
+        let ret = dispatch_syscall_inner(uc, nr, args, &mut get_state);
         let has_yield = get_state(uc.get_data_mut()).2.pending_yield.is_some();
         if has_yield {
             let _ = uc.emu_stop();
@@ -223,32 +281,103 @@ where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs, &mut ThreadManager),
 {
+    dispatch_syscall_inner(uc, nr, args, &mut |d| {
+        let (mem, vfs, threads) = get_state(d);
+        (mem, vfs, threads, None)
+    })
+}
+
+pub(crate) fn dispatch_syscall_with_tables<B, D, F>(
+    uc: &mut B,
+    nr: u64,
+    args: [u64; 6],
+    get_state: &mut F,
+) -> i64
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (
+        &mut MemoryManager,
+        &mut VirtualFs,
+        &mut ThreadManager,
+        Option<&mut HashMap<u64, MmapFileBacking>>,
+    ),
+{
+    dispatch_syscall_inner(uc, nr, args, get_state)
+}
+
+fn dispatch_syscall_inner<B, D, F>(uc: &mut B, nr: u64, args: [u64; 6], get_state: &mut F) -> i64
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (
+        &mut MemoryManager,
+        &mut VirtualFs,
+        &mut ThreadManager,
+        Option<&mut HashMap<u64, MmapFileBacking>>,
+    ),
+{
     match nr {
         SYS_OPENAT => {
             // openat(dirfd, pathname, flags, mode)
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (mem, vfs, _) = get_state(uc.get_data_mut());
-            let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                Ok(p) => p,
-                Err(e) => return e,
+            let path = {
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                match vfs.resolve_at_path(dirfd, &raw_path) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                }
             };
+            let slices = {
+                let (_, _, _, backings) = get_state(uc.get_data_mut());
+                backings
+                    .as_deref()
+                    .map(|b| collect_shared_backings_for_path(b, &path))
+                    .unwrap_or_default()
+            };
+            let writes = read_mmap_slices(uc, slices);
+            let (mem, vfs, _, _) = get_state(uc.get_data_mut());
+            for (p, off, buf) in writes {
+                vfs.write_at_path(&p, off, &buf);
+            }
             vfs.open_with_flags(&path, args[2] as u32, mem)
         }
         SYS_CLOSE => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
-            vfs.close(args[0] as i32)
+            let fd = args[0] as i32;
+            let slices = {
+                let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+                match (vfs.fd_path(fd), backings.as_deref()) {
+                    (Some(p), Some(b)) => collect_shared_backings_for_path(b, p),
+                    _ => Vec::new(),
+                }
+            };
+            let writes = read_mmap_slices(uc, slices);
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
+            for (p, off, buf) in writes {
+                vfs.write_at_path(&p, off, &buf);
+            }
+            vfs.close(fd)
         }
         SYS_LSEEK => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.lseek(args[0] as i32, args[1] as i64, args[2] as i32)
         }
         SYS_READ => {
             let fd = args[0] as i32;
             let buf_addr = args[1];
             let count = (args[2] as usize).min(16 * 1024 * 1024);
+            let slices = {
+                let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+                match (vfs.fd_path(fd), backings.as_deref()) {
+                    (Some(p), Some(b)) => collect_shared_backings_for_path(b, p),
+                    _ => Vec::new(),
+                }
+            };
+            let writes = read_mmap_slices(uc, slices);
             let data = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
                 match vfs.read(fd, count) {
                     Ok(d) => d,
                     Err(errno) => return errno,
@@ -267,14 +396,14 @@ where
             if count > 0 && uc.mem_read(buf_addr, &mut buf).is_err() {
                 return EINVAL;
             }
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.write(fd, &buf)
         }
         SYS_READLINKAT => {
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
             let target = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 let path = match vfs.resolve_at_path(dirfd, &raw_path) {
                     Ok(p) => p,
                     Err(e) => return e,
@@ -297,8 +426,19 @@ where
         SYS_FSTAT => {
             let fd = args[0] as i32;
             let stat_buf = args[1];
+            let slices = {
+                let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+                match (vfs.fd_path(fd), backings.as_deref()) {
+                    (Some(p), Some(b)) => collect_shared_backings_for_path(b, p),
+                    _ => Vec::new(),
+                }
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (mode, size) = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
                 match vfs.fstat_fd(fd) {
                     Ok(s) => s,
                     Err(e) => return e,
@@ -318,7 +458,7 @@ where
             let dirp = args[1];
             let count = (args[2] as usize).min(1024 * 1024);
             let bytes = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 match vfs.read_getdents64(fd, count) {
                     Ok(b) => b,
                     Err(e) => return e,
@@ -334,8 +474,19 @@ where
             let buf = args[1];
             let count = (args[2] as usize).min(16 * 1024 * 1024);
             let offset = args[3] as usize;
+            let slices = {
+                let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+                match (vfs.fd_path(fd), backings.as_deref()) {
+                    (Some(p), Some(b)) => collect_shared_backings_for_path(b, p),
+                    _ => Vec::new(),
+                }
+            };
+            let writes = read_mmap_slices(uc, slices);
             let data = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                for (p, off, b) in writes {
+                    vfs.write_at_path(&p, off, &b);
+                }
                 match vfs.pread(fd, offset, count) {
                     Ok(d) => d,
                     Err(e) => return e,
@@ -355,19 +506,63 @@ where
             if count > 0 && uc.mem_read(buf, &mut data).is_err() {
                 return EBADF;
             }
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.write_at(fd, offset, &data)
         }
         SYS_FTRUNCATE => {
             let fd = args[0] as i32;
             let len = args[1];
-            let (_, vfs, _) = get_state(uc.get_data_mut());
-            vfs.ftruncate(fd, len)
+            let (target_path, slices) = {
+                let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+                let path = vfs.fd_path(fd).map(str::to_string);
+                let slices = match (&path, backings.as_deref()) {
+                    (Some(p), Some(b)) => collect_shared_backings_for_path(b, p),
+                    _ => Vec::new(),
+                };
+                (path, slices)
+            };
+            let writes = read_mmap_slices(uc, slices);
+            let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+            for (p, off, buf) in writes {
+                vfs.write_at_path(&p, off, &buf);
+            }
+            let res = vfs.ftruncate(fd, len);
+            if res == 0 {
+                if let (Some(p), Some(b)) = (target_path.as_deref(), backings) {
+                    clip_mmap_backings_after_truncate(b, p, len);
+                }
+            }
+            res
+        }
+        SYS_FSYNC | SYS_FDATASYNC => {
+            let fd = args[0] as i32;
+            let (has_fd, slices) = {
+                let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+                match vfs.fd_path(fd) {
+                    Some(p) => (
+                        true,
+                        backings
+                            .as_deref()
+                            .map(|b| collect_shared_backings_for_path(b, p))
+                            .unwrap_or_default(),
+                    ),
+                    None => (false, Vec::new()),
+                }
+            };
+            if !has_fd {
+                return EBADF;
+            }
+            let writes = read_mmap_slices(uc, slices);
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
+            for (p, off, buf) in writes {
+                vfs.write_at_path(&p, off, &buf);
+            }
+            0
         }
         SYS_MKDIRAT => {
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             let path = match vfs.resolve_at_path(dirfd, &raw_path) {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -377,7 +572,7 @@ where
         SYS_UNLINKAT => {
             let dirfd = args[0] as i32;
             let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             let path = match vfs.resolve_at_path(dirfd, &raw_path) {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -408,24 +603,47 @@ where
             const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
             const AT_EMPTY_PATH: u64 = 0x1000;
             let follow_symlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            let target_path = if !(raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0) {
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                match vfs.resolve_at_path(dirfd, &raw_path) {
+                    Ok(p) => Some(p),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            let slices = {
+                let (_, vfs, _, backings) = get_state(uc.get_data_mut());
+                let p = if let Some(ref p) = target_path {
+                    Some(p.as_str())
+                } else if dirfd == AT_FDCWD {
+                    Some("/")
+                } else {
+                    vfs.fd_path(dirfd)
+                };
+                match (p, backings.as_deref()) {
+                    (Some(p), Some(b)) => collect_shared_backings_for_path(b, p),
+                    _ => Vec::new(),
+                }
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (mode, size) = {
-                let (mem, vfs, _) = get_state(uc.get_data_mut());
-                if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+                let (mem, vfs, _, _) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
+                if let Some(ref path) = target_path {
+                    match vfs.stat_path_with_follow(path, mem, follow_symlinks) {
+                        Ok(s) => s,
+                        Err(e) => return e,
+                    }
+                } else {
                     let res = if dirfd == AT_FDCWD {
                         vfs.stat_path_with_follow("/", mem, follow_symlinks)
                     } else {
                         vfs.fstat_fd(dirfd)
                     };
                     match res {
-                        Ok(s) => s,
-                        Err(e) => return e,
-                    }
-                } else {
-                    let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                        Ok(p) => p,
-                        Err(e) => return e,
-                    };
-                    match vfs.stat_path_with_follow(&path, mem, follow_symlinks) {
                         Ok(s) => s,
                         Err(e) => return e,
                     }
@@ -440,7 +658,7 @@ where
             0
         }
         SYS_BRK => {
-            let (mem, _, _) = get_state(uc.get_data_mut());
+            let (mem, _, _, _) = get_state(uc.get_data_mut());
             mem.brk(args[0]) as i64
         }
         SYS_MMAP => {
@@ -448,56 +666,154 @@ where
             let hint = args[0];
             let len = args[1];
             let perms = linux_prot_to_uc(args[2]);
+            let flags = args[3];
+            let is_anon = (flags & 0x20) != 0;
+            let shared = matches!(flags & 0x0f, 0x01 | 0x03);
+            let map_fixed = (flags & 0x10) != 0;
             let fd = args[4] as i32;
-            let offset = args[5];
+            let offset = args[5] as usize;
 
-            let file_bytes = if fd >= 0 {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
-                vfs.lseek(fd, offset as i64, 0);
-                vfs.read(fd, len as usize).ok()
+            let file_path = if fd >= 0 && !is_anon {
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                vfs.fd_path(fd).map(str::to_string)
             } else {
                 None
             };
 
-            let aligned_len = crate::memory::align_up(
-                len.max(crate::memory::PAGE_SIZE),
-                crate::memory::PAGE_SIZE,
-            );
-            let addr = if hint == 0 {
-                let (mem, _, _) = get_state(uc.get_data_mut());
-                let mut candidate = crate::memory::MMAP_BASE;
-                for r in mem.regions() {
-                    if candidate + aligned_len <= r.start {
-                        break;
-                    }
-                    if candidate < r.end {
-                        candidate = crate::memory::align_up(r.end, crate::memory::PAGE_SIZE);
-                    }
+            if let Some(ref target_path) = file_path {
+                let slices = {
+                    let (_, _, _, backings) = get_state(uc.get_data_mut());
+                    backings
+                        .as_deref()
+                        .map(|b| collect_shared_backings_for_path(b, target_path))
+                        .unwrap_or_default()
+                };
+                let writes = read_mmap_slices(uc, slices);
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
                 }
-                candidate
+            }
+
+            let file_bytes = if file_path.is_some() {
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                vfs.read_at(fd, offset, len as usize)
             } else {
-                crate::memory::align_down(hint, crate::memory::PAGE_SIZE)
+                None
             };
 
-            if uc.mem_map(addr, aligned_len, perms).is_err() {
-                return EINVAL;
+            let aligned_len = align_up(len.max(PAGE_SIZE), PAGE_SIZE);
+            let req_hint = if map_fixed && hint != 0 {
+                align_down(hint, PAGE_SIZE)
+            } else {
+                0
+            };
+
+            if req_hint != 0 {
+                let slices = {
+                    let (_, _, _, backings) = get_state(uc.get_data_mut());
+                    backings
+                        .map(|b| {
+                            take_munmap_shared_backings(
+                                b,
+                                req_hint,
+                                req_hint.saturating_add(aligned_len),
+                            )
+                        })
+                        .unwrap_or_default()
+                };
+                let writes = read_mmap_slices(uc, slices);
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
             }
+
+            let label = file_path
+                .as_deref()
+                .map(|p| format!("[mmap:{p}]"))
+                .unwrap_or_else(|| "[anon:sys_mmap]".to_string());
+
+            let mapped_addr = {
+                let mut tmp_mem =
+                    std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
+                let res = tmp_mem.mmap(uc, req_hint, aligned_len, perms, label, offset as u64);
+                *get_state(uc.get_data_mut()).0 = tmp_mem;
+                res
+            };
+
+            let addr = match mapped_addr {
+                Ok(a) => a,
+                Err(_) => return EINVAL,
+            };
             if let Some(bytes) = file_bytes {
-                let _ = uc.mem_write(addr, &bytes);
+                if !bytes.is_empty() {
+                    let _ = uc.mem_write(addr, &bytes);
+                }
+            }
+            if shared {
+                if let Some(path) = file_path {
+                    if let Some(b) = get_state(uc.get_data_mut()).3 {
+                        b.insert(
+                            addr,
+                            MmapFileBacking {
+                                path,
+                                offset,
+                                len: len as usize,
+                                shared: true,
+                            },
+                        );
+                    }
+                }
             }
             addr as i64
         }
+        SYS_MSYNC => {
+            let addr = args[0];
+            let len = args[1] as usize;
+            let slices = {
+                let (_, _, _, backings) = get_state(uc.get_data_mut());
+                backings
+                    .as_deref()
+                    .map(|b| collect_shared_backings_in_range(b, addr, len))
+                    .unwrap_or_default()
+            };
+            let writes = read_mmap_slices(uc, slices);
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
+            for (p, off, buf) in writes {
+                vfs.write_at_path(&p, off, &buf);
+            }
+            0
+        }
         SYS_MUNMAP => {
-            let aligned_addr = crate::memory::align_down(args[0], crate::memory::PAGE_SIZE);
-            let aligned_len = crate::memory::align_up(args[1], crate::memory::PAGE_SIZE);
-            if aligned_len > 0 && uc.mem_unmap(aligned_addr, aligned_len).is_err() {
+            let aligned_start = align_down(args[0], PAGE_SIZE);
+            let aligned_len = align_up(args[1].max(PAGE_SIZE), PAGE_SIZE);
+            let aligned_end = aligned_start.saturating_add(aligned_len);
+            let slices = {
+                let (_, _, _, backings) = get_state(uc.get_data_mut());
+                backings
+                    .map(|b| take_munmap_shared_backings(b, aligned_start, aligned_end))
+                    .unwrap_or_default()
+            };
+            let writes = read_mmap_slices(uc, slices);
+            {
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
+            }
+            let mut tmp_mem =
+                std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
+            let res = tmp_mem.munmap(uc, aligned_start, aligned_len);
+            *get_state(uc.get_data_mut()).0 = tmp_mem;
+            if res.is_err() {
                 return EINVAL;
             }
             0
         }
         SYS_MPROTECT => {
-            let aligned_addr = crate::memory::align_down(args[0], crate::memory::PAGE_SIZE);
-            let aligned_len = crate::memory::align_up(args[1], crate::memory::PAGE_SIZE);
+            let aligned_addr = align_down(args[0], PAGE_SIZE);
+            let aligned_len = align_up(args[1], PAGE_SIZE);
             let perms = linux_prot_to_uc(args[2]);
             if aligned_len > 0 && uc.mem_protect(aligned_addr, aligned_len, perms).is_err() {
                 return EINVAL;
@@ -505,7 +821,7 @@ where
             0
         }
         SYS_SCHED_YIELD => {
-            let (_, _, threads) = get_state(uc.get_data_mut());
+            let (_, _, threads, _) = get_state(uc.get_data_mut());
             let cur_tid = threads.current_tid;
             if threads.in_scheduler_loop && threads.has_other_live_threads(cur_tid) {
                 threads.pending_yield = Some(ThreadYieldRequest::YieldNow {
@@ -526,7 +842,7 @@ where
                     let mut val_buf = [0u8; 4];
                     if argp != 0 && uc.mem_read(argp, &mut val_buf).is_ok() {
                         let nb = u32::from_le_bytes(val_buf) != 0;
-                        let (_, vfs, _) = get_state(uc.get_data_mut());
+                        let (_, vfs, _, _) = get_state(uc.get_data_mut());
                         let _ = vfs.net.set_nonblocking(fd, nb);
                     }
                     0
@@ -602,7 +918,7 @@ where
             let fd = args[0] as i32;
             let cmd = args[1] as i32;
             let arg = args[2] as u32;
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             match cmd {
                 3 => {
                     // F_GETFL
@@ -619,18 +935,24 @@ where
                     }
                     0
                 }
+                5 | 36 => {
+                    if args[2] != 0 {
+                        let _ = uc.mem_write(args[2], &2i16.to_le_bytes());
+                    }
+                    0
+                }
                 _ => 0,
             }
         }
         SYS_EVENTFD2 => {
             let initval = args[0];
             let flags = args[1] as u32;
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             let fd = vfs.alloc_raw_fd();
             vfs.net.create_eventfd(fd, initval, flags)
         }
         SYS_EPOLL_CREATE1 => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             let fd = vfs.alloc_raw_fd();
             vfs.net.create_epoll(fd)
         }
@@ -683,7 +1005,7 @@ where
             let fds_ptr = args[0];
             let flags = args[1] as u32;
             let (rfd, wfd, ret) = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 let rfd = vfs.alloc_raw_fd();
                 let wfd = vfs.alloc_raw_fd();
                 let ret = vfs.net.create_pipe(rfd, wfd, flags);
@@ -742,14 +1064,14 @@ where
             let domain = args[0] as i32;
             let sock_type = args[1] as i32;
             let protocol = args[2] as i32;
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             let fd = vfs.alloc_raw_fd();
             vfs.net.create_socket(fd, domain, sock_type, protocol)
         }
         SYS_SOCKETPAIR => {
             let sv_ptr = args[3];
             let (fd0, fd1, ret) = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 let fd0 = vfs.alloc_raw_fd();
                 let fd1 = vfs.alloc_raw_fd();
                 let ret = vfs.net.create_pipe(fd0, fd1, 0);
@@ -786,7 +1108,7 @@ where
             let addrlen_ptr = args[2];
             let flags = if nr == SYS_ACCEPT4 { args[3] as i32 } else { 0 };
             let (new_fd, res) = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 let new_fd = vfs.alloc_raw_fd();
                 let res = vfs.net.accept(fd, new_fd, flags);
                 (new_fd, res)
@@ -833,7 +1155,7 @@ where
             let addr_ptr = args[1];
             let addrlen_ptr = args[2];
             let addr_opt = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 if nr == SYS_GETSOCKNAME {
                     vfs.net.local_addr(fd)
                 } else {
@@ -992,7 +1314,7 @@ where
             if rem_addr != 0 && rem_addr != req_addr {
                 let _ = uc.mem_write(rem_addr, &[0u8; 16]);
             }
-            let (_, vfs, threads) = get_state(uc.get_data_mut());
+            let (_, vfs, threads, _) = get_state(uc.get_data_mut());
             let cur_tid = threads.current_tid;
             if threads.in_scheduler_loop && threads.has_other_live_threads(cur_tid) {
                 let wake_ns = (delta_ns > 0).then(|| vfs.clock_nanos().saturating_add(delta_ns));
@@ -1047,7 +1369,7 @@ where
                     } else {
                         (if op == 9 && is_realtime { 0 } else { 1 }, None)
                     };
-                    let (_, vfs, threads) = get_state(uc.get_data_mut());
+                    let (_, vfs, threads, _) = get_state(uc.get_data_mut());
                     let deadline_ns = match parsed_ts_ns {
                         Some(ts_ns) => {
                             let now_ns = vfs
@@ -1099,7 +1421,7 @@ where
                     if op == 10 && bitset == 0 {
                         return EINVAL;
                     }
-                    let (_, _, threads) = get_state(uc.get_data_mut());
+                    let (_, _, threads, _) = get_state(uc.get_data_mut());
                     threads.futex_wake(uaddr, val as usize, bitset) as i64
                 }
                 // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4)
@@ -1121,7 +1443,7 @@ where
                     let max_wake = nr_wake_i32 as usize;
                     let max_requeue = nr_requeue_u32 as usize;
                     let uaddr2 = args[4];
-                    let (_, _, threads) = get_state(uc.get_data_mut());
+                    let (_, _, threads, _) = get_state(uc.get_data_mut());
                     let (woken, requeued) =
                         threads.futex_requeue_counts(uaddr, uaddr2, max_wake, max_requeue);
                     if op == 3 {
@@ -1134,23 +1456,23 @@ where
             }
         }
         SYS_SET_TID_ADDRESS => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.tid as i64
         }
         SYS_GETPID => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.pid as i64
         }
         SYS_GETPPID => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.ppid as i64
         }
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.uid as i64
         }
         SYS_GETTID => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.tid as i64
         }
         SYS_FACCESSAT | SYS_FACCESSAT2 => {
@@ -1168,7 +1490,7 @@ where
                 return -14; // -EFAULT
             }
             let raw_path = read_guest_c_string(uc, path_ptr, 1024);
-            let (mem, vfs, _) = get_state(uc.get_data_mut());
+            let (mem, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.faccessat(dirfd, &raw_path, mode, flags, mem)
         }
         SYS_SYSINFO => {
@@ -1178,7 +1500,7 @@ where
                 return -14; // -EFAULT
             }
             let info_buf = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 build_linux_sysinfo(vfs)
             };
             if uc.mem_write(info_ptr, &info_buf).is_err() {
@@ -1191,7 +1513,7 @@ where
             let clk_id = args[0] as i32;
             let tp_addr = args[1];
             {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 if let Err(e) = vfs.clock_resolution_ns(clk_id) {
                     return e;
                 }
@@ -1200,7 +1522,7 @@ where
                 return -14; // -EFAULT
             }
             let ns = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 match vfs.current_clock_ns_for_id(clk_id) {
                     Ok(v) => v,
                     Err(e) => return e,
@@ -1221,7 +1543,7 @@ where
             let clk_id = args[0] as i32;
             let res_addr = args[1];
             let res_ns = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 match vfs.clock_resolution_ns(clk_id) {
                     Ok(v) => v,
                     Err(e) => return e,
@@ -1244,7 +1566,7 @@ where
             let req_addr = args[2];
             let rem_addr = args[3];
             {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 if let Err(e) = vfs.validate_clock_nanosleep_id(clk_id) {
                     return e;
                 }
@@ -1263,7 +1585,7 @@ where
                 .saturating_add(nsec as u64);
             let abs_time = (flags & 1) != 0;
             let delta_ns = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 match vfs.clock_nanosleep_delta_ns(clk_id, abs_time, req_ns) {
                     Ok(d) => d,
                     Err(e) => return e,
@@ -1273,7 +1595,7 @@ where
                 let _ = uc.mem_write(rem_addr, &[0u8; 16]);
             }
             if delta_ns > 0 {
-                let (_, vfs, threads) = get_state(uc.get_data_mut());
+                let (_, vfs, threads, _) = get_state(uc.get_data_mut());
                 let cur_tid = threads.current_tid;
                 if threads.in_scheduler_loop && threads.has_other_live_threads(cur_tid) {
                     let wake_ns = vfs.clock_nanos().saturating_add(delta_ns);
@@ -1292,7 +1614,7 @@ where
             let tv_addr = args[0];
             let tz_addr = args[1];
             let ns = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns)
             };
             let sec = (ns / 1_000_000_000) as i64;
@@ -1313,7 +1635,7 @@ where
             let count = (args[1] as usize).min(4096);
             let mut out = vec![0u8; count];
             {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 vfs.fill_random(&mut out);
             }
             if uc.mem_write(buf_addr, &out).is_err() {
@@ -1325,7 +1647,7 @@ where
             // struct utsname: 6 个 65 字节字段 (sysname, nodename, release, version, machine, domainname)
             let buf_addr = args[0];
             let (release, version) = {
-                let (_, vfs, _) = get_state(uc.get_data_mut());
+                let (_, vfs, _, _) = get_state(uc.get_data_mut());
                 let dp = vfs.device_profile();
                 (dp.kernel_release.clone(), dp.kernel_version.clone())
             };
@@ -1354,7 +1676,7 @@ where
             0
         }
         _ => {
-            let (_, vfs, _) = get_state(uc.get_data_mut());
+            let (_, vfs, _, _) = get_state(uc.get_data_mut());
             vfs.diag().record_missing_syscall(nr);
             vfs.breadcrumbs()
                 .push(format!("[SVC ENOSYS] nr={nr} (x0=0x{:x})", args[0]));

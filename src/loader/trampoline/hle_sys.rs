@@ -1437,6 +1437,12 @@ where
                     }
                     0
                 }
+                5 | 36 => {
+                    if x2 != 0 {
+                        let _ = uc.mem_write(x2, &2i16.to_le_bytes());
+                    }
+                    0
+                }
                 _ => 0,
             }
         }

@@ -16,6 +16,7 @@ pub(crate) struct MmapFileBacking {
     pub path: String,
     pub offset: usize,
     pub len: usize,
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +81,7 @@ pub struct TrampolineTable {
     pub(super) next_pthread_key: u32,
     pub(super) sigactions: HashMap<i32, [u8; 32]>,
     pub(super) sigmask: u64,
-    pub(super) mmap_backings: HashMap<u64, MmapFileBacking>,
+    pub(crate) mmap_backings: HashMap<u64, MmapFileBacking>,
     pub(super) stdio_streams: HashMap<u64, StdioStream>,
     pub(super) dir_streams: HashMap<u64, DirStream>,
     pub(super) asset_streams: HashMap<u64, AssetStream>,

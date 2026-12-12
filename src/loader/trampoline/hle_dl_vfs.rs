@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use unicorn_engine::RegisterARM64;
 
 use crate::backend::{BackendWithData, CpuBackend, ARM64_SVC_HLE_INSN};
@@ -12,6 +14,151 @@ use super::table::{
     AssetDirStream, AssetStream, DirStream, MmapFileBacking, PropInfoEntry, TrampolineTable,
     DL_ITERATE_STUB_ADDR, PROP_CALLBACK_STUB_ADDR,
 };
+
+pub(crate) fn collect_shared_backings_all(
+    backings: &HashMap<u64, MmapFileBacking>,
+) -> Vec<(u64, String, usize, usize)> {
+    let mut out: Vec<(u64, String, usize, usize)> = backings
+        .iter()
+        .filter(|(_, b)| b.shared && b.len > 0)
+        .map(|(&addr, b)| (addr, b.path.clone(), b.offset, b.len))
+        .collect();
+    out.sort_by_key(|(addr, _, _, _)| *addr);
+    out
+}
+
+pub(crate) fn collect_shared_backings_for_path(
+    backings: &HashMap<u64, MmapFileBacking>,
+    target_path: &str,
+) -> Vec<(u64, String, usize, usize)> {
+    let mut out: Vec<(u64, String, usize, usize)> = backings
+        .iter()
+        .filter(|(_, b)| b.shared && b.len > 0 && b.path == target_path)
+        .map(|(&addr, b)| (addr, b.path.clone(), b.offset, b.len))
+        .collect();
+    out.sort_by_key(|(addr, _, _, _)| *addr);
+    out
+}
+
+pub(crate) fn collect_shared_backings_in_range(
+    backings: &HashMap<u64, MmapFileBacking>,
+    start: u64,
+    len: usize,
+) -> Vec<(u64, String, usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = start.saturating_add(len as u64);
+    let mut out = Vec::new();
+    for (&map_addr, b) in backings {
+        if !b.shared || b.len == 0 {
+            continue;
+        }
+        let map_end = map_addr.saturating_add(b.len as u64);
+        let ov_start = start.max(map_addr);
+        let ov_end = end.min(map_end);
+        if ov_start < ov_end {
+            let delta = (ov_start - map_addr) as usize;
+            let ov_len = (ov_end - ov_start) as usize;
+            out.push((ov_start, b.path.clone(), b.offset + delta, ov_len));
+        }
+    }
+    out.sort_by_key(|(addr, _, _, _)| *addr);
+    out
+}
+
+pub(crate) fn take_munmap_shared_backings(
+    backings: &mut HashMap<u64, MmapFileBacking>,
+    unmap_start: u64,
+    unmap_end: u64,
+) -> Vec<(u64, String, usize, usize)> {
+    if unmap_end <= unmap_start {
+        return Vec::new();
+    }
+    let keys: Vec<u64> = backings
+        .iter()
+        .filter_map(|(&map_addr, b)| {
+            let span = align_up((b.len as u64).max(1), PAGE_SIZE);
+            let map_end = map_addr.saturating_add(span);
+            (map_addr < unmap_end && map_end > unmap_start).then_some(map_addr)
+        })
+        .collect();
+    let mut flush = Vec::new();
+    for map_addr in keys {
+        let Some(b) = backings.remove(&map_addr) else {
+            continue;
+        };
+        let data_end = map_addr.saturating_add(b.len as u64);
+        let ov_start = unmap_start.max(map_addr);
+        let ov_end = unmap_end.min(data_end);
+        if b.shared && ov_start < ov_end {
+            let delta = (ov_start - map_addr) as usize;
+            let ov_len = (ov_end - ov_start) as usize;
+            flush.push((ov_start, b.path.clone(), b.offset + delta, ov_len));
+        }
+        if unmap_start > map_addr {
+            let head_len = (unmap_start - map_addr).min(b.len as u64) as usize;
+            if head_len > 0 {
+                backings.insert(
+                    map_addr,
+                    MmapFileBacking {
+                        path: b.path.clone(),
+                        offset: b.offset,
+                        len: head_len,
+                        shared: b.shared,
+                    },
+                );
+            }
+        }
+        if unmap_end < data_end {
+            let skip = (unmap_end - map_addr) as usize;
+            let tail_len = b.len.saturating_sub(skip);
+            if tail_len > 0 {
+                backings.insert(
+                    unmap_end,
+                    MmapFileBacking {
+                        path: b.path,
+                        offset: b.offset + skip,
+                        len: tail_len,
+                        shared: b.shared,
+                    },
+                );
+            }
+        }
+    }
+    flush.sort_by_key(|(addr, _, _, _)| *addr);
+    flush
+}
+
+pub(crate) fn read_mmap_slices<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    slices: Vec<(u64, String, usize, usize)>,
+) -> Vec<(String, usize, Vec<u8>)> {
+    let mut writes = Vec::with_capacity(slices.len());
+    for (addr, path, offset, len) in slices {
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u8; len];
+        if uc.mem_read(addr, &mut buf).is_ok() {
+            writes.push((path, offset, buf));
+        }
+    }
+    writes
+}
+
+pub(crate) fn clip_mmap_backings_after_truncate(
+    backings: &mut HashMap<u64, MmapFileBacking>,
+    path: &str,
+    new_len: u64,
+) {
+    for b in backings.values_mut() {
+        if b.path == path {
+            let max_len = (new_len as usize).saturating_sub(b.offset);
+            b.len = b.len.min(max_len);
+        }
+    }
+}
 
 pub(super) fn try_execute<B, D, F>(
     uc: &mut B,
@@ -30,25 +177,59 @@ where
         HleBuiltin::Open => {
             // int open(const char *path, int flags, mode_t mode) / __open_2(path, flags)
             let path = read_guest_cstr(uc, x0, 512);
+            let resolved = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                vfs.resolve_at_path(-100, &path).unwrap_or_else(|_| path.clone())
+            };
+            let slices = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                collect_shared_backings_for_path(&table.mmap_backings, &resolved)
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (errno_addr, res) = {
                 let (table, mem, vfs) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
                 (table.errno_addr, vfs.open_with_flags(&path, x1 as u32, mem))
             };
             c_errno_ret(uc, errno_addr, res)
         }
         HleBuiltin::Close => {
+            let fd = x0 as i32;
+            let slices = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                vfs.fd_path(fd)
+                    .map(|p| collect_shared_backings_for_path(&table.mmap_backings, p))
+                    .unwrap_or_default()
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (errno_addr, res) = {
                 let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.close(x0 as i32))
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
+                (table.errno_addr, vfs.close(fd))
             };
             c_errno_ret(uc, errno_addr, res)
         }
         HleBuiltin::Read => {
             // ssize_t read(int fd, void *buf, size_t count)
+            let fd = x0 as i32;
             let count = (x2 as usize).min(16 * 1024 * 1024);
+            let slices = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                vfs.fd_path(fd)
+                    .map(|p| collect_shared_backings_for_path(&table.mmap_backings, p))
+                    .unwrap_or_default()
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (errno_addr, res) = {
                 let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.read(x0 as i32, count))
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
+                (table.errno_addr, vfs.read(fd, count))
             };
             match res {
                 Ok(data) => {
@@ -75,11 +256,22 @@ where
         }
         HleBuiltin::Pread => {
             // ssize_t pread(int fd, void *buf, size_t count, off_t offset)
+            let fd = x0 as i32;
             let count = (x2 as usize).min(16 * 1024 * 1024);
             let offset = uc.reg_read(RegisterARM64::X3).unwrap_or(0) as usize;
+            let slices = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                vfs.fd_path(fd)
+                    .map(|p| collect_shared_backings_for_path(&table.mmap_backings, p))
+                    .unwrap_or_default()
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (errno_addr, res) = {
                 let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.read_at(x0 as i32, offset, count))
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
+                (table.errno_addr, vfs.read_at(fd, offset, count))
             };
             match res {
                 Some(data) => {
@@ -113,9 +305,20 @@ where
             c_errno_ret(uc, errno_addr, res)
         }
         HleBuiltin::Fstat => {
+            let fd = x0 as i32;
+            let slices = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                vfs.fd_path(fd)
+                    .map(|p| collect_shared_backings_for_path(&table.mmap_backings, p))
+                    .unwrap_or_default()
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (errno_addr, res) = {
                 let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.fstat_fd(x0 as i32))
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
+                (table.errno_addr, vfs.fstat_fd(fd))
             };
             match res {
                 Ok((mode, size)) => {
@@ -131,8 +334,20 @@ where
         builtin @ (HleBuiltin::Stat | HleBuiltin::Lstat) => {
             let follow_symlinks = matches!(builtin, HleBuiltin::Stat);
             let path = read_guest_cstr(uc, x0, 512);
+            let resolved = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                vfs.resolve_at_path(-100, &path).unwrap_or_else(|_| path.clone())
+            };
+            let slices = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                collect_shared_backings_for_path(&table.mmap_backings, &resolved)
+            };
+            let writes = read_mmap_slices(uc, slices);
             let (errno_addr, res) = {
                 let (table, mem, vfs) = get_state(uc.get_data_mut());
+                for (p, off, buf) in writes {
+                    vfs.write_at_path(&p, off, &buf);
+                }
                 (
                     table.errno_addr,
                     vfs.stat_path_with_follow(&path, mem, follow_symlinks),
@@ -150,9 +365,32 @@ where
             }
         }
         HleBuiltin::Ftruncate => {
+            let fd = x0 as i32;
+            let new_len = x1;
+            let target_path = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                vfs.fd_path(fd).map(str::to_string)
+            };
+            if let Some(ref p) = target_path {
+                let slices = {
+                    let (table, _, _) = get_state(uc.get_data_mut());
+                    collect_shared_backings_for_path(&table.mmap_backings, p)
+                };
+                let writes = read_mmap_slices(uc, slices);
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                for (path, off, buf) in writes {
+                    vfs.write_at_path(&path, off, &buf);
+                }
+            }
             let (errno_addr, res) = {
                 let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.ftruncate(x0 as i32, x1))
+                let res = vfs.ftruncate(fd, new_len);
+                if res == 0 {
+                    if let Some(ref p) = target_path {
+                        clip_mmap_backings_after_truncate(&mut table.mmap_backings, p, new_len);
+                    }
+                }
+                (table.errno_addr, res)
             };
             c_errno_ret(uc, errno_addr, res)
         }
@@ -217,47 +455,61 @@ where
             let hint = x0;
             let len = x1;
             let perms = linux_prot_to_uc(x2);
+            let flags = uc.reg_read(RegisterARM64::X3).unwrap_or(0);
+            let is_anon = (flags & 0x20) != 0;
+            let shared = matches!(flags & 0x0f, 0x01 | 0x03);
             let fd = uc.reg_read(RegisterARM64::X4).unwrap_or(u64::MAX) as i32;
             let offset = uc.reg_read(RegisterARM64::X5).unwrap_or(0) as usize;
 
             let aligned_len = align_up(len.max(PAGE_SIZE), PAGE_SIZE);
-            let file_path = if fd >= 0 {
+            let file_path = if fd >= 0 && !is_anon {
                 let (_, _, vfs) = get_state(uc.get_data_mut());
                 vfs.fd_path(fd).map(str::to_string)
             } else {
                 None
             };
 
-            // MAP_SHARED 一致性：若该文件已有活跃 mmap 映射，先将其脏页刷回 VFS 再读取
             if let Some(ref target_path) = file_path {
-                let existing: Vec<(u64, MmapFileBacking)> = {
+                let existing = {
                     let (table, _, _) = get_state(uc.get_data_mut());
-                    table
-                        .mmap_backings
-                        .iter()
-                        .filter(|(_, b)| b.path == *target_path)
-                        .map(|(&a, b)| (a, b.clone()))
-                        .collect()
+                    collect_shared_backings_for_path(&table.mmap_backings, target_path)
                 };
-                for (old_addr, b) in existing {
-                    let mut buf = vec![0u8; b.len];
-                    if b.len > 0 && uc.mem_read(old_addr, &mut buf).is_ok() {
-                        let (_, _, vfs) = get_state(uc.get_data_mut());
-                        vfs.write_at_path(&b.path, b.offset, &buf);
-                    }
+                let writes = read_mmap_slices(uc, existing);
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                for (path, off, buf) in writes {
+                    vfs.write_at_path(&path, off, &buf);
                 }
             }
 
-            let file_bytes = if fd >= 0 {
+            let file_bytes = if file_path.is_some() {
                 let (_, _, vfs) = get_state(uc.get_data_mut());
                 vfs.read_at(fd, offset, len as usize)
             } else {
                 None
             };
 
-            let flags = uc.reg_read(RegisterARM64::X3).unwrap_or(0);
             let map_fixed = (flags & 0x10) != 0;
-            let req_hint = if map_fixed && hint != 0 { hint } else { 0 };
+            let req_hint = if map_fixed && hint != 0 {
+                align_down(hint, PAGE_SIZE)
+            } else {
+                0
+            };
+
+            if req_hint != 0 {
+                let flush = {
+                    let (table, _, _) = get_state(uc.get_data_mut());
+                    take_munmap_shared_backings(
+                        &mut table.mmap_backings,
+                        req_hint,
+                        req_hint.saturating_add(aligned_len),
+                    )
+                };
+                let writes = read_mmap_slices(uc, flush);
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                for (path, off, buf) in writes {
+                    vfs.write_at_path(&path, off, &buf);
+                }
+            }
 
             let label = file_path
                 .as_deref()
@@ -278,57 +530,80 @@ where
                         let _ = uc.mem_write(addr, &bytes);
                     }
                 }
-                if let Some(path) = file_path {
-                    let (table, _, _) = get_state(uc.get_data_mut());
-                    table.mmap_backings.insert(
-                        addr,
-                        MmapFileBacking {
-                            path,
-                            offset,
-                            len: len as usize,
-                        },
-                    );
+                if shared {
+                    if let Some(path) = file_path {
+                        let (table, _, _) = get_state(uc.get_data_mut());
+                        table.mmap_backings.insert(
+                            addr,
+                            MmapFileBacking {
+                                path,
+                                offset,
+                                len: len as usize,
+                                shared: true,
+                            },
+                        );
+                    }
                 }
                 addr
             } else {
-                u64::MAX // MAP_FAILED
+                u64::MAX
             }
         }
         HleBuiltin::Msync => {
             // int msync(void *addr, size_t length, int flags)
-            let backing = {
+            let slices = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                table.mmap_backings.get(&x0).cloned()
+                collect_shared_backings_in_range(&table.mmap_backings, x0, x1 as usize)
             };
-            if let Some(b) = backing {
-                let sync_len = (x1 as usize).min(b.len);
-                let mut buf = vec![0u8; sync_len];
-                if sync_len > 0 && uc.mem_read(x0, &mut buf).is_ok() {
-                    let (_, _, vfs) = get_state(uc.get_data_mut());
-                    vfs.write_at_path(&b.path, b.offset, &buf);
-                }
+            let writes = read_mmap_slices(uc, slices);
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            for (path, off, buf) in writes {
+                vfs.write_at_path(&path, off, &buf);
             }
             0
         }
         HleBuiltin::Munmap => {
             // int munmap(void *addr, size_t length)
-            let backing = {
+            let aligned_start = align_down(x0, PAGE_SIZE);
+            let aligned_len = align_up(x1.max(PAGE_SIZE), PAGE_SIZE);
+            let aligned_end = aligned_start.saturating_add(aligned_len);
+            let slices = {
                 let (table, _, _) = get_state(uc.get_data_mut());
-                table.mmap_backings.remove(&x0)
+                take_munmap_shared_backings(&mut table.mmap_backings, aligned_start, aligned_end)
             };
-            if let Some(b) = backing {
-                let mut buf = vec![0u8; b.len];
-                if b.len > 0 && uc.mem_read(x0, &mut buf).is_ok() {
-                    let (_, _, vfs) = get_state(uc.get_data_mut());
-                    vfs.write_at_path(&b.path, b.offset, &buf);
+            let writes = read_mmap_slices(uc, slices);
+            {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                for (path, off, buf) in writes {
+                    vfs.write_at_path(&path, off, &buf);
                 }
             }
-            let aligned_len = align_up(x1.max(PAGE_SIZE), PAGE_SIZE);
             let mut tmp_mem =
                 std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
-            let _ = tmp_mem.munmap(uc, align_down(x0, PAGE_SIZE), aligned_len);
+            let _ = tmp_mem.munmap(uc, aligned_start, aligned_len);
             *get_state(uc.get_data_mut()).1 = tmp_mem;
             0
+        }
+        HleBuiltin::Fsync => {
+            let fd = x0 as i32;
+            let (target_path, errno_addr) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (vfs.fd_path(fd).map(str::to_string), table.errno_addr)
+            };
+            if let Some(p) = target_path {
+                let slices = {
+                    let (table, _, _) = get_state(uc.get_data_mut());
+                    collect_shared_backings_for_path(&table.mmap_backings, &p)
+                };
+                let writes = read_mmap_slices(uc, slices);
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                for (path, off, buf) in writes {
+                    vfs.write_at_path(&path, off, &buf);
+                }
+                0
+            } else {
+                c_errno_ret(uc, errno_addr, crate::os::vfs::EBADF)
+            }
         }
         HleBuiltin::SystemPropertyGet => {
             const PROP_VALUE_MAX: usize = 92;

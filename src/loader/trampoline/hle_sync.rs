@@ -19,14 +19,38 @@ where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
 {
-    let HleCallArgs {
-        x0,
-        x1,
-        x2,
-        x3,
-        ..
-    } = *args;
+    let HleCallArgs { x0, x1, x2, x3, .. } = *args;
     let ret: u64 = match builtin {
+        HleBuiltin::PthreadEqual => u64::from(x0 == x1),
+        HleBuiltin::PthreadAttrInit => {
+            if x0 != 0 {
+                let zeros = [0u8; 56];
+                let _ = uc.mem_write(x0, &zeros);
+                0
+            } else {
+                crate::os::vfs::EINVAL.unsigned_abs()
+            }
+        }
+        HleBuiltin::PthreadAttrDestroy => 0,
+        HleBuiltin::PthreadAttrSetDetachState => {
+            let state = x1 as i32;
+            if x0 == 0 || (state != 0 && state != 1) {
+                crate::os::vfs::EINVAL.unsigned_abs()
+            } else {
+                let _ = uc.mem_write(x0, &(state as u32).to_le_bytes());
+                0
+            }
+        }
+        HleBuiltin::PthreadAttrGetDetachState => {
+            let mut buf = [0u8; 4];
+            if x0 == 0 || x1 == 0 || uc.mem_read(x0, &mut buf).is_err() {
+                crate::os::vfs::EINVAL.unsigned_abs()
+            } else {
+                let state = (u32::from_le_bytes(buf) & 1) as i32;
+                let _ = uc.mem_write(x1, &state.to_le_bytes());
+                0
+            }
+        }
         HleBuiltin::PthreadOnce => {
             // int pthread_once(pthread_once_t *once_control, void (*init_routine)(void))
             let mut cur = [0u8; 4];
@@ -83,10 +107,19 @@ where
         HleBuiltin::PthreadCreate => {
             // int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg)
             let tid_ptr = x0;
-            let tid = get_state(uc.get_data_mut())
-                .0
-                .threads
-                .register_worker(x2, x3);
+            let attr_ptr = x1;
+            let mut attr_flags = [0u8; 4];
+            let detached = attr_ptr != 0
+                && uc.mem_read(attr_ptr, &mut attr_flags).is_ok()
+                && (u32::from_le_bytes(attr_flags) & 1) != 0;
+            let tid = {
+                let threads = &mut get_state(uc.get_data_mut()).0.threads;
+                let tid = threads.register_worker(x2, x3);
+                if tid != 0 && detached {
+                    threads.detach(tid);
+                }
+                tid
+            };
             if tid == 0 {
                 11 // EAGAIN
             } else {
@@ -162,12 +195,11 @@ where
             let should_yield = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 if table.threads.in_scheduler_loop && table.threads.has_ready_threads() {
-                    table.threads.pending_yield =
-                        Some(crate::os::ThreadYieldRequest::YieldNow {
-                            resume_ret: 0,
-                            wake_ns: None,
-                            from_syscall: false,
-                        });
+                    table.threads.pending_yield = Some(crate::os::ThreadYieldRequest::YieldNow {
+                        resume_ret: 0,
+                        wake_ns: None,
+                        from_syscall: false,
+                    });
                     true
                 } else {
                     false
@@ -183,12 +215,10 @@ where
             get_state(uc.get_data_mut()).0.threads.mutexattr_init(x0);
             0
         }
-        HleBuiltin::PthreadMutexattrSettype => {
-            get_state(uc.get_data_mut())
-                .0
-                .threads
-                .mutexattr_settype(x0, x1 as i32)
-        }
+        HleBuiltin::PthreadMutexattrSettype => get_state(uc.get_data_mut())
+            .0
+            .threads
+            .mutexattr_settype(x0, x1 as i32),
         HleBuiltin::PthreadMutexattrGettype => {
             let kind = get_state(uc.get_data_mut()).0.threads.mutexattr_gettype(x0);
             if x1 != 0 {
@@ -294,18 +324,16 @@ where
             let should_yield = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 let cur_tid = table.threads.current_tid;
-                if table.threads.in_scheduler_loop
-                    && table.threads.has_other_live_threads(cur_tid)
+                if table.threads.in_scheduler_loop && table.threads.has_other_live_threads(cur_tid)
                 {
                     let _ = table.threads.mutex_unlock(x1, cur_tid);
                     let clk_id = table.threads.cond_clock_id(x0);
-                    table.threads.pending_yield =
-                        Some(crate::os::ThreadYieldRequest::BlockCond {
-                            cond: x0,
-                            mutex: x1,
-                            clk_id,
-                            deadline_ns: None,
-                        });
+                    table.threads.pending_yield = Some(crate::os::ThreadYieldRequest::BlockCond {
+                        cond: x0,
+                        mutex: x1,
+                        clk_id,
+                        deadline_ns: None,
+                    });
                     true
                 } else {
                     false
@@ -572,9 +600,8 @@ where
                             }
                             let outcome = {
                                 let (table, _, vfs) = get_state(uc.get_data_mut());
-                                let now_ns = vfs
-                                    .current_clock_ns_for_id(0)
-                                    .unwrap_or(vfs.mono_clock_ns);
+                                let now_ns =
+                                    vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns);
                                 let cur_tid = table.threads.current_tid;
                                 if now_ns >= deadline_ns {
                                     SemTimedOutcome::TimedOut
