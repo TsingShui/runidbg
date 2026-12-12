@@ -145,7 +145,10 @@ impl DiffTaintReport {
         for (i, sp) in self.spans.iter().enumerate() {
             let fmt_hex = |bs: &[Option<u8>]| -> String {
                 bs.iter()
-                    .map(|b| b.map(|v| format!("{v:02x}")).unwrap_or_else(|| "??".to_string()))
+                    .map(|b| {
+                        b.map(|v| format!("{v:02x}"))
+                            .unwrap_or_else(|| "??".to_string())
+                    })
                     .collect::<Vec<_>>()
                     .join(" ")
             };

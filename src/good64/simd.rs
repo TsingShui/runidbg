@@ -147,9 +147,7 @@ pub(crate) fn encode_simd_instruction(mnemonic: &str, ops: &[String]) -> Result<
             }
             let abc = ((imm as u32) >> 5) & 7;
             let defgh = (imm as u32) & 0x1F;
-            vec![
-                vd.arrange.q_bit() | 0x0F00_E400 | (abc << 16) | (defgh << 5) | u32::from(vd.num),
-            ]
+            vec![vd.arrange.q_bit() | 0x0F00_E400 | (abc << 16) | (defgh << 5) | u32::from(vd.num)]
         }
         "add" | "sub" | "mul" => {
             if ops.len() != 3 {
@@ -267,7 +265,8 @@ pub(crate) fn encode_simd_instruction(mnemonic: &str, ops: &[String]) -> Result<
                 bail!("umov 需要 2 个操作数: Rd, Vn.T[idx]");
             }
             let rd = parse_reg(&ops[0]).ok_or_else(|| anyhow!("无效目的寄存器"))?;
-            let elem = parse_vec_elem(&ops[1]).ok_or_else(|| anyhow!("无效向量元素: {}", ops[1]))?;
+            let elem =
+                parse_vec_elem(&ops[1]).ok_or_else(|| anyhow!("无效向量元素: {}", ops[1]))?;
             if elem.elem_size == 3 {
                 rd.require_64("umov .d[idx]")?;
             } else {
@@ -286,7 +285,8 @@ pub(crate) fn encode_simd_instruction(mnemonic: &str, ops: &[String]) -> Result<
             if ops.len() != 2 {
                 bail!("ins 需要 2 个操作数: Vd.T[idx], Rn");
             }
-            let elem = parse_vec_elem(&ops[0]).ok_or_else(|| anyhow!("无效向量元素: {}", ops[0]))?;
+            let elem =
+                parse_vec_elem(&ops[0]).ok_or_else(|| anyhow!("无效向量元素: {}", ops[0]))?;
             let rn = parse_reg(&ops[1]).ok_or_else(|| anyhow!("ins 源操作数需为通用寄存器"))?;
             if elem.elem_size == 3 {
                 rn.require_64("ins .d[idx]")?;
@@ -366,7 +366,9 @@ fn encode_fmov(ops: &[String]) -> Result<Vec<u32>> {
         (None, Some(fn_reg), Some(rd), _) => {
             let rd_num = rd.require_gpr_or_zr("fmov")?;
             match (rd.is_64, fn_reg.width) {
-                (false, FpWidth::S) => Ok(vec![0x1E26_0000 | (u32::from(fn_reg.num) << 5) | rd_num]),
+                (false, FpWidth::S) => {
+                    Ok(vec![0x1E26_0000 | (u32::from(fn_reg.num) << 5) | rd_num])
+                }
                 (true, FpWidth::D) => Ok(vec![0x9E66_0000 | (u32::from(fn_reg.num) << 5) | rd_num]),
                 _ => bail!("fmov FP->GPR 仅支持 (Wd, Sn) 或 (Xd, Dn)"),
             }
@@ -439,7 +441,9 @@ fn encode_fcmp(ops: &[String]) -> Result<Vec<u32>> {
     let trimmed = ops[1].trim();
     let s = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
     if s == "0" || s == "0.0" {
-        return Ok(vec![0x1E20_2008 | (ftype << 22) | (u32::from(fn_r.num) << 5)]);
+        return Ok(vec![
+            0x1E20_2008 | (ftype << 22) | (u32::from(fn_r.num) << 5),
+        ]);
     }
     bail!("fcmp 立即数仅支持 #0.0");
 }
@@ -631,7 +635,11 @@ fn encode_fp_load_store_pair(
     let addr = parse_mem_addr(addr_ops)?;
     let (mode_bits, base, off) = match addr {
         MemAddr::Offset { base, off } => (
-            if is_np { 0x2C00_0000u32 } else { 0x2D00_0000u32 },
+            if is_np {
+                0x2C00_0000u32
+            } else {
+                0x2D00_0000u32
+            },
             base,
             off,
         ),
@@ -706,10 +714,7 @@ fn encode_tbl(ops: &[String]) -> Result<Vec<u32>> {
         .ok_or_else(|| anyhow!("tbl 表寄存器必须用 {{...}} 包裹"))?;
     let regs: Vec<super::parse::VecReg> = list_inner
         .split(',')
-        .map(|t| {
-            parse_vec_reg(t.trim())
-                .ok_or_else(|| anyhow!("tbl 无效表寄存器: '{}'", t.trim()))
-        })
+        .map(|t| parse_vec_reg(t.trim()).ok_or_else(|| anyhow!("tbl 无效表寄存器: '{}'", t.trim())))
         .collect::<Result<Vec<_>>>()?;
     if regs.is_empty() || regs.len() > 4 {
         bail!("tbl 表寄存器数量必须在 1..=4 之间");

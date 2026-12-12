@@ -12,7 +12,6 @@ pub(super) enum MemCheckMode {
     CheckPc = 2,
 }
 
-
 #[inline]
 fn reg_to_gpr_bit(reg: bad64::Reg) -> u32 {
     use bad64::Reg;
@@ -136,10 +135,9 @@ fn operand_mentions_any_gpr(op: &bad64::Operand) -> bool {
         | bad64::Operand::IndexedElement { regs: [r0, r1], .. } => {
             reg_to_gpr_bit(*r0) != 0 || reg_to_gpr_bit(*r1) != 0
         }
-        bad64::Operand::MultiReg { regs, .. } => regs
-            .iter()
-            .flatten()
-            .any(|r| reg_to_gpr_bit(*r) != 0),
+        bad64::Operand::MultiReg { regs, .. } => {
+            regs.iter().flatten().any(|r| reg_to_gpr_bit(*r) != 0)
+        }
         bad64::Operand::SmeTile { reg: Some(r), .. } => reg_to_gpr_bit(*r) != 0,
         _ => false,
     }
@@ -150,8 +148,7 @@ fn writeback_gpr_mask(ops: &[bad64::Operand]) -> u32 {
     let mut mask = 0u32;
     for (i, op) in ops.iter().enumerate() {
         match op {
-            bad64::Operand::MemPreIdx { reg, .. }
-            | bad64::Operand::MemPostIdxImm { reg, .. } => {
+            bad64::Operand::MemPreIdx { reg, .. } | bad64::Operand::MemPostIdxImm { reg, .. } => {
                 mask |= reg_to_gpr_bit(*reg);
             }
             bad64::Operand::MemPostIdxReg([base, _]) => {
@@ -358,14 +355,7 @@ pub(crate) fn decode_arm64_write_masks(opcode: u32, pc: u64) -> (u32, u32, bool)
         ),
 
         // 3b. SIMD 多结构加载（LD1..LD4 / LD1R..LD4R）：写入 ops[0] 列表内全部向量寄存器 + 可选后变址 GPR 基址
-        Op::LD1
-        | Op::LD2
-        | Op::LD3
-        | Op::LD4
-        | Op::LD1R
-        | Op::LD2R
-        | Op::LD3R
-        | Op::LD4R => {
+        Op::LD1 | Op::LD2 | Op::LD3 | Op::LD4 | Op::LD1R | Op::LD2R | Op::LD3R | Op::LD4R => {
             let simd_m = ops
                 .first()
                 .map(operand_simd_mask)
@@ -585,7 +575,11 @@ pub(crate) fn decode_arm64_write_masks(opcode: u32, pc: u64) -> (u32, u32, bool)
         | Op::SWPLB
         | Op::SWPLH => {
             if ops.len() >= 2 {
-                (operand_gpr_bit(&ops[0]) | operand_gpr_bit(&ops[1]), 0, false)
+                (
+                    operand_gpr_bit(&ops[0]) | operand_gpr_bit(&ops[1]),
+                    0,
+                    false,
+                )
             } else {
                 (FULL_REG_MASK, 0, false)
             }
@@ -746,9 +740,7 @@ pub(crate) fn decode_arm64_write_masks(opcode: u32, pc: u64) -> (u32, u32, bool)
 
         // 8. 其余所有 Scalar FP / AdvSIMD / Crypto 指令（op0 = x111）：若所有操作数均不含 GPR，绝不修改 GPR；
         //    目标 SIMD 寄存器位于 ops[0]（含 AESE/AESD/AESMC/AESIMC/SHA*/PMULL/TBL/TBX/UZP/ZIP/TRN/EXT/FADD 等）
-        _ if (opcode & 0x0E00_0000) == 0x0E00_0000
-            && !ops.iter().any(operand_mentions_any_gpr) =>
-        {
+        _ if (opcode & 0x0E00_0000) == 0x0E00_0000 && !ops.iter().any(operand_mentions_any_gpr) => {
             let simd_m = ops
                 .first()
                 .map(operand_simd_mask)

@@ -331,8 +331,10 @@ fn flush_tb_page(uc: &mut Unicorn<'_, EmuState>, begin: u64, end: u64) {
     let page_start = begin & !0xFFF;
     let page_end = (end.saturating_add(4).saturating_add(0xFFF)) & !0xFFF;
     let _ = uc.ctl_remove_cache(page_start, page_end.max(page_start.saturating_add(0x1000)));
-    uc.get_data_mut()
-        .invalidate_all_tracer_insn_range(begin, end.saturating_sub(begin).saturating_add(4) as usize);
+    uc.get_data_mut().invalidate_all_tracer_insn_range(
+        begin,
+        end.saturating_sub(begin).saturating_add(4) as usize,
+    );
 }
 
 /// 通配 Syscall 拦截键（拦截全部系统调用）
@@ -496,109 +498,117 @@ impl JsNativeHookTable {
         let cb_ref = Rc::clone(&cb_cell);
 
         let uc_id = uc
-            .add_mem_hook(hook_type, begin, end, move |uc, mem_type, addr, size, value| {
-                // Rust 侧零开销快速过滤：不命中直接短路，不进入 QuickJS
-                if let Some(exp_sz) = filter.size {
-                    if size != exp_sz {
-                        return true;
-                    }
-                }
-                if let Some((pc_lo, pc_hi)) = filter.pc_range {
-                    let cur_pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
-                    if cur_pc < pc_lo || cur_pc > pc_hi {
-                        return true;
-                    }
-                }
-                let width_mask = match size {
-                    1 => 0xFFu64,
-                    2 => 0xFFFFu64,
-                    4 => 0xFFFF_FFFFu64,
-                    _ => u64::MAX,
-                };
-                // WRITE 使用按宽度截断后的待写值；READ（Unicorn 恒传 0）读取真实内存字节后再按宽度截断
-                let val_u64 = if matches!(mem_type, MemType::WRITE) {
-                    (value as u64) & width_mask
-                } else if matches!(mem_type, MemType::READ) {
-                    let mut buf = [0u8; 8];
-                    let n = size.min(8);
-                    if uc.mem_read(addr, &mut buf[..n]).is_ok() {
-                        u64::from_le_bytes(buf) & width_mask
-                    } else {
-                        0
-                    }
-                } else {
-                    (value as u64) & width_mask
-                };
-                if let Some(exp_val) = filter.value {
-                    if val_u64 != exp_val {
-                        return true;
-                    }
-                }
-
-                let Some(raw_ctx) = current_js_ctx() else {
-                    return true;
-                };
-                let pfn = match cb_ref.borrow().clone() {
-                    Some(f) => f,
-                    None => return true,
-                };
-                let access = match mem_type {
-                    MemType::READ => "read",
-                    MemType::WRITE => "write",
-                    _ => "other",
-                };
-                let mem_split = {
-                    let handle = uc.get_handle();
-                    uc.get_data_mut().tracer.pause_pending_after_mem_hook(handle)
-                };
-                {
-                    let _uc_guard = ActiveUcGuard::enter(uc);
-                    // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
-                    let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
-                    if let (Ok(func), Ok(cpu_ctx)) =
-                        (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
-                    {
-                        let call_res = if filter.big_int {
-                            match (
-                                rquickjs::BigInt::from_u64(js_ctx.clone(), addr),
-                                rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
-                                rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
-                            ) {
-                                (Ok(addr_bi), Ok(val_bi), Ok(val_bi64)) => func.call::<_, Value<'_>>(
-                                    (cpu_ctx, access, addr_bi, size, val_bi, val_bi64),
-                                ),
-                                _ => Ok(Value::new_undefined(js_ctx.clone())),
-                            }
-                        } else {
-                            let val_bi = rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64)
-                                .ok()
-                                .map(|b| b.into_value())
-                                .unwrap_or_else(|| Value::new_undefined(js_ctx.clone()));
-                            func.call::<_, Value<'_>>((
-                                cpu_ctx,
-                                access,
-                                addr as f64,
-                                size,
-                                val_u64 as f64,
-                                val_bi,
-                            ))
-                        };
-                        if let Err(err) = call_res {
-                            let detail = format_js_error(&js_ctx, err);
-                            eprintln!("[JS MEM HOOK ERROR] {access} @0x{addr:x}: {detail}");
+            .add_mem_hook(
+                hook_type,
+                begin,
+                end,
+                move |uc, mem_type, addr, size, value| {
+                    // Rust 侧零开销快速过滤：不命中直接短路，不进入 QuickJS
+                    if let Some(exp_sz) = filter.size {
+                        if size != exp_sz {
+                            return true;
                         }
                     }
-                }
-                {
-                    let handle = uc.get_handle();
-                    let d = uc.get_data_mut();
-                    let stopped = d.manual_stop || d.vfs.stop_requested;
-                    d.tracer
-                        .resume_pending_after_mem_hook(handle, mem_split, stopped);
-                    d.tracer.mark_regs_dirty();
-                }
-                true
-            })
+                    if let Some((pc_lo, pc_hi)) = filter.pc_range {
+                        let cur_pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+                        if cur_pc < pc_lo || cur_pc > pc_hi {
+                            return true;
+                        }
+                    }
+                    let width_mask = match size {
+                        1 => 0xFFu64,
+                        2 => 0xFFFFu64,
+                        4 => 0xFFFF_FFFFu64,
+                        _ => u64::MAX,
+                    };
+                    // WRITE 使用按宽度截断后的待写值；READ（Unicorn 恒传 0）读取真实内存字节后再按宽度截断
+                    let val_u64 = if matches!(mem_type, MemType::WRITE) {
+                        (value as u64) & width_mask
+                    } else if matches!(mem_type, MemType::READ) {
+                        let mut buf = [0u8; 8];
+                        let n = size.min(8);
+                        if uc.mem_read(addr, &mut buf[..n]).is_ok() {
+                            u64::from_le_bytes(buf) & width_mask
+                        } else {
+                            0
+                        }
+                    } else {
+                        (value as u64) & width_mask
+                    };
+                    if let Some(exp_val) = filter.value {
+                        if val_u64 != exp_val {
+                            return true;
+                        }
+                    }
+
+                    let Some(raw_ctx) = current_js_ctx() else {
+                        return true;
+                    };
+                    let pfn = match cb_ref.borrow().clone() {
+                        Some(f) => f,
+                        None => return true,
+                    };
+                    let access = match mem_type {
+                        MemType::READ => "read",
+                        MemType::WRITE => "write",
+                        _ => "other",
+                    };
+                    let mem_split = {
+                        let handle = uc.get_handle();
+                        uc.get_data_mut()
+                            .tracer
+                            .pause_pending_after_mem_hook(handle)
+                    };
+                    {
+                        let _uc_guard = ActiveUcGuard::enter(uc);
+                        // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
+                        let js_ctx = unsafe { Ctx::from_raw(raw_ctx) };
+                        if let (Ok(func), Ok(cpu_ctx)) =
+                            (pfn.restore(&js_ctx), make_cpu_ctx(&js_ctx, emu_id))
+                        {
+                            let call_res = if filter.big_int {
+                                match (
+                                    rquickjs::BigInt::from_u64(js_ctx.clone(), addr),
+                                    rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
+                                    rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64),
+                                ) {
+                                    (Ok(addr_bi), Ok(val_bi), Ok(val_bi64)) => func
+                                        .call::<_, Value<'_>>((
+                                            cpu_ctx, access, addr_bi, size, val_bi, val_bi64,
+                                        )),
+                                    _ => Ok(Value::new_undefined(js_ctx.clone())),
+                                }
+                            } else {
+                                let val_bi = rquickjs::BigInt::from_u64(js_ctx.clone(), val_u64)
+                                    .ok()
+                                    .map(|b| b.into_value())
+                                    .unwrap_or_else(|| Value::new_undefined(js_ctx.clone()));
+                                func.call::<_, Value<'_>>((
+                                    cpu_ctx,
+                                    access,
+                                    addr as f64,
+                                    size,
+                                    val_u64 as f64,
+                                    val_bi,
+                                ))
+                            };
+                            if let Err(err) = call_res {
+                                let detail = format_js_error(&js_ctx, err);
+                                eprintln!("[JS MEM HOOK ERROR] {access} @0x{addr:x}: {detail}");
+                            }
+                        }
+                    }
+                    {
+                        let handle = uc.get_handle();
+                        let d = uc.get_data_mut();
+                        let stopped = d.manual_stop || d.vfs.stop_requested;
+                        d.tracer
+                            .resume_pending_after_mem_hook(handle, mem_split, stopped);
+                        d.tracer.mark_regs_dirty();
+                    }
+                    true
+                },
+            )
             .map_err(|e| anyhow::anyhow!("add_mem_hook 失败: {e:?}"))?;
 
         let id = self.alloc_id();

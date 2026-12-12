@@ -232,7 +232,6 @@ impl Drop for ZlibStreamState {
     }
 }
 
-
 /// 标准 IEEE 802.3 zlib `crc32` 计算（多项式 `0xEDB88320`）
 pub(super) fn zlib_crc32(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
@@ -258,7 +257,6 @@ pub(super) fn zlib_adler32(adler: u32, data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-
 pub(super) fn try_execute<B, D, F>(
     uc: &mut B,
     builtin: HleBuiltin,
@@ -269,7 +267,15 @@ where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
 {
-    let HleCallArgs { x0, x1, x2, x3, x4, x5, .. } = *args;
+    let HleCallArgs {
+        x0,
+        x1,
+        x2,
+        x3,
+        x4,
+        x5,
+        ..
+    } = *args;
     let ret: u64 = match builtin {
         HleBuiltin::Crc32 => {
             // uLong crc32(uLong crc, const Bytef *buf, uInt len)
@@ -403,8 +409,7 @@ where
                         } else {
                             let _ = uc.mem_write(x1, &(written as u64).to_le_bytes());
                             if is_v2 {
-                                let _ =
-                                    uc.mem_write(x3, &sz::ulong_to_u64(in_len).to_le_bytes());
+                                let _ = uc.mem_write(x3, &sz::ulong_to_u64(in_len).to_le_bytes());
                             }
                             (rc as i64) as u64
                         }
@@ -437,7 +442,10 @@ where
                         let _ = uc.mem_write(x0 + 0x38, &x0.to_le_bytes()); // state
                         let _ = uc.mem_write(x0 + 0x58, &data_type.to_le_bytes()); // data_type
                         let _ = uc.mem_write(x0 + 0x60, &adler.to_le_bytes()); // adler
-                        get_state(uc.get_data_mut()).0.zlib_streams.insert(x0, stream);
+                        get_state(uc.get_data_mut())
+                            .0
+                            .zlib_streams
+                            .insert(x0, stream);
                         0
                     }
                     Err(rc) => (rc as i64) as u64,
@@ -641,7 +649,10 @@ where
                         let _ = uc.mem_write(x0 + 0x38, &x0.to_le_bytes());
                         let _ = uc.mem_write(x0 + 0x58, &data_type.to_le_bytes());
                         let _ = uc.mem_write(x0 + 0x60, &adler.to_le_bytes());
-                        get_state(uc.get_data_mut()).0.zlib_streams.insert(x0, stream);
+                        get_state(uc.get_data_mut())
+                            .0
+                            .zlib_streams
+                            .insert(x0, stream);
                         0
                     }
                     Err(rc) => (rc as i64) as u64,

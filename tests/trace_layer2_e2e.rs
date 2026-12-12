@@ -8,7 +8,7 @@ use runidbg_arm64_emu_tracer::backend::{BackendWithData, CpuBackend};
 use runidbg_arm64_emu_tracer::good64::assemble;
 use runidbg_arm64_emu_tracer::jni::handler::default_call_static_object_method;
 use runidbg_arm64_emu_tracer::jni::{
-    JniContext, JniHandler, JObject, JObjectRef, JValue, MethodDesc,
+    JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc,
 };
 use runidbg_arm64_emu_tracer::loader::HleBuiltin;
 use runidbg_arm64_emu_tracer::memory::{read_guest_cstr, PAGE_SIZE};
@@ -271,7 +271,10 @@ fn finalize_fast_and_digest(
             seq_low32, i as u32,
             "{case_name}: non-contiguous seq_low32 at index {i}"
         );
-        assert_eq!(reg_diff_mask, 0, "{case_name}: Fast mode reg_diff_mask != 0");
+        assert_eq!(
+            reg_diff_mask, 0,
+            "{case_name}: Fast mode reg_diff_mask != 0"
+        );
         assert_eq!(
             primary_reg_id, 0xFF,
             "{case_name}: Fast mode primary_reg_id != 0xFF"
@@ -564,16 +567,13 @@ impl JniHandler for MetasecJniHandler {
             }
             return JObjectRef::NULL;
         }
-        default_call_static_object_method(ctx, class_name, method, args)
-            .unwrap_or(JObjectRef::NULL)
+        default_call_static_object_method(ctx, class_name, method, args).unwrap_or(JObjectRef::NULL)
     }
 }
 
 fn new_jstring_array(emu: &mut AndroidEmulator, items: &[&str]) -> JObjectRef {
     let refs: Vec<JObjectRef> = items.iter().map(|s| emu.new_jstring(*s)).collect();
-    emu.jni_mut()
-        .objects
-        .add_local(JObject::ObjectArray(refs))
+    emu.jni_mut().objects.add_local(JObject::ObjectArray(refs))
 }
 
 fn read_jstring_array(emu: &AndroidEmulator, arr_ref: JObjectRef) -> Vec<String> {
@@ -761,7 +761,10 @@ fn l2a_fast_benchmarks_and_hash_parity() {
         assert!(zstd.recorded_insns > 0);
         #[cfg(not(debug_assertions))]
         {
-            assert_eq!(zstd.recorded_insns, 4_435_516, "zstd Fast insn count mismatch");
+            assert_eq!(
+                zstd.recorded_insns, 4_435_516,
+                "zstd Fast insn count mismatch"
+            );
             assert_eq!(
                 zstd.trace_hash, 0xeafe_5bbb_25ac_a6e8,
                 "zstd_fast_scoped release hash mismatch vs Phase-1 baseline"
@@ -779,7 +782,10 @@ fn l2a_fast_benchmarks_and_hash_parity() {
         assert!(mmkv.recorded_insns > 0);
         #[cfg(not(debug_assertions))]
         {
-            assert_eq!(mmkv.recorded_insns, 4_857_544, "mmkv Fast insn count mismatch");
+            assert_eq!(
+                mmkv.recorded_insns, 4_857_544,
+                "mmkv Fast insn count mismatch"
+            );
             assert_eq!(
                 mmkv.trace_hash, 0x7634_8201_34ff_9929,
                 "mmkv_aes_fast release hash mismatch vs Phase-1 baseline"
@@ -937,7 +943,11 @@ fn l2a_fast_block_edge_cases_parity_vs_regdelta() {
 
         let fast = run_filter_case(TraceLevel::Fast);
         let rd = run_filter_case(TraceLevel::RegDelta);
-        assert_eq!(fast.len(), 7, "expected exact 7 insns in [0x0c,0x34)\\[0x18,0x24)");
+        assert_eq!(
+            fast.len(),
+            7,
+            "expected exact 7 insns in [0x0c,0x34)\\[0x18,0x24)"
+        );
         assert_eq!(
             fast, rd,
             "straight-line allow_range + mid-TB exclude_range parity mismatch"
@@ -996,12 +1006,7 @@ fn l2a_fast_block_edge_cases_parity_vs_regdelta() {
 
             // fn_ok @ +0x00: add x0, x0, #10; add x0, x0, #5; ret
             let fn_ok = code_base;
-            emit_asm_with_ptrs(
-                &mut emu,
-                fn_ok,
-                "add x0, x0, #10\nadd x0, x0, #5\nret",
-                &[],
-            );
+            emit_asm_with_ptrs(&mut emu, fn_ok, "add x0, x0, #10\nadd x0, x0, #5\nret", &[]);
 
             // fn_fault @ +0x40: mov x0, #1; mov x1, #2; ldr x2, [x3]; mov x4, #5; ret
             let fn_fault = code_base + 0x40;
@@ -1066,7 +1071,10 @@ fn l2a_fast_block_edge_cases_parity_vs_regdelta() {
             .join(", ");
 
         let run_js_case = |level_str: &str, idx_path: &Path| {
-            let escaped = idx_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped = idx_path
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
             let script = format!(
                 r#"
                 const emu = Emu.create({{ packageName: "com.l2a.js.pause" }});
@@ -1443,9 +1451,18 @@ fn l2b_per_thread_independent_tracers_in_memory_and_directory() {
             assert!(s.ext_path.is_none());
         }
 
-        let r_main = h.emu.open_thread_reader(main_tid).expect("open main reader");
-        let r_a = h.emu.open_thread_reader(tid_a).expect("open worker A reader");
-        let r_b = h.emu.open_thread_reader(tid_b).expect("open worker B reader");
+        let r_main = h
+            .emu
+            .open_thread_reader(main_tid)
+            .expect("open main reader");
+        let r_a = h
+            .emu
+            .open_thread_reader(tid_a)
+            .expect("open worker A reader");
+        let r_b = h
+            .emu
+            .open_thread_reader(tid_b)
+            .expect("open worker B reader");
 
         assert_thread_reader_isolation_and_deltas(
             &r_main,
@@ -1539,7 +1556,9 @@ fn l2b_per_thread_independent_tracers_in_memory_and_directory() {
             .flush_per_thread_tracers()
             .expect("flush dir per-thread tracers");
         assert_eq!(summaries.len(), 3);
-        h.emu.detach_tracer().expect("detach dir per-thread tracers");
+        h.emu
+            .detach_tracer()
+            .expect("detach dir per-thread tracers");
         assert!(!h.emu.is_per_thread_tracing_enabled());
 
         // Unstarted worker must NOT have created a trace file on disk
@@ -1683,7 +1702,16 @@ fn l2c_ttd_zstd_record_seek_and_slice_benchmark() {
     let payload = build_semi_compressible_payload(payload_len);
     let tape = TempTapeFile::new("zstd_ttd");
 
-    let (out_addr, mod_start, mod_end, rec_insns, rec_exec_ms, rec_save_ms, kf_count, live_end_regs) = {
+    let (
+        out_addr,
+        mod_start,
+        mod_end,
+        rec_insns,
+        rec_exec_ms,
+        rec_save_ms,
+        kf_count,
+        live_end_regs,
+    ) = {
         let mut emu = AndroidEmulator::builder()
             .package_name("com.bench.zstd.ttd")
             .build()
@@ -1701,7 +1729,9 @@ fn l2c_ttd_zstd_record_seek_and_slice_benchmark() {
         let src = alloc_heap(&mut emu, payload.len() as u64);
         let dst = alloc_heap(&mut emu, bound);
         let out = alloc_heap(&mut emu, payload.len() as u64);
-        emu.uc_mut().mem_write(src, &payload).expect("write payload");
+        emu.uc_mut()
+            .mem_write(src, &payload)
+            .expect("write payload");
 
         emu.start_time_travel_record(RecordConfig {
             keyframe_interval: 1_000_000,
@@ -1770,7 +1800,10 @@ fn l2c_ttd_zstd_record_seek_and_slice_benchmark() {
 
     #[cfg(not(debug_assertions))]
     {
-        assert_eq!(rec_insns, 4_435_543, "TTD recorded_insns mismatch vs Phase-1 baseline");
+        assert_eq!(
+            rec_insns, 4_435_543,
+            "TTD recorded_insns mismatch vs Phase-1 baseline"
+        );
         assert_eq!(
             live_end_regs,
             (0xc9c8_94da_e6b3_d7ff, 0xdead_0000, 0x707f_ff00, 0x18000),
@@ -1906,10 +1939,19 @@ fn assert_slice_matches_ground_truth(
         let s_pc = s.pc;
         let s_op = s.opcode;
         let s_seq = s.seq_low32;
-        assert_eq!(s_seq, k as u32, "{label}: non-contiguous seq_low32 at k={k}");
-        assert_eq!(s_pc, g_pc, "{label}: PC mismatch at k={k} (global {})", start_insn + k as u64);
         assert_eq!(
-            s_op, g_op,
+            s_seq, k as u32,
+            "{label}: non-contiguous seq_low32 at k={k}"
+        );
+        assert_eq!(
+            s_pc,
+            g_pc,
+            "{label}: PC mismatch at k={k} (global {})",
+            start_insn + k as u64
+        );
+        assert_eq!(
+            s_op,
+            g_op,
             "{label}: opcode mismatch at k={k} (global {})",
             start_insn + k as u64
         );
@@ -1925,17 +1967,20 @@ fn assert_slice_matches_ground_truth(
             let g_pval = g.primary_reg_val;
             let s_pval = s.primary_reg_val;
             assert_eq!(
-                s_mask, g_mask,
+                s_mask,
+                g_mask,
                 "{label}: reg_diff_mask mismatch at k={k} (global {} pc=0x{s_pc:x})",
                 start_insn + k as u64
             );
             assert_eq!(
-                s_pid, g_pid,
+                s_pid,
+                g_pid,
                 "{label}: primary_reg_id mismatch at k={k} (global {} pc=0x{s_pc:x})",
                 start_insn + k as u64
             );
             assert_eq!(
-                s_pval, g_pval,
+                s_pval,
+                g_pval,
                 "{label}: primary_reg_val mismatch at k={k} (global {} pc=0x{s_pc:x})",
                 start_insn + k as u64
             );
@@ -1980,7 +2025,8 @@ fn assert_slice_matches_ground_truth(
     let gt_exts = collect_norm_exts(gt, start_insn as u32, end_insn as u32, skip_k0);
     let sl_exts = collect_norm_exts(slice, 0, expected_len as u32, skip_k0);
     assert_eq!(
-        sl_exts, gt_exts,
+        sl_exts,
+        gt_exts,
         "{label}: ExtRecord stream mismatch vs ground truth (slice={} vs gt={})",
         sl_exts.len(),
         gt_exts.len()
@@ -2051,8 +2097,8 @@ fn l2c_ttd_trace_slice_parity_and_soundness() {
     let (_, _, call1_insns_full) = run_ground_truth(TraceLevel::Full, &gt_full_files);
     assert_eq!(call1_insns, call1_insns_full);
 
-    let gt_rd = TraceReader::open(&gt_rd_files.idx_path, Some(&gt_rd_files.ext_path))
-        .expect("open gt_rd");
+    let gt_rd =
+        TraceReader::open(&gt_rd_files.idx_path, Some(&gt_rd_files.ext_path)).expect("open gt_rd");
     let gt_full = TraceReader::open(&gt_full_files.idx_path, Some(&gt_full_files.ext_path))
         .expect("open gt_full");
     assert_eq!(gt_rd.len(), gt_full.len());
@@ -2133,7 +2179,8 @@ fn l2c_ttd_trace_slice_parity_and_soundness() {
         let tr_rd = player
             .trace_slice_in_memory(s0, s1, TraceLevel::RegDelta, None)
             .expect("slice in_memory RegDelta");
-        let r_rd = TraceReader::from_records(tr_rd.records(), Some(tr_rd.ext_records()), Vec::new());
+        let r_rd =
+            TraceReader::from_records(tr_rd.records(), Some(tr_rd.ext_records()), Vec::new());
         assert_slice_matches_ground_truth(
             &gt_rd,
             &r_rd,
@@ -2185,8 +2232,7 @@ fn l2c_ttd_trace_slice_parity_and_soundness() {
         assert_eq!(summary.recorded_insns, mid_end - mid_start);
         assert!(summary.idx_path.exists());
         assert!(
-            resolve_sibling_modules_path(&summary.idx_path)
-                .is_some_and(|p| p.exists()),
+            resolve_sibling_modules_path(&summary.idx_path).is_some_and(|p| p.exists()),
             "missing .modules sidecar for {level:?}"
         );
         if level == TraceLevel::Fast {
@@ -2432,10 +2478,7 @@ fn l2_audit_regressions_fixes_1_to_5() {
             assert_eq!(player.emu().cpu().reg_read(RegisterARM64::X0).unwrap(), 1);
             // insn 2 is the call_boundary_2 keyframe (entry of fn2)
             player.seek_insn(2).expect("seek call_boundary_2");
-            assert_eq!(
-                player.emu().cpu().reg_read(RegisterARM64::PC).unwrap(),
-                fn2
-            );
+            assert_eq!(player.emu().cpu().reg_read(RegisterARM64::PC).unwrap(), fn2);
         }
     }
 
@@ -2491,12 +2534,8 @@ fn l2_audit_regressions_fixes_1_to_5() {
             let _ = emu.call_address(fn1, &[]).expect("call1");
             let _ = emu.uc_mut().remove_hook(stop_hook);
 
-            emu.uc_mut()
-                .reg_write(RegisterARM64::X19, ts_addr)
-                .unwrap();
-            emu.uc_mut()
-                .reg_write(RegisterARM64::X20, p_clock)
-                .unwrap();
+            emu.uc_mut().reg_write(RegisterARM64::X19, ts_addr).unwrap();
+            emu.uc_mut().reg_write(RegisterARM64::X20, p_clock).unwrap();
             let _ = emu.call_address(fn2, &[]).expect("call2");
 
             let live_sec = read_u64(&emu, ts_addr);
@@ -2673,11 +2712,7 @@ fn l2_audit_regressions_fixes_1_to_5() {
         let filter = make_mt_filter(&h);
         let main_tid = h.emu.current_tid();
         h.emu
-            .enable_per_thread_tracer(
-                ThreadTraceMode::in_memory(65_536),
-                TraceLevel::Fast,
-                filter,
-            )
+            .enable_per_thread_tracer(ThreadTraceMode::in_memory(65_536), TraceLevel::Fast, filter)
             .expect("enable Fast per-thread");
         assert_eq!(h.emu.call_address(h.driver_pc, &[]).expect("run Fast"), 32);
 
@@ -2690,9 +2725,18 @@ fn l2_audit_regressions_fixes_1_to_5() {
 
         let tid_a = read_u64(&h.emu, h.tid_a_slot);
         let tid_b = read_u64(&h.emu, h.tid_b_slot);
-        assert_eq!(h.emu.per_thread_tracer(main_tid).unwrap().level(), TraceLevel::RegDelta);
-        assert_eq!(h.emu.per_thread_tracer(tid_a).unwrap().level(), TraceLevel::RegDelta);
-        assert_eq!(h.emu.per_thread_tracer(tid_b).unwrap().level(), TraceLevel::RegDelta);
+        assert_eq!(
+            h.emu.per_thread_tracer(main_tid).unwrap().level(),
+            TraceLevel::RegDelta
+        );
+        assert_eq!(
+            h.emu.per_thread_tracer(tid_a).unwrap().level(),
+            TraceLevel::RegDelta
+        );
+        assert_eq!(
+            h.emu.per_thread_tracer(tid_b).unwrap().level(),
+            TraceLevel::RegDelta
+        );
 
         let r_a = h.emu.open_thread_reader(tid_a).expect("open worker A");
         let saw_reg_delta = (0..r_a.len()).any(|i| !r_a.reg_deltas_for(i).is_empty());
@@ -2718,8 +2762,8 @@ fn l2_audit_regressions_fixes_1_to_5() {
 
         // Remove directory after detach_tracer(), then call disable_per_thread_tracer() -> must be Ok (idempotent)!
         fs::remove_dir_all(&dir.path).expect("remove dir after detach");
-        h.emu
-            .disable_per_thread_tracer()
-            .expect("Finding #5 regression: disable_per_thread_tracer after detach must be idempotent");
+        h.emu.disable_per_thread_tracer().expect(
+            "Finding #5 regression: disable_per_thread_tracer after detach must be idempotent",
+        );
     }
 }

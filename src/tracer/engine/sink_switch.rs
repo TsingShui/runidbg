@@ -103,7 +103,6 @@ impl TraceSwitch {
     }
 }
 
-
 pub(super) fn checked_mmap_bytes(max_records: usize, elem_size: usize) -> EmuResult<usize> {
     let total = max_records.checked_mul(elem_size).ok_or_else(|| {
         std::io::Error::new(

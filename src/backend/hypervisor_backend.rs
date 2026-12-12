@@ -195,7 +195,9 @@ mod imp {
 
         fn watchdog_loop(shared: Arc<(Mutex<HvWatchdogState>, Condvar)>) {
             let (lock, cvar) = &*shared;
-            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if st.shutdown {
                     return;
@@ -232,7 +234,9 @@ mod imp {
         fn arm(&self, deadline: Instant, vcpu: hv_vcpu_t) -> HvWatchdogGuard {
             let (lock, cvar) = &*self.shared;
             {
-                let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.timed_out = false;
                 st.armed = Some(HvArmedTimer { deadline, vcpu });
                 cvar.notify_one();
@@ -248,7 +252,9 @@ mod imp {
             if let Some(handle) = self.thread.take() {
                 let (lock, cvar) = &*self.shared;
                 {
-                    let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut st = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.armed = None;
                     st.shutdown = true;
                     cvar.notify_one();
@@ -284,7 +290,9 @@ mod imp {
             }
             self.active = false;
             let (lock, _) = &*self.shared;
-            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.armed = None;
         }
     }
@@ -344,7 +352,11 @@ mod imp {
             };
 
             // 1. 映射 16KB 对齐的 Stage-1 L1+L2 恒等页表（512GB Normal Cacheable WBWA，仅前 2MB 只读保 VBAR_EL1）
-            cpu.mem_map(TTBR0_PAGE_ADDR, TTBR0_TABLES_SIZE as u64, Prot::READ | Prot::WRITE)?;
+            cpu.mem_map(
+                TTBR0_PAGE_ADDR,
+                TTBR0_TABLES_SIZE as u64,
+                Prot::READ | Prot::WRITE,
+            )?;
             let page_tables = build_identity_page_tables();
             cpu.mem_write(TTBR0_PAGE_ADDR, &page_tables)?;
 
@@ -749,12 +761,14 @@ mod imp {
                     });
                 }
                 let ipa_16k = align_down(cur, HV_PAGE_SIZE);
-                let host_ptr = *self.host_pages_16k.get(&ipa_16k).ok_or(
-                    EmuError::UnmappedMemory {
-                        addr: cur,
-                        size: buf.len() - off,
-                    },
-                )?;
+                let host_ptr =
+                    *self
+                        .host_pages_16k
+                        .get(&ipa_16k)
+                        .ok_or(EmuError::UnmappedMemory {
+                            addr: cur,
+                            size: buf.len() - off,
+                        })?;
                 let in_page = (cur - ipa_16k) as usize;
                 let chunk = (PAGE_SIZE as usize - ((cur - page_4k) as usize)).min(buf.len() - off);
                 unsafe {
@@ -781,20 +795,18 @@ mod imp {
                     });
                 }
                 let ipa_16k = align_down(cur, HV_PAGE_SIZE);
-                let host_ptr = *self.host_pages_16k.get(&ipa_16k).ok_or(
-                    EmuError::UnmappedMemory {
-                        addr: cur,
-                        size: data.len() - off,
-                    },
-                )?;
+                let host_ptr =
+                    *self
+                        .host_pages_16k
+                        .get(&ipa_16k)
+                        .ok_or(EmuError::UnmappedMemory {
+                            addr: cur,
+                            size: data.len() - off,
+                        })?;
                 let in_page = (cur - ipa_16k) as usize;
                 let chunk = (PAGE_SIZE as usize - ((cur - page_4k) as usize)).min(data.len() - off);
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        data.as_ptr().add(off),
-                        host_ptr.add(in_page),
-                        chunk,
-                    );
+                    ptr::copy_nonoverlapping(data.as_ptr().add(off), host_ptr.add(in_page), chunk);
                 }
                 off += chunk;
             }
@@ -843,7 +855,8 @@ mod imp {
                 cur += PAGE_SIZE;
             }
             for ipa_16k in touched_16k {
-                let any_live = (0..4).any(|i| self.logical_pages_4k.contains(&(ipa_16k + i * PAGE_SIZE)));
+                let any_live =
+                    (0..4).any(|i| self.logical_pages_4k.contains(&(ipa_16k + i * PAGE_SIZE)));
                 if !any_live {
                     if let Some(host_ptr) = self.host_pages_16k.remove(&ipa_16k) {
                         unsafe {

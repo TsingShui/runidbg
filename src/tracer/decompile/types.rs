@@ -97,7 +97,9 @@ pub fn resolve_elf_rodata_base(
             if elf.header.e_type == goblin::elf::header::ET_EXEC {
                 elf.program_headers
                     .iter()
-                    .filter(|ph| ph.p_type == goblin::elf::program_header::PT_LOAD && ph.p_memsz > 0)
+                    .filter(|ph| {
+                        ph.p_type == goblin::elf::program_header::PT_LOAD && ph.p_memsz > 0
+                    })
                     .map(|ph| ph.p_vaddr & !0xFFF)
                     .min()
                     .filter(|&v| v != 0)

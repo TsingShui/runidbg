@@ -179,7 +179,7 @@ fn setup_mini_vm(emu: &mut AndroidEmulator) -> MiniVmFixture {
         encode_vm_word(1, 4, 4, 2, 0),
         encode_vm_word(2, 5, 7, 0, 0), // step 7: RELOC + new frame R[5]=7
         encode_vm_word(0, 5, 0, 0, 0),
-        0x0000_0008, // inline imm for step 8 (new frame R[5]: 7 -> 8)
+        0x0000_0008,                   // inline imm for step 8 (new frame R[5]: 7 -> 8)
         encode_vm_word(3, 5, 0, 0, 0), // step 9: HALT ret R[5]=8
     ];
     write_insns(emu, bc_addr, &bc_words);
@@ -202,15 +202,22 @@ fn test_offline_vm_auto_detection_opmap_step_length_and_regfile_relocation() {
     let idx_path = tmp.join("vm.idx");
     let ext_path = tmp.join("vm.ext");
 
-    let mut emu = AndroidEmulator::builder().hle_accel(true).build().expect("emu");
+    let mut emu = AndroidEmulator::builder()
+        .hle_accel(true)
+        .build()
+        .expect("emu");
     let fx = setup_mini_vm(&mut emu);
 
     let tracer = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 16384, TraceLevel::Full)
         .expect("tracer");
     emu.set_tracer(tracer).unwrap();
-    emu.attach_tracer(fx.code_base, fx.code_base + 0x1000).unwrap();
+    emu.attach_tracer(fx.code_base, fx.code_base + 0x1000)
+        .unwrap();
     let ret = emu
-        .call_address(fx.code_base, &[fx.bc_addr, fx.jtbl_addr, fx.rf1_addr, fx.rf2_addr])
+        .call_address(
+            fx.code_base,
+            &[fx.bc_addr, fx.jtbl_addr, fx.rf1_addr, fx.rf2_addr],
+        )
         .expect("run mini vm");
     assert_eq!(ret, 8, "VM HALT should return relocated R[5]=8");
     emu.tracer().flush().unwrap();
@@ -327,14 +334,21 @@ fn test_js_online_vm_watch_regfile_and_offline_vm_analyze_and_mcp() {
     let ext_path = tmp.join("vm_js.ext");
 
     // 先生成一份离线 Trace 供 JS Trace.open().vmAnalyze 与 MCP trace_vm_analyze 共同验证
-    let mut emu = AndroidEmulator::builder().hle_accel(true).build().expect("emu");
+    let mut emu = AndroidEmulator::builder()
+        .hle_accel(true)
+        .build()
+        .expect("emu");
     let fx = setup_mini_vm(&mut emu);
     let tracer = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 16384, TraceLevel::Full)
         .expect("tracer");
     emu.set_tracer(tracer).unwrap();
-    emu.attach_tracer(fx.code_base, fx.code_base + 0x1000).unwrap();
+    emu.attach_tracer(fx.code_base, fx.code_base + 0x1000)
+        .unwrap();
     let _ = emu
-        .call_address(fx.code_base, &[fx.bc_addr, fx.jtbl_addr, fx.rf1_addr, fx.rf2_addr])
+        .call_address(
+            fx.code_base,
+            &[fx.bc_addr, fx.jtbl_addr, fx.rf1_addr, fx.rf2_addr],
+        )
         .unwrap();
     emu.tracer().flush().unwrap();
 
@@ -547,9 +561,14 @@ fn test_js_online_vm_watch_regfile_and_offline_vm_analyze_and_mcp() {
             }
         }
     });
-    let resp_str = server.handle_message(&req.to_string()).expect("mcp response");
+    let resp_str = server
+        .handle_message(&req.to_string())
+        .expect("mcp response");
     let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
-    assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp_str}");
+    assert_eq!(
+        resp["result"]["isError"], false,
+        "unexpected error: {resp_str}"
+    );
     let envelope: serde_json::Value =
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(envelope["ok"], true);
@@ -572,7 +591,9 @@ fn test_js_online_vm_watch_regfile_and_offline_vm_analyze_and_mcp() {
             }
         }
     });
-    let bad_resp_str = server.handle_message(&bad_mcp.to_string()).expect("bad mcp response");
+    let bad_resp_str = server
+        .handle_message(&bad_mcp.to_string())
+        .expect("bad mcp response");
     let bad_resp: serde_json::Value = serde_json::from_str(&bad_resp_str).unwrap();
     assert_eq!(bad_resp["result"]["isError"], true);
     let bad_env: serde_json::Value =

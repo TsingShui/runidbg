@@ -17,8 +17,8 @@ use runidbg_arm64_emu_tracer::tracer::archive::{
     RTRACE_FLAG_DEFLATE, RTRACE_HEADER_SIZE, RTRACE_MAGIC, RTRACE_VERSION,
 };
 use runidbg_arm64_emu_tracer::tracer::{
-    BinaryTracer, DecompileOptions, TaintOptions, TaintSeed, TraceArchive,
-    TraceArchivePackOptions, TraceLevel, TraceReader,
+    BinaryTracer, DecompileOptions, TaintOptions, TaintSeed, TraceArchive, TraceArchivePackOptions,
+    TraceLevel, TraceReader,
 };
 use runidbg_arm64_emu_tracer::{AndroidEmulator, CpuBackend};
 
@@ -80,7 +80,14 @@ fn record_sample_trace(
 
     let mut out_raw = [0u8; 4];
     emu.cpu_mut().mem_read(out_buf, &mut out_raw).unwrap();
-    (dir, idx_path, ext_path, in_buf, out_buf, u32::from_le_bytes(out_raw))
+    (
+        dir,
+        idx_path,
+        ext_path,
+        in_buf,
+        out_buf,
+        u32::from_le_bytes(out_raw),
+    )
 }
 
 #[test]
@@ -94,8 +101,8 @@ fn test_rtrace_pack_inspect_transparent_read_and_unpack_roundtrip() {
         let mut f = OpenOptions::new().append(true).open(&idx_path).unwrap();
         f.write_all(&vec![0u8; 32 * 1024]).unwrap();
     }
-    let raw_disk_total = fs::metadata(&idx_path).unwrap().len()
-        + fs::metadata(&ext_path).unwrap().len();
+    let raw_disk_total =
+        fs::metadata(&idx_path).unwrap().len() + fs::metadata(&ext_path).unwrap().len();
     let info = TraceArchive::pack(
         &idx_path,
         Some(&ext_path),
@@ -155,14 +162,20 @@ fn test_rtrace_pack_inspect_transparent_read_and_unpack_roundtrip() {
 
     // 反向污点切片
     let taint = arc_reader.taint_backward(
-        &TaintSeed::Mem { addr: out_buf, len: 4 },
+        &TaintSeed::Mem {
+            addr: out_buf,
+            len: 4,
+        },
         &TaintOptions::default(),
     );
     assert!(!taint.steps.is_empty());
 
     // 动态切片反编译（必须 verified == Some(true)！）
     let decomp = arc_reader.decompile_slice(
-        &TaintSeed::Mem { addr: out_buf, len: 4 },
+        &TaintSeed::Mem {
+            addr: out_buf,
+            len: 4,
+        },
         &DecompileOptions {
             function_name: "from_rtrace".to_string(),
             ..Default::default()
@@ -418,7 +431,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(p1.status.success(), "{}", String::from_utf8_lossy(&p1.stderr));
+    assert!(
+        p1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&p1.stderr)
+    );
     assert!(String::from_utf8_lossy(&p1.stdout).contains("cli-pack-test"));
 
     let p2 = Command::new(cli_bin)
@@ -432,7 +449,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(p2.status.success(), "{}", String::from_utf8_lossy(&p2.stderr));
+    assert!(
+        p2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&p2.stderr)
+    );
 
     // 2. CLI unpack --info
     let info_out = Command::new(cli_bin)
@@ -448,15 +469,26 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         .args(["stats", arc_a.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
     let st_s = String::from_utf8_lossy(&st.stdout);
-    assert!(st_s.contains("[+0x0]"), "stats 应自动复用 .rtrace 中保存的 --base:\n{st_s}");
+    assert!(
+        st_s.contains("[+0x0]"),
+        "stats 应自动复用 .rtrace 中保存的 --base:\n{st_s}"
+    );
 
     let dmp = Command::new(cli_bin)
         .args(["dump", arc_a.to_str().unwrap(), "--limit", "20"])
         .output()
         .unwrap();
-    assert!(dmp.status.success(), "{}", String::from_utf8_lossy(&dmp.stderr));
+    assert!(
+        dmp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dmp.stderr)
+    );
     let dmp_s = String::from_utf8_lossy(&dmp.stdout);
     assert!(
         dmp_s.contains("[MEM "),
@@ -467,7 +499,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         .args(["find", arc_a.to_str().unwrap(), "--val", "0x11112222"])
         .output()
         .unwrap();
-    assert!(find_val.status.success(), "{}", String::from_utf8_lossy(&find_val.stderr));
+    assert!(
+        find_val.status.success(),
+        "{}",
+        String::from_utf8_lossy(&find_val.stderr)
+    );
     let fv_s = String::from_utf8_lossy(&find_val.stdout);
     assert!(
         fv_s.contains("命中内存读写值"),
@@ -486,7 +522,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(mem_cmd.status.success(), "{}", String::from_utf8_lossy(&mem_cmd.stderr));
+    assert!(
+        mem_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mem_cmd.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&mem_cmd.stdout).trim().len(), 8);
 
     // pack --no-ext 与异常输入拒绝
@@ -501,7 +541,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(p_noext.status.success(), "{}", String::from_utf8_lossy(&p_noext.stderr));
+    assert!(
+        p_noext.status.success(),
+        "{}",
+        String::from_utf8_lossy(&p_noext.stderr)
+    );
     assert!(!TraceArchive::inspect(&no_ext_cli).unwrap().has_ext);
     assert!(
         !Command::new(cli_bin)
@@ -524,7 +568,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(dec.status.success(), "{}", String::from_utf8_lossy(&dec.stderr));
+    assert!(
+        dec.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dec.stderr)
+    );
     assert!(
         String::from_utf8_lossy(&dec.stdout).contains("verify=PASS (bit-exact)"),
         "{}",
@@ -543,7 +591,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
     assert!(
         String::from_utf8_lossy(&diff.stdout).contains("差异字节=4"),
         "{}",
@@ -563,7 +615,11 @@ fn test_rtrace_cli_pack_unpack_and_transparent_offline_subcommands() {
         ])
         .output()
         .unwrap();
-    assert!(unp.status.success(), "{}", String::from_utf8_lossy(&unp.stderr));
+    assert!(
+        unp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unp.stderr)
+    );
     assert!(unp_dir.join("extracted.idx").is_file());
     assert!(unp_dir.join("extracted.ext").is_file());
 }
@@ -679,8 +735,14 @@ fn test_rtrace_mcp_dump_and_base_addr_inheritance() {
         .filter_map(|v| v.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined.contains("[MEM "), "MCP Code Mode tr.dump 应包含内嵌 .ext 访存行:\n{joined}");
-    assert!(joined.contains("[+0x0]"), "MCP Code Mode tr.dump 应继承 .rtrace 保存的 base:\n{joined}");
+    assert!(
+        joined.contains("[MEM "),
+        "MCP Code Mode tr.dump 应包含内嵌 .ext 访存行:\n{joined}"
+    );
+    assert!(
+        joined.contains("[+0x0]"),
+        "MCP Code Mode tr.dump 应继承 .rtrace 保存的 base:\n{joined}"
+    );
 
     // 2. Code Mode `execute`: tr.taintToC 直接读 .rtrace
     let req2 = json!({
@@ -705,4 +767,3 @@ fn test_rtrace_mcp_dump_and_base_addr_inheritance() {
     let body2 = &env2["result"];
     assert_eq!(body2["verified"], json!(true));
 }
-

@@ -132,15 +132,15 @@ fn build_minimal_aarch64_so() -> (Vec<u8>, u64, i64) {
 
     // --- 9. .dynamic ---
     let dyn_entries: [(u64, u64); 9] = [
-        (4, HASH_OFF),                 // DT_HASH
-        (5, DYNSTR_OFF),               // DT_STRTAB
-        (6, DYNSYM_OFF),               // DT_SYMTAB
-        (10, strtab.len() as u64),     // DT_STRSZ
-        (11, 24),                      // DT_SYMENT
-        (7, RELA_OFF),                 // DT_RELA
-        (8, 24),                       // DT_RELASZ
-        (9, 24),                       // DT_RELAENT
-        (0, 0),                        // DT_NULL
+        (4, HASH_OFF),             // DT_HASH
+        (5, DYNSTR_OFF),           // DT_STRTAB
+        (6, DYNSYM_OFF),           // DT_SYMTAB
+        (10, strtab.len() as u64), // DT_STRSZ
+        (11, 24),                  // DT_SYMENT
+        (7, RELA_OFF),             // DT_RELA
+        (8, 24),                   // DT_RELASZ
+        (9, 24),                   // DT_RELAENT
+        (0, 0),                    // DT_NULL
     ];
     for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
         let off = DYN_OFF as usize + i * 16;
@@ -192,7 +192,9 @@ fn test_end_to_end_elf_neon_and_tracer() {
     );
 
     // 2. 查找导出符号 neon_add
-    let func_addr = module.find_symbol("neon_add").expect("未找到 neon_add 符号");
+    let func_addr = module
+        .find_symbol("neon_add")
+        .expect("未找到 neon_add 符号");
 
     // 3. 挂载高速 Trace Hook
     let hook_id = attach_code_hook(

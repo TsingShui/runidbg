@@ -76,7 +76,13 @@ pub struct ApiTable {
     pub hook_jni_native_methods:
         Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, c_int)>,
     pub plt_hook_register: Option<
-        unsafe extern "C" fn(libc::dev_t, libc::ino_t, *const c_char, *mut c_void, *mut *mut c_void),
+        unsafe extern "C" fn(
+            libc::dev_t,
+            libc::ino_t,
+            *const c_char,
+            *mut c_void,
+            *mut *mut c_void,
+        ),
     >,
     pub exempt_fd: Option<unsafe extern "C" fn(c_int) -> bool>,
     pub plt_hook_commit: Option<unsafe extern "C" fn() -> bool>,
@@ -109,7 +115,8 @@ pub struct AppSpecializeArgs {
     pub mount_storage_dirs: *const u8,
 }
 
-const _: () = assert!(std::mem::size_of::<AppSpecializeArgs>() == 17 * std::mem::size_of::<usize>());
+const _: () =
+    assert!(std::mem::size_of::<AppSpecializeArgs>() == 17 * std::mem::size_of::<usize>());
 
 /// Zygisk API v4 `struct ServerSpecializeArgs`
 #[repr(C)]
@@ -169,13 +176,7 @@ fn write_all_fd(fd: c_int, buf: &[u8]) -> io::Result<()> {
             )
         };
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
-        let n = unsafe {
-            libc::write(
-                fd,
-                buf.as_ptr().add(off) as *const c_void,
-                buf.len() - off,
-            )
-        };
+        let n = unsafe { libc::write(fd, buf.as_ptr().add(off) as *const c_void, buf.len() - off) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -254,11 +255,7 @@ fn resolve_safe_output_dir(configured: &str, default_dir: &Path) -> PathBuf {
         return default_dir.to_path_buf();
     }
     let cand = Path::new(trimmed);
-    if !cand.is_absolute()
-        || cand
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    if !cand.is_absolute() || cand.components().any(|c| matches!(c, Component::ParentDir)) {
         return default_dir.to_path_buf();
     }
     let allowed = cand.starts_with(Path::new("/data/local/tmp"))
@@ -278,11 +275,7 @@ fn resolve_safe_control_path(configured: &str, default_path: &Path) -> PathBuf {
         return default_path.to_path_buf();
     }
     let cand = Path::new(trimmed);
-    if !cand.is_absolute()
-        || cand
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    if !cand.is_absolute() || cand.components().any(|c| matches!(c, Component::ParentDir)) {
         return default_path.to_path_buf();
     }
     let default_parent = default_path.parent().filter(|p| *p != Path::new("/"));
@@ -434,10 +427,8 @@ pub fn run_companion_session(fd: c_int, config_path: &Path, default_output_dir: 
                         if matched {
                             out_dir_buf =
                                 resolve_safe_output_dir(&cfg.output_dir, default_output_dir);
-                            control_path_buf = resolve_safe_control_path(
-                                &cfg.control_file,
-                                &default_control_path,
-                            );
+                            control_path_buf =
+                                resolve_safe_control_path(&cfg.control_file, &default_control_path);
                             Some(raw)
                         } else {
                             None
@@ -788,8 +779,7 @@ fn stream_fd_to_file_atomically(
     let mut rem = total_len;
     while rem > 0 {
         let want = rem.min(buf.len());
-        if read_exact_fd(src_fd, &mut buf[..want]).is_err()
-            || file.write_all(&buf[..want]).is_err()
+        if read_exact_fd(src_fd, &mut buf[..want]).is_err() || file.write_all(&buf[..want]).is_err()
         {
             drop(file);
             unsafe {
@@ -996,10 +986,7 @@ unsafe fn request_dlclose(api: *mut ApiTable) {
     }
 }
 
-unsafe extern "C" fn on_pre_app_specialize(
-    impl_ptr: *mut c_void,
-    args: *mut AppSpecializeArgs,
-) {
+unsafe extern "C" fn on_pre_app_specialize(impl_ptr: *mut c_void, args: *mut AppSpecializeArgs) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if impl_ptr.is_null() {
             return;
@@ -1132,11 +1119,7 @@ unsafe extern "C" fn on_post_app_specialize(
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "app".to_string());
-        let fallback_dir = state
-            .fallback_cache_dir
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        let fallback_dir = state.fallback_cache_dir.lock().ok().and_then(|g| g.clone());
         let companion_fd_arc = Arc::clone(&state.companion_fd);
 
         // 若 preAppSpecialize 已保留 cfd（exemptFd 或 USAP 透传），先做严格 `(st_dev, st_ino)` + socket 类型 + poll 探活校验，
@@ -1277,8 +1260,8 @@ unsafe extern "C" fn on_post_app_specialize(
         //   应用沙盒内统一轮询私有 `<app_data>/cache/runidbg/control`（避免每 200ms 触发 SELinux AVC 审计日志），
         //   当 Companion 通道可用时再额外轮询 Root 侧 control 文件。
         let ctrl_trimmed = cfg.control_file.trim();
-        let ctrl_is_privileged = ctrl_trimmed.starts_with("/data/adb/")
-            || ctrl_trimmed.starts_with("/data/local/tmp/");
+        let ctrl_is_privileged =
+            ctrl_trimmed.starts_with("/data/adb/") || ctrl_trimmed.starts_with("/data/local/tmp/");
         let effective_local_ctrl = if ctrl_trimmed.is_empty() || ctrl_is_privileged {
             fallback_dir
                 .as_ref()

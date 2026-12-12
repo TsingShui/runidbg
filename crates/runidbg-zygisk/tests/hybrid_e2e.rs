@@ -50,7 +50,10 @@ impl JitCodePage {
                 0,
             )
         };
-        assert!(ptr != libc::MAP_FAILED && !ptr.is_null(), "mmap code page failed");
+        assert!(
+            ptr != libc::MAP_FAILED && !ptr.is_null(),
+            "mmap code page failed"
+        );
         let base = ptr as *mut u8;
         let base_va = base as usize as u64;
         let code = assemble(asm_src, base_va).expect("good64::assemble failed");
@@ -184,14 +187,8 @@ fn test_hybrid_e2e_escape_hle_and_decompile() {
         )
         .expect("install_hook failed");
 
-    type TargetFn = extern "C" fn(
-        u64,
-        u64,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-    ) -> u64;
+    type TargetFn =
+        extern "C" fn(u64, u64, *const c_void, *const c_void, *const c_void, *const c_void) -> u64;
 
     // SAFETY: code_page 包含合法 AAPCS64 函数且已被 InlineHook 接管
     let f: TargetFn = unsafe { std::mem::transmute(code_page.base_va() as usize) };
@@ -212,15 +209,23 @@ fn test_hybrid_e2e_escape_hle_and_decompile() {
     let events = captured.lock().unwrap();
     assert_eq!(events.len(), 1, "应产出 1 份 .rtrace");
     let ev = &events[0];
-    assert_eq!(ev.escapes, 4, "应捕获 malloc/memcpy/gettimeofday/free 共 4 次逃逸");
-    assert!(ev.info.idx_insns >= 25, "应录制完整指令流，实测 {}", ev.info.idx_insns);
-    assert!(ev.info.has_ext && ev.info.ext_events > 0, "Full 级别应含扩展访存与 HLE 流");
+    assert_eq!(
+        ev.escapes, 4,
+        "应捕获 malloc/memcpy/gettimeofday/free 共 4 次逃逸"
+    );
+    assert!(
+        ev.info.idx_insns >= 25,
+        "应录制完整指令流，实测 {}",
+        ev.info.idx_insns
+    );
+    assert!(
+        ev.info.has_ext && ev.info.ext_events > 0,
+        "Full 级别应含扩展访存与 HLE 流"
+    );
 
     // 将内存直出的 .rtrace 落盘并用 runidbg 离线 TraceReader 完整校验（含 HLE + decompile 位精确自校验！）
-    let tmp_path = std::env::temp_dir().join(format!(
-        "runidbg_zygisk_e2e_{}.rtrace",
-        std::process::id()
-    ));
+    let tmp_path =
+        std::env::temp_dir().join(format!("runidbg_zygisk_e2e_{}.rtrace", std::process::id()));
     std::fs::write(&tmp_path, &ev.rtrace_bytes).expect("write temp .rtrace");
     let reader = TraceReader::open(&tmp_path, None).expect("TraceReader::open(.rtrace) failed");
     let _ = std::fs::remove_file(&tmp_path);
@@ -324,7 +329,11 @@ fn test_hybrid_shadow_pristine_page_and_max_hits_fallback() {
 
     // 第 1、2 次调用走 Unicorn 模拟：必须看到 Shadow Pristine Page 里的原始字节 orig_word0！
     let r1 = f(code_page.base_va(), 100);
-    assert_eq!(r1 >> 32, u64::from(orig_word0), "Unicorn 内读取自身 .text 必须命中 Shadow Pristine Page");
+    assert_eq!(
+        r1 >> 32,
+        u64::from(orig_word0),
+        "Unicorn 内读取自身 .text 必须命中 Shadow Pristine Page"
+    );
     assert_eq!(r1 & 0xFFFF_FFFF, 142);
 
     let r2 = f(code_page.base_va(), 200);
@@ -340,7 +349,11 @@ fn test_hybrid_shadow_pristine_page_and_max_hits_fallback() {
         u64::from(patched_word0),
         "回退路径在真实 CPU 上执行，应读到已打补丁的实时内存字，证明确实跳过了 Unicorn"
     );
-    assert_eq!(*trace_count.lock().unwrap(), 2, "超出 max_hits 不应再产生 Trace");
+    assert_eq!(
+        *trace_count.lock().unwrap(),
+        2,
+        "超出 max_hits 不应再产生 Trace"
+    );
 
     rt.uninstall_hook(hook_id).unwrap();
     // 卸载后原字节恢复
@@ -356,7 +369,11 @@ extern "C" fn native_reenter_callback(val: u64, self_fn_va: u64) -> u64 {
     type RecFn = extern "C" fn(u64, *const c_void, u64) -> u64;
     let f: RecFn = unsafe { std::mem::transmute(self_fn_va as usize) };
     // 再次进入同一个被 Hook 的函数（Depth 2 重入！）
-    f(val - 1, native_reenter_callback as *const c_void, self_fn_va)
+    f(
+        val - 1,
+        native_reenter_callback as *const c_void,
+        self_fn_va,
+    )
 }
 
 #[test]
@@ -394,7 +411,7 @@ fn test_hybrid_reentrancy_and_multithreading() {
     let tt_clone = Arc::clone(&total_traces);
     rt.set_config(HybridConfig {
         trace_level: TraceLevel::Fast,
-        max_hits: 0, // 不限次
+        max_hits: 0,           // 不限次
         skip_reentrant: false, // 显式开启同 Hook 嵌套模拟以验证多线程重入池
         max_reentry_depth: 8,
         ..Default::default()
@@ -532,19 +549,8 @@ fn test_hybrid_stack_args_and_neon_escape() {
         )
         .expect("install_hook failed");
 
-    type TenArgPlusFn = extern "C" fn(
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        *const c_void,
-    ) -> u64;
+    type TenArgPlusFn =
+        extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, *const c_void) -> u64;
     let f: TenArgPlusFn = unsafe { std::mem::transmute(code_page.base_va() as usize) };
 
     let got = f(
@@ -561,7 +567,10 @@ fn test_hybrid_stack_args_and_neon_escape() {
         native_ten_arg_helper as *const c_void,
     );
     let expected = native_ten_arg_helper(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
-    assert_eq!(got, expected, "超过 8 个栈参数的入口传入与原生逃逸透传必须完全一致");
+    assert_eq!(
+        got, expected,
+        "超过 8 个栈参数的入口传入与原生逃逸透传必须完全一致"
+    );
     rt.uninstall_hook(hook_id).unwrap();
 
     // 2) 测试 128-bit NEON Q0/Q1 入参 -> 逃逸原生 NEON 函数 -> Q0 返回值全链路位精确！
@@ -659,12 +668,22 @@ fn test_hybrid_svc_passthrough_tail_call_and_max_insns_continuation() {
         vec![(svc_page.base_va(), svc_page.end_va())],
     );
     let svc_hook = rt
-        .install_hook("svc_fn", svc_page.base_va(), svc_page.base_va(), Some(4), svc_page.is_jit)
+        .install_hook(
+            "svc_fn",
+            svc_page.base_va(),
+            svc_page.base_va(),
+            Some(4),
+            svc_page.is_jit,
+        )
         .expect("install svc hook");
 
     type SvcFn = extern "C" fn() -> u64;
     let f_svc: SvcFn = unsafe { std::mem::transmute(svc_page.base_va() as usize) };
-    assert_eq!(f_svc(), 4207, "SVC #0 返回 4200 后必须执行紧随其后的 add x0, x0, #7");
+    assert_eq!(
+        f_svc(),
+        4207,
+        "SVC #0 返回 4200 后必须执行紧随其后的 add x0, x0, #7"
+    );
     assert_eq!(
         *saw_caller_pc.lock().unwrap(),
         svc_page.base_va() + 12,
@@ -710,16 +729,36 @@ fn test_hybrid_svc_passthrough_tail_call_and_max_insns_continuation() {
         vec![(loop_page.base_va(), loop_page.end_va())],
     );
     let loop_hook = rt
-        .install_hook("sum50", loop_page.base_va(), loop_page.base_va(), Some(4), loop_page.is_jit)
+        .install_hook(
+            "sum50",
+            loop_page.base_va(),
+            loop_page.base_va(),
+            Some(4),
+            loop_page.is_jit,
+        )
         .expect("install loop hook");
     let f_loop: SvcFn = unsafe { std::mem::transmute(loop_page.base_va() as usize) };
-    assert_eq!(f_loop(), 1275, "触达 max_insns=20 后仅停录，函数仍须完整算完并返回 1275");
-    assert_eq!(*captured_insns.lock().unwrap(), 20, "录制指令数应精确截断在 max_insns=20");
+    assert_eq!(
+        f_loop(),
+        1275,
+        "触达 max_insns=20 后仅停录，函数仍须完整算完并返回 1275"
+    );
+    assert_eq!(
+        *captured_insns.lock().unwrap(),
+        20,
+        "录制指令数应精确截断在 max_insns=20"
+    );
 
     // 3) 地址重叠 Hook 必须被拒绝
     assert!(
-        rt.install_hook("overlap", loop_page.base_va() + 8, loop_page.base_va(), Some(4), loop_page.is_jit)
-            .is_err(),
+        rt.install_hook(
+            "overlap",
+            loop_page.base_va() + 8,
+            loop_page.base_va(),
+            Some(4),
+            loop_page.is_jit
+        )
+        .is_err(),
         "重叠地址安装第二个 Hook 必须报错拒绝"
     );
 
@@ -762,8 +801,8 @@ fn test_hybrid_reentry_guard_and_skip_hits() {
     let th_clone = Arc::clone(&trace_hits);
     rt.set_config(HybridConfig {
         trace_level: TraceLevel::Fast,
-        skip_hits: 1,       // 跳过首次调用（模拟绕开一次性的 C++ 静态初始化）
-        max_hits: 2,        // 仅录制第 2、3 次顶层调用
+        skip_hits: 1, // 跳过首次调用（模拟绕开一次性的 C++ 静态初始化）
+        max_hits: 2,  // 仅录制第 2、3 次顶层调用
         skip_reentrant: true,
         ..Default::default()
     });
@@ -816,10 +855,8 @@ fn test_recording_switch_start_paused_stop_and_reset_via_control_file() {
     let rt = HybridRuntime::global();
     rt.reset_for_tests().unwrap();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "runidbg_ctrl_switch_e2e_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("runidbg_ctrl_switch_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let ctrl_path = tmp_dir.join("control");
@@ -1198,14 +1235,8 @@ fn test_qbdi_e2e_trace_mem_hle_and_decompile_parity() {
         )
         .expect("install_hook failed");
 
-    type TargetFn = extern "C" fn(
-        u64,
-        u64,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-        *const c_void,
-    ) -> u64;
+    type TargetFn =
+        extern "C" fn(u64, u64, *const c_void, *const c_void, *const c_void, *const c_void) -> u64;
     let f: TargetFn = unsafe { std::mem::transmute(code_page.base_va() as usize) };
     let a = 0x1000_2000u64;
     let b = 0x0000_0042u64;
@@ -1236,18 +1267,23 @@ fn test_qbdi_e2e_trace_mem_hle_and_decompile_parity() {
         "note 必须标明 backend=qbdi: {:?}",
         ev.info.note
     );
-    assert!(ev.info.idx_insns >= 25, "应录到完整指令序列: {}", ev.info.idx_insns);
+    assert!(
+        ev.info.idx_insns >= 25,
+        "应录到完整指令序列: {}",
+        ev.info.idx_insns
+    );
     assert!(
         ev.info.has_ext && ev.info.ext_events > 0,
         "Full 模式必须产出访存与 HLE 扩展流"
     );
-    assert!(ev.escapes >= 4, "应捕获 malloc/memcpy/gettimeofday/free 至少 4 次外部转移");
+    assert!(
+        ev.escapes >= 4,
+        "应捕获 malloc/memcpy/gettimeofday/free 至少 4 次外部转移"
+    );
 
     // 落盘验证下游 TraceReader + HLE + decompile v2 全链路无缝兼容
-    let rtrace_path = std::env::temp_dir().join(format!(
-        "runidbg_qbdi_e2e_{}.rtrace",
-        std::process::id()
-    ));
+    let rtrace_path =
+        std::env::temp_dir().join(format!("runidbg_qbdi_e2e_{}.rtrace", std::process::id()));
     std::fs::write(&rtrace_path, &ev.rtrace_bytes).unwrap();
     let reader = TraceReader::open(&rtrace_path, None).expect("TraceReader::open QBDI .rtrace");
     let _ = std::fs::remove_file(&rtrace_path);
@@ -1414,8 +1450,16 @@ fn test_qbdi_stack_args_neon_and_max_insns_lossless() {
         let out = nf(native_neon_xor_helper as *const c_void, va, vb);
         let mut out_arr = [0u64; 2];
         std::arch::aarch64::vst1q_u64(out_arr.as_mut_ptr(), out);
-        assert_eq!(out_arr[0], a_arr[0] ^ b_arr[0], "QBDI NEON Q0 低 64 位位精确");
-        assert_eq!(out_arr[1], a_arr[1] ^ b_arr[1], "QBDI NEON Q0 高 64 位位精确");
+        assert_eq!(
+            out_arr[0],
+            a_arr[0] ^ b_arr[0],
+            "QBDI NEON Q0 低 64 位位精确"
+        );
+        assert_eq!(
+            out_arr[1],
+            a_arr[1] ^ b_arr[1],
+            "QBDI NEON Q0 高 64 位位精确"
+        );
     }
     rt.uninstall_hook(h_neon).unwrap();
 
@@ -1597,10 +1641,18 @@ fn test_qbdi_multithreading_and_reentrancy() {
     let f_rec: RecFn = unsafe { std::mem::transmute(rec_page.base_va() as usize) };
     // rec(3) = 3 + rec(2) = 3 + 2 + rec(1) = 3 + 2 + 1 + rec(0) = 3 + 2 + 1 + 10 = 16
     assert_eq!(
-        f_rec(3, native_reenter_callback as *const c_void, rec_page.base_va()),
+        f_rec(
+            3,
+            native_reenter_callback as *const c_void,
+            rec_page.base_va()
+        ),
         16
     );
-    assert_eq!(*rec_traces.lock().unwrap(), 4, "4 层递归调用应各自租借独立 QBDI VM 并产出 4 份 trace");
+    assert_eq!(
+        *rec_traces.lock().unwrap(),
+        4,
+        "4 层递归调用应各自租借独立 QBDI VM 并产出 4 份 trace"
+    );
 
     rt.uninstall_hook(h_rec).unwrap();
     rt.reset_for_tests().unwrap();
@@ -1665,7 +1717,11 @@ fn test_qbdi_svc_interception_exit_and_error_fallback() {
         .expect("install qbdi svc hook");
     type NoArgFn = extern "C" fn() -> u64;
     let f1: NoArgFn = unsafe { std::mem::transmute(svc_page.base_va() as usize) };
-    assert_eq!(f1(), 0x107, "QBDI BREAK_TO_VM 必须推进至 svc+4 而不跳过后续指令");
+    assert_eq!(
+        f1(),
+        0x107,
+        "QBDI BREAK_TO_VM 必须推进至 svc+4 而不跳过后续指令"
+    );
     assert_eq!(*svc_hits.lock().unwrap(), 1);
     rt.uninstall_hook(h1).unwrap();
 
@@ -1707,7 +1763,11 @@ fn test_qbdi_svc_interception_exit_and_error_fallback() {
             svc_page.is_jit,
         )
         .expect("install qbdi exit hook");
-    assert_eq!(f1(), 0, "TerminatedByExit + shadow_return 应安全返回 0 而不重跑原生");
+    assert_eq!(
+        f1(),
+        0,
+        "TerminatedByExit + shadow_return 应安全返回 0 而不重跑原生"
+    );
     assert_eq!(exit_events.lock().unwrap().len(), 1);
     rt.uninstall_hook(h2).unwrap();
 
@@ -1746,7 +1806,11 @@ fn test_qbdi_svc_interception_exit_and_error_fallback() {
         .expect("install qbdi err hook");
     type OneArgFn = extern "C" fn(u64) -> u64;
     let f3: OneArgFn = unsafe { std::mem::transmute(svc_page.base_va() as usize) };
-    assert_eq!(f3(0xDEAD_BEEF), 0, "ErrorFallbackPolicy::Null 严禁将入参 X0 冒充返回值");
+    assert_eq!(
+        f3(0xDEAD_BEEF),
+        0,
+        "ErrorFallbackPolicy::Null 严禁将入参 X0 冒充返回值"
+    );
     let errs = err_events.lock().unwrap();
     assert_eq!(errs.len(), 1);
     assert!(
@@ -1841,10 +1905,8 @@ fn test_qbdi_pc_relative_prologue_self_recursion_and_cache_invalidation() {
     assert_eq!(captured.lock().unwrap().len(), 2);
 
     let ev0 = captured.lock().unwrap()[0].clone();
-    let rtrace_path = std::env::temp_dir().join(format!(
-        "runidbg_qbdi_reloc_{}.rtrace",
-        std::process::id()
-    ));
+    let rtrace_path =
+        std::env::temp_dir().join(format!("runidbg_qbdi_reloc_{}.rtrace", std::process::id()));
     std::fs::write(&rtrace_path, &ev0.rtrace_bytes).unwrap();
     let reader = TraceReader::open(&rtrace_path, None).expect("open reloc rtrace");
     let _ = std::fs::remove_file(&rtrace_path);
@@ -1906,10 +1968,22 @@ fn test_qbdi_pc_relative_prologue_self_recursion_and_cache_invalidation() {
         vec![(pair_page.base_va(), pair_page.end_va())],
     );
     let h_a = rt
-        .install_hook("caller_a", caller_va, pair_page.base_va(), Some(0), pair_page.is_jit)
+        .install_hook(
+            "caller_a",
+            caller_va,
+            pair_page.base_va(),
+            Some(0),
+            pair_page.is_jit,
+        )
         .expect("install caller_a");
     let h_b = rt
-        .install_hook("callee_b", callee_va, pair_page.base_va(), Some(0), pair_page.is_jit)
+        .install_hook(
+            "callee_b",
+            callee_va,
+            pair_page.base_va(),
+            Some(0),
+            pair_page.is_jit,
+        )
         .expect("install callee_b");
 
     let f_a: OneArgFn = unsafe { std::mem::transmute(caller_va as usize) };
@@ -2136,7 +2210,11 @@ fn test_qbdi_per_hook_mixed_backend_override() {
     type NoArgFn = extern "C" fn() -> u64;
     let f_post: NoArgFn = unsafe { std::mem::transmute(post_cutoff_svc.base_va() as usize) };
     // svc 返回 0x300 + x9(=25) = 0x319
-    assert_eq!(f_post(), 0x300 + 25, "max_insns 截断进入 C++ 快路径后 SVC #0 仍须完整拦截");
+    assert_eq!(
+        f_post(),
+        0x300 + 25,
+        "max_insns 截断进入 C++ 快路径后 SVC #0 仍须完整拦截"
+    );
     assert_eq!(*post_svc_hits.lock().unwrap(), 1);
     assert_eq!(*post_insns.lock().unwrap(), 10);
 
@@ -2364,9 +2442,7 @@ fn test_qbdi_nonlocal_native_return_via_svc_and_escape() {
     run_nonlocal_native_return_case(runidbg_zygisk::config::TraceBackend::Qbdi);
 }
 
-fn run_hook_filter_dedup_and_nested_absorption_case(
-    backend: runidbg_zygisk::config::TraceBackend,
-) {
+fn run_hook_filter_dedup_and_nested_absorption_case(backend: runidbg_zygisk::config::TraceBackend) {
     use runidbg_zygisk::config::{parse_filter_expr, parse_reg_spec, HookFilterSpec};
 
     let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2402,7 +2478,9 @@ fn run_hook_filter_dedup_and_nested_absorption_case(
     let outer_va = page.base_va();
     let inner_va = page.base_va() + 14 * 4;
 
-    let events = Arc::new(Mutex::new(Vec::<(String, Vec<(String, u64)>, String)>::new()));
+    let events = Arc::new(Mutex::new(
+        Vec::<(String, Vec<(String, u64)>, String)>::new(),
+    ));
     let ev_clone = Arc::clone(&events);
     rt.set_config(HybridConfig {
         backend,
@@ -2488,7 +2566,11 @@ fn run_hook_filter_dedup_and_nested_absorption_case(
     {
         let evs = events.lock().unwrap();
         let outer_evs: Vec<_> = evs.iter().filter(|(n, _, _)| n == "outer").collect();
-        assert_eq!(outer_evs.len(), 3, "outer 应精确录制 3 份 trace ({backend:?})");
+        assert_eq!(
+            outer_evs.len(),
+            3,
+            "outer 应精确录制 3 份 trace ({backend:?})"
+        );
         for (_, absorbed, note) in outer_evs {
             assert_eq!(
                 absorbed,
@@ -2541,10 +2623,8 @@ fn test_hybrid_probe_mode_str_mem_filter_and_hot_control() {
 
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
     let ev_clone = Arc::clone(&events);
-    let ctrl_path = std::env::temp_dir().join(format!(
-        "runidbg_hot_ctrl_{}.txt",
-        std::process::id()
-    ));
+    let ctrl_path =
+        std::env::temp_dir().join(format!("runidbg_hot_ctrl_{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&ctrl_path);
 
     rt.set_config(HybridConfig {
@@ -2592,7 +2672,7 @@ fn test_hybrid_probe_mode_str_mem_filter_and_hot_control() {
     let url_other = b"/api/feed\0";
     let url_order = b"/api/order/create\0";
     let flag_zero = [0x30u8; 4]; // '0' -> 被 mem_filter 拦截
-    let flag_one = [0x31u8; 4];  // '1' -> 放行
+    let flag_one = [0x31u8; 4]; // '1' -> 放行
 
     // 1) 不满足 str_contains 或 mem_filter 或非法指针：均安全原生返回且不触发 probe/trace
     assert_eq!(f(url_other.as_ptr(), flag_one.as_ptr()), 0x31 + 7);
@@ -2665,7 +2745,11 @@ fn test_hybrid_probe_mode_str_mem_filter_and_hot_control() {
         10,
         "延迟挂载 Hook 必须继承活跃 `probe *` 且不受默认 max_hits 截断"
     );
-    assert_eq!(events.lock().unwrap().len(), 2, "probe 模式不得产出新 trace");
+    assert_eq!(
+        events.lock().unwrap().len(),
+        2,
+        "probe 模式不得产出新 trace"
+    );
 
     let _ = std::fs::remove_file(&ctrl_path);
     rt.uninstall_hook(h_late).unwrap();
@@ -2720,8 +2804,7 @@ fn test_control_shm_zero_latency_and_stale_file_non_clobbering() {
         ..Default::default()
     });
     rt.set_control_file(Some(ctrl_path.clone()));
-    rt.attach_control_shm(&shm_path)
-        .expect("attach ctrl.shm");
+    rt.attach_control_shm(&shm_path).expect("attach ctrl.shm");
     rt.poll_recording_switch_now();
     assert!(!rt.is_recording(), "初始应处于暂停状态");
 
@@ -2865,7 +2948,10 @@ fn test_standalone_agent_lifecycle_hook_addr_and_rtrace() {
 
         // 校验非法 JSON 与非法非空 JNIEnv* 均安全返回 -EINVAL
         let bad_json = CString::new("{invalid").unwrap();
-        assert_eq!(unsafe { runidbg_agent_init(bad_json.as_ptr()) }, -libc::EINVAL);
+        assert_eq!(
+            unsafe { runidbg_agent_init(bad_json.as_ptr()) },
+            -libc::EINVAL
+        );
         let c_cfg = CString::new(cfg_json.clone()).unwrap();
         assert_eq!(
             unsafe { runidbg_agent_init_with_env(c_cfg.as_ptr(), 0x123 as *mut c_void) },
@@ -2879,11 +2965,20 @@ fn test_standalone_agent_lifecycle_hook_addr_and_rtrace() {
         assert!(runidbg_agent_scan_hooks() >= 0);
 
         // 边界错误路径：空/非法控制指令、非法地址、极小缓冲均须安全返回负错误码
-        assert_eq!(unsafe { runidbg_agent_control(std::ptr::null()) }, -libc::EINVAL);
+        assert_eq!(
+            unsafe { runidbg_agent_control(std::ptr::null()) },
+            -libc::EINVAL
+        );
         let bad_cmd = CString::new("not_a_real_directive").unwrap();
-        assert_eq!(unsafe { runidbg_agent_control(bad_cmd.as_ptr()) }, -libc::EINVAL);
+        assert_eq!(
+            unsafe { runidbg_agent_control(bad_cmd.as_ptr()) },
+            -libc::EINVAL
+        );
         let c_name = CString::new("agent_mix").unwrap();
-        assert_eq!(unsafe { runidbg_agent_hook_addr(c_name.as_ptr(), 0x100, 0) }, -libc::EINVAL);
+        assert_eq!(
+            unsafe { runidbg_agent_hook_addr(c_name.as_ptr(), 0x100, 0) },
+            -libc::EINVAL
+        );
         assert_eq!(
             unsafe { runidbg_agent_hook_addr(c_name.as_ptr(), page.base_va() + 1, 0) },
             -libc::EINVAL

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use runidbg_arm64_emu_tracer::jni::handler::default_call_static_object_method;
 use runidbg_arm64_emu_tracer::jni::{
-    JniContext, JniHandler, JObject, JObjectRef, JValue, MethodDesc,
+    JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc,
 };
 use runidbg_arm64_emu_tracer::memory::{read_guest_cstr, PAGE_SIZE};
 use runidbg_arm64_emu_tracer::os::DeviceProfile;
@@ -150,7 +150,10 @@ fn finalize_and_digest(
             "{case_name}: non-contiguous seq_low32 at index {i}"
         );
         if level == TraceLevel::Fast {
-            assert_eq!(reg_diff_mask, 0, "{case_name}: Fast mode reg_diff_mask != 0");
+            assert_eq!(
+                reg_diff_mask, 0,
+                "{case_name}: Fast mode reg_diff_mask != 0"
+            );
             assert_eq!(
                 primary_reg_id, 0xFF,
                 "{case_name}: Fast mode primary_reg_id != 0xFF"
@@ -327,14 +330,9 @@ fn run_zstd_case(
     };
 
     let files = TempTraceFiles::new(case_name);
-    let mut tracer = BinaryTracer::new_dual_mmap(
-        &files.idx_path,
-        &files.ext_path,
-        max_idx,
-        max_ext,
-        level,
-    )
-    .expect("create dual mmap tracer");
+    let mut tracer =
+        BinaryTracer::new_dual_mmap(&files.idx_path, &files.ext_path, max_idx, max_ext, level)
+            .expect("create dual mmap tracer");
 
     if narrow_filter {
         // 仅追踪 libzstd 解压代码段 [0x60000, 0x72000)，压缩代码段（约占 80%+ 指令）位于过滤区间之外；
@@ -383,7 +381,10 @@ fn run_zstd_case(
 
     let mut out_buf = vec![0u8; payload.len()];
     emu.uc().mem_read(out, &mut out_buf).expect("read out_buf");
-    assert_eq!(out_buf, payload, "{case_name}: decompression roundtrip mismatch");
+    assert_eq!(
+        out_buf, payload,
+        "{case_name}: decompression roundtrip mismatch"
+    );
 
     let report = finalize_and_digest(
         &mut emu,
@@ -488,10 +489,7 @@ fn run_mmkv_case(case_name: &'static str, level: TraceLevel, rounds: usize) -> B
     let mut entries: Vec<(JObjectRef, String, JObjectRef, Vec<u8>)> = Vec::with_capacity(rounds);
     for i in 0..rounds {
         let key_str = format!("aes_bench_key_{i:03}");
-        let val_str = format!(
-            "MMKV_AES_CFB_PAYLOAD_{i:03}_"
-        )
-        .repeat(48 + (i % 5) * 16);
+        let val_str = format!("MMKV_AES_CFB_PAYLOAD_{i:03}_").repeat(48 + (i % 5) * 16);
         let key_bytes = format!("aes_bin_key_{i:03}");
         let mut raw_bytes = vec![0u8; 1024 + (i % 4) * 512];
         let mut x = 0x1234_5678_9ABC_DEF0u64 ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -521,14 +519,9 @@ fn run_mmkv_case(case_name: &'static str, level: TraceLevel, rounds: usize) -> B
     };
 
     let files = TempTraceFiles::new(case_name);
-    let mut tracer = BinaryTracer::new_dual_mmap(
-        &files.idx_path,
-        &files.ext_path,
-        max_idx,
-        max_ext,
-        level,
-    )
-    .expect("create mmkv dual mmap tracer");
+    let mut tracer =
+        BinaryTracer::new_dual_mmap(&files.idx_path, &files.ext_path, max_idx, max_ext, level)
+            .expect("create mmkv dual mmap tracer");
     tracer.filter_mut().allow_range(mod_start, mod_end);
     emu.set_tracer(tracer).expect("set mmkv tracer");
 
@@ -622,16 +615,13 @@ impl JniHandler for MetasecJniHandler {
             }
             return JObjectRef::NULL;
         }
-        default_call_static_object_method(ctx, class_name, method, args)
-            .unwrap_or(JObjectRef::NULL)
+        default_call_static_object_method(ctx, class_name, method, args).unwrap_or(JObjectRef::NULL)
     }
 }
 
 fn new_jstring_array(emu: &mut AndroidEmulator, items: &[&str]) -> JObjectRef {
     let refs: Vec<JObjectRef> = items.iter().map(|s| emu.new_jstring(*s)).collect();
-    emu.jni_mut()
-        .objects
-        .add_local(JObject::ObjectArray(refs))
+    emu.jni_mut().objects.add_local(JObject::ObjectArray(refs))
 }
 
 fn read_jstring_array(emu: &AndroidEmulator, arr_ref: JObjectRef) -> Vec<String> {
@@ -700,7 +690,8 @@ fn run_metasec_case(
     );
     call_k(&mut emu, 67108865, Some(&cfg), 0);
 
-    let headers_arr = new_jstring_array(&mut emu, &["cookie", "sessionid=demo", "user-agent", "ua"]);
+    let headers_arr =
+        new_jstring_array(&mut emu, &["cookie", "sessionid=demo", "user-agent", "ua"]);
 
     let mod_start = module.base_addr;
     let mod_end = module.base_addr + module.image_size;
@@ -718,20 +709,20 @@ fn run_metasec_case(
     };
 
     let files = TempTraceFiles::new(case_name);
-    let mut tracer = BinaryTracer::new_dual_mmap(
-        &files.idx_path,
-        &files.ext_path,
-        max_idx,
-        max_ext,
-        level,
-    )
-    .expect("create metasec dual mmap tracer");
+    let mut tracer =
+        BinaryTracer::new_dual_mmap(&files.idx_path, &files.ext_path, max_idx, max_ext, level)
+            .expect("create metasec dual mmap tracer");
     // 仅追踪 libmetasec_ov.so 本体（过滤 libc++_shared.so 及外部跳板），测试多模块真实窄钩子过滤
     tracer.filter_mut().allow_range(mod_start, mod_end);
     emu.set_tracer(tracer).expect("set metasec tracer");
 
     let t0 = Instant::now();
-    let c_ref = JObjectRef(call_k(&mut emu, 100663297, Some("https://x/y"), headers_arr.0));
+    let c_ref = JObjectRef(call_k(
+        &mut emu,
+        100663297,
+        Some("https://x/y"),
+        headers_arr.0,
+    ));
     let g_ref = if include_gorgon_family {
         Some(JObjectRef(call_k(
             &mut emu,
@@ -794,11 +785,7 @@ fn workload_b2_metasec_obfuscated_sign_trace_perf() {
         TraceLevel::RegDelta,
         include_gorgon_family,
     );
-    let full = run_metasec_case(
-        "metasec_sign_full",
-        TraceLevel::Full,
-        include_gorgon_family,
-    );
+    let full = run_metasec_case("metasec_sign_full", TraceLevel::Full, include_gorgon_family);
 
     assert_eq!(reg_delta.recorded_insns, full.recorded_insns);
     assert_eq!(
@@ -844,7 +831,9 @@ fn tracer_soundness_regressions_advsimd_smc_dynamic_filter() {
         for w in insns {
             code.extend_from_slice(&w.to_le_bytes());
         }
-        emu.uc_mut().mem_write(code_base, &code).expect("write code");
+        emu.uc_mut()
+            .mem_write(code_base, &code)
+            .expect("write code");
         emu.uc_mut()
             .mem_write(data_base, &[0x5Au8; 128])
             .expect("init data");
@@ -868,8 +857,8 @@ fn tracer_soundness_regressions_advsimd_smc_dynamic_filter() {
             .expect("exec advsimd sequence");
         emu.detach_tracer().expect("finalize advsimd tracer");
 
-        let reader = TraceReader::open(&files.idx_path, Some(&files.ext_path))
-            .expect("open advsimd trace");
+        let reader =
+            TraceReader::open(&files.idx_path, Some(&files.ext_path)).expect("open advsimd trace");
         assert_eq!(reader.len(), insns.len(), "expected exact 10 traced insns");
 
         let expected: [(usize, u8, u64); 9] = [
@@ -943,7 +932,10 @@ fn tracer_soundness_regressions_advsimd_smc_dynamic_filter() {
         let op0 = reader.get(0).unwrap().opcode;
         let op2 = reader.get(2).unwrap().opcode;
         assert_eq!(op0, movz_x0);
-        assert_eq!(op2, movz_x3, "cached opcode must refresh after host mem_write");
+        assert_eq!(
+            op2, movz_x3,
+            "cached opcode must refresh after host mem_write"
+        );
         assert!(reader.reg_deltas_for(0).contains(&(0, 0x1111)));
         assert!(
             reader.reg_deltas_for(2).contains(&(3, 0x2222)),
@@ -990,11 +982,16 @@ fn tracer_soundness_regressions_advsimd_smc_dynamic_filter() {
         emu.set_tracer(tracer).expect("set dynfilter tracer");
 
         assert_eq!(emu.call_address(page_a, &[]).expect("call page_a"), 1);
-        assert_eq!(emu.call_address(page_b, &[]).expect("call page_b before"), 2);
+        assert_eq!(
+            emu.call_address(page_b, &[]).expect("call page_b before"),
+            2
+        );
         assert_eq!(emu.tracer().stats.recorded_insns, 2);
 
         // 动态追加 page_b 过滤区间后再次调用，必须自动同步窄钩子并录制 page_b 指令
-        emu.tracer_mut().filter_mut().allow_range(page_b, page_b + 8);
+        emu.tracer_mut()
+            .filter_mut()
+            .allow_range(page_b, page_b + 8);
         assert_eq!(
             emu.call_address(page_b, &[0]).expect("call page_b after"),
             2

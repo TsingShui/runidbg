@@ -324,7 +324,13 @@ impl ExecutableArena {
                     return;
                 }
                 // 在每个空隙内按步进取多个候选页（避开 MAP_GROWSDOWN 栈警戒空隙或并发 EEXIST 竞争）
-                let steps: [u64; 5] = [0, page_u64, page_u64.saturating_mul(4), 1024 * 1024, 4 * 1024 * 1024];
+                let steps: [u64; 5] = [
+                    0,
+                    page_u64,
+                    page_u64.saturating_mul(4),
+                    1024 * 1024,
+                    4 * 1024 * 1024,
+                ];
                 for step in steps {
                     let pick = if anchor_pc >= gap_end {
                         max_start.saturating_sub(step)
@@ -402,10 +408,8 @@ impl ExecutableArena {
                 }
                 let mapped_va = mapped as usize as u64;
                 if encode_near_b(anchor_pc, mapped_va).is_some() {
-                    let stealth_token = register_stealth_hidden_range(
-                        mapped_va,
-                        mapped_va.saturating_add(len_u64),
-                    );
+                    let stealth_token =
+                        register_stealth_hidden_range(mapped_va, mapped_va.saturating_add(len_u64));
                     let base_ptr = mapped as *mut u8;
                     // SAFETY: mapped 有效且 len >= bytes.len()
                     unsafe {
@@ -470,10 +474,8 @@ impl ExecutableArena {
                 }
                 let mapped_va = mapped as usize as u64;
                 if encode_near_b(anchor_pc, mapped_va).is_some() {
-                    let stealth_token = register_stealth_hidden_range(
-                        mapped_va,
-                        mapped_va.saturating_add(len_u64),
-                    );
+                    let stealth_token =
+                        register_stealth_hidden_range(mapped_va, mapped_va.saturating_add(len_u64));
                     let base_ptr = mapped as *mut u8;
                     // SAFETY: mapped 有效且 len >= bytes.len()
                     unsafe {
@@ -526,7 +528,8 @@ impl ExecutableArena {
         }
         let base = ptr as *mut u8;
         let base_va = base as usize as u64;
-        let stealth_token = register_stealth_hidden_range(base_va, base_va.saturating_add(len as u64));
+        let stealth_token =
+            register_stealth_hidden_range(base_va, base_va.saturating_add(len as u64));
         self.chunks.push((base, len, stealth_token));
         self.cur_base = base;
         self.cur_len = len;
@@ -676,7 +679,9 @@ impl InlineHookManager {
     ) -> Result<PreparedHook, String> {
         let canonical_pc = untag_tbi(target_pc);
         if (canonical_pc & 3) != 0 {
-            return Err(format!("目标函数地址未按 4 字节对齐: 0x{canonical_pc:016x}"));
+            return Err(format!(
+                "目标函数地址未按 4 字节对齐: 0x{canonical_pc:016x}"
+            ));
         }
         if self.hooks.contains_key(&hook_id) {
             return Err(format!("hook_id={hook_id} 已存在"));
@@ -820,7 +825,9 @@ impl InlineHookManager {
             let jmp_pc = canonical_pc + if has_bti || has_pac { 4 } else { 0 };
             let near_stub = self.arena.emit_near(jmp_pc, &stub_bytes)?;
             let near_b = encode_near_b(jmp_pc, near_stub).ok_or_else(|| {
-                format!("短函数近距跳板超出 ±128 MiB 范围: jmp=0x{jmp_pc:016x} stub=0x{near_stub:016x}")
+                format!(
+                    "短函数近距跳板超出 ±128 MiB 范围: jmp=0x{jmp_pc:016x} stub=0x{near_stub:016x}"
+                )
             })?;
             if has_pac {
                 jmp_patch_bytes[0..4].copy_from_slice(&0xD503_24DFu32.to_le_bytes()); // bti jc

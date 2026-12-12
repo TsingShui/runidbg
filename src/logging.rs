@@ -9,8 +9,11 @@ pub fn init_logging(default_level: &str, format: &str) {
         return;
     }
 
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("runidbg={default_level},runidbg_arm64_emu_tracer={default_level}")));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(format!(
+            "runidbg={default_level},runidbg_arm64_emu_tracer={default_level}"
+        ))
+    });
 
     match format.to_ascii_lowercase().as_str() {
         "json" => {

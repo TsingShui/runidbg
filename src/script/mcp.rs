@@ -674,10 +674,9 @@ fn parse_members(parent: &str, block_doc: &str, body: &str) -> Vec<ApiMember> {
                         } else {
                             ""
                         };
-                        let search_blob = format!(
-                            "{parent}{alias_hint} {name} {sig} {doc} {block_doc}"
-                        )
-                        .to_ascii_lowercase();
+                        let search_blob =
+                            format!("{parent}{alias_hint} {name} {sig} {doc} {block_doc}")
+                                .to_ascii_lowercase();
                         members.push(ApiMember {
                             parent: parent.to_string(),
                             name,
@@ -943,9 +942,7 @@ impl ApiIndex {
                         | "MemHookOptions"
                         | "CpuContext"
                         | "RegsNamespace"
-                ) || (name.contains("Hook")
-                    && !name.starts_with("Jni")
-                    && !name.contains("Packet"))
+                ) || (name.contains("Hook") && !name.starts_with("Jni") && !name.contains("Packet"))
             }
             "mem" => {
                 matches!(name, "MemNamespace" | "HeapAllocInfo" | "HeapLayoutInfo")
@@ -956,7 +953,10 @@ impl ApiIndex {
             "vfs" => name.starts_with("Vfs") || name.starts_with("Device"),
             "net" => {
                 name.starts_with("Net")
-                    || matches!(name, "VirtualNicConfig" | "CapturedPacket" | "PacketHookEvent")
+                    || matches!(
+                        name,
+                        "VirtualNicConfig" | "CapturedPacket" | "PacketHookEvent"
+                    )
             }
             "diag" => name.starts_with("Diag") || name == "CrashReport",
             "dex" => name.starts_with("Dex") || name == "ApkHandle",
@@ -994,7 +994,12 @@ impl ApiIndex {
                 ("Trace", &["open", "diff", "diffTaint"]),
                 (
                     "TraceReaderHandle",
-                    &["taintForward", "taintBackward", "decompileSlice", "taintToC"],
+                    &[
+                        "taintForward",
+                        "taintBackward",
+                        "decompileSlice",
+                        "taintToC",
+                    ],
                 ),
             ],
             "vm" => vec![
@@ -1016,10 +1021,7 @@ impl ApiIndex {
                     ],
                 ),
             ],
-            "timetravel" => vec![
-                ("Emu", &["openTimeTravel"]),
-                ("EmuHandle", &["record"]),
-            ],
+            "timetravel" => vec![("Emu", &["openTimeTravel"]), ("EmuHandle", &["record"])],
             "dex" => vec![("EmuHandle", &["loadDex", "dex", "loadApk"])],
             "asm" => vec![
                 ("Emu", &["asm", "relocateAsm", "disasm"]),
@@ -1136,7 +1138,10 @@ fn score_members<'a>(
 ) -> (Vec<(i32, usize, &'a ApiMember)>, bool) {
     let mut scored = Vec::new();
     for (idx, m) in members.iter().enumerate() {
-        if !tokens.iter().all(|tok| m.search_blob.contains(tok.as_str())) {
+        if !tokens
+            .iter()
+            .all(|tok| m.search_blob.contains(tok.as_str()))
+        {
             continue;
         }
         let name_lc = m.name.to_ascii_lowercase();
@@ -1241,11 +1246,7 @@ fn format_search_results(
             if m.doc.is_empty() {
                 out.push_str(&format!("- {}\n", m.signature));
             } else {
-                out.push_str(&format!(
-                    "- {} // {}\n",
-                    m.signature,
-                    clip_doc(&m.doc, 100)
-                ));
+                out.push_str(&format!("- {} // {}\n", m.signature, clip_doc(&m.doc, 100)));
             }
         }
     }
@@ -1335,7 +1336,8 @@ impl McpServer {
     /// 创建 MCP Server 实例；可选预加载初始化脚本（如环境补丁或辅助函数）
     pub fn new(base_dir: &Path, init_script: Option<&Path>) -> Result<Self> {
         let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
-        let saved_script = init_script.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let saved_script =
+            init_script.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let session = Self::build_session(&canon_base, saved_script.as_deref())?;
         Ok(Self {
             session,
@@ -1435,7 +1437,10 @@ impl McpServer {
             }),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let outcome = self.dispatch_tool(name, &args);
                 json!({
                     "jsonrpc": "2.0",
@@ -1580,8 +1585,9 @@ impl McpServer {
         let max_output_chars = match args.get("maxOutputChars") {
             None | Some(Value::Null) => DEFAULT_MAX_OUTPUT_CHARS,
             Some(v) => match v.as_i64() {
-                Some(n) => n.clamp(MIN_MAX_OUTPUT_CHARS as i64, MAX_MAX_OUTPUT_CHARS as i64)
-                    as usize,
+                Some(n) => {
+                    n.clamp(MIN_MAX_OUTPUT_CHARS as i64, MAX_MAX_OUTPUT_CHARS as i64) as usize
+                }
                 None => {
                     return ToolOutcome::err_json(json!({
                         "ok": false,
@@ -1917,10 +1923,8 @@ pub fn start_mcp_http_server(
                 };
                 let _ = bound_tx.send(Ok(local_addr));
 
-                type McpTaskSender = async_channel::Sender<(
-                    String,
-                    tokio::sync::oneshot::Sender<Option<String>>,
-                )>;
+                type McpTaskSender =
+                    async_channel::Sender<(String, tokio::sync::oneshot::Sender<Option<String>>)>;
 
                 async fn handle_mcp_post(
                     State(tx): State<Arc<McpTaskSender>>,
@@ -2029,8 +2033,14 @@ mod tests {
 
         // Verify all newly added JS APIs (4 parity groups + main per-thread/SIMD/traceSlice) are indexed
         let asm_doc = idx.render_topic("asm");
-        assert!(asm_doc.contains("disasm("), "asm topic missing disasm: {asm_doc}");
-        assert!(asm_doc.contains("interface DisasmInstruction"), "asm topic missing DisasmInstruction");
+        assert!(
+            asm_doc.contains("disasm("),
+            "asm topic missing disasm: {asm_doc}"
+        );
+        assert!(
+            asm_doc.contains("interface DisasmInstruction"),
+            "asm topic missing DisasmInstruction"
+        );
         let trace_doc = idx.render_topic("trace");
         for sym in [
             "dump(",
@@ -2050,35 +2060,71 @@ mod tests {
             assert!(trace_doc.contains(sym), "trace topic missing `{sym}`");
         }
         let tt_doc = idx.render_topic("timetravel");
-        for sym in ["traceSlice(", "interface TimeTravelTraceSliceOptions", "interface ThreadTraceSummary"] {
+        for sym in [
+            "traceSlice(",
+            "interface TimeTravelTraceSliceOptions",
+            "interface ThreadTraceSummary",
+        ] {
             assert!(tt_doc.contains(sym), "timetravel topic missing `{sym}`");
         }
         assert!(idx.search("disasm", None, 12).contains("Emu"));
         assert!(idx.search("trace calltree", None, 12).contains("calltree("));
-        assert!(idx.search("trace cryptoscan", None, 12).contains("cryptoScan("));
-        assert!(idx.search("trace searchascii", None, 12).contains("searchAscii("));
-        assert!(idx.search("trace searchbytes", None, 12).contains("searchBytes("));
-        assert!(idx.search("trace searchval", None, 12).contains("searchVal("));
+        assert!(idx
+            .search("trace cryptoscan", None, 12)
+            .contains("cryptoScan("));
+        assert!(idx
+            .search("trace searchascii", None, 12)
+            .contains("searchAscii("));
+        assert!(idx
+            .search("trace searchbytes", None, 12)
+            .contains("searchBytes("));
+        assert!(idx
+            .search("trace searchval", None, 12)
+            .contains("searchVal("));
         assert!(idx.search("trace dump", None, 12).contains("dump("));
-        assert!(idx.search("tt.traceSlice", None, 12).contains("traceSlice("));
-        assert!(idx.search("Trace.listThreads", None, 12).contains("listThreads("));
-        assert!(idx.search("tr.simdDeltas", None, 12).contains("simdDeltas("));
+        assert!(idx
+            .search("tt.traceSlice", None, 12)
+            .contains("traceSlice("));
+        assert!(idx
+            .search("Trace.listThreads", None, 12)
+            .contains("listThreads("));
+        assert!(idx
+            .search("tr.simdDeltas", None, 12)
+            .contains("simdDeltas("));
         assert!(idx.search("tr.nzcvDelta", None, 12).contains("nzcvDelta("));
         assert!(idx.search("runThreads", None, 12).contains("runThreads("));
 
         // Dotted queries (including nested namespace paths like emu.mem.disasm / tr.cryptoScan)
         let q_dot_emu = idx.search("Emu.disasm", None, 12);
-        assert!(q_dot_emu.contains("## Emu") && q_dot_emu.contains("disasm("), "{q_dot_emu}");
+        assert!(
+            q_dot_emu.contains("## Emu") && q_dot_emu.contains("disasm("),
+            "{q_dot_emu}"
+        );
         let q_dot_trace = idx.search("Trace.diff", None, 12);
-        assert!(q_dot_trace.contains("## Trace") && q_dot_trace.contains("diff("), "{q_dot_trace}");
+        assert!(
+            q_dot_trace.contains("## Trace") && q_dot_trace.contains("diff("),
+            "{q_dot_trace}"
+        );
         let q_dot_mem = idx.search("mem.disasm", None, 12);
-        assert!(q_dot_mem.contains("MemNamespace") && q_dot_mem.contains("disasm("), "{q_dot_mem}");
+        assert!(
+            q_dot_mem.contains("MemNamespace") && q_dot_mem.contains("disasm("),
+            "{q_dot_mem}"
+        );
         let q_dot_emu_mem = idx.search("emu.mem.disasm", None, 12);
-        assert!(q_dot_emu_mem.contains("MemNamespace") && q_dot_emu_mem.contains("disasm("), "{q_dot_emu_mem}");
+        assert!(
+            q_dot_emu_mem.contains("MemNamespace") && q_dot_emu_mem.contains("disasm("),
+            "{q_dot_emu_mem}"
+        );
         let q_dot_jni = idx.search("jni.hookField", None, 12);
-        assert!(q_dot_jni.contains("JniNamespace") && q_dot_jni.contains("hookField("), "{q_dot_jni}");
+        assert!(
+            q_dot_jni.contains("JniNamespace") && q_dot_jni.contains("hookField("),
+            "{q_dot_jni}"
+        );
         let q_dot_tr = idx.search("tr.cryptoScan", None, 12);
-        assert!(q_dot_tr.contains("TraceReaderHandle") && q_dot_tr.contains("cryptoScan("), "{q_dot_tr}");
+        assert!(
+            q_dot_tr.contains("TraceReaderHandle") && q_dot_tr.contains("cryptoScan("),
+            "{q_dot_tr}"
+        );
     }
 
     #[test]
@@ -2103,14 +2149,15 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let dir = std::env::temp_dir().join(format!(
-            "runidbg_mcp_unit_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("runidbg_mcp_unit_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let _dir_guard = TempDirGuard(dir.clone());
         let init_js = dir.join("init.js");
-        fs::write(&init_js, "S.initMarker = 'loaded'; console.log('init-log');").unwrap();
+        fs::write(
+            &init_js,
+            "S.initMarker = 'loaded'; console.log('init-log');",
+        )
+        .unwrap();
 
         let mut srv = McpServer::new(&dir, Some(&init_js)).expect("McpServer::new");
 
@@ -2126,12 +2173,20 @@ mod tests {
             let v: Value = serde_json::from_str(&raw).unwrap();
             (
                 v["result"]["isError"].as_bool().unwrap(),
-                v["result"]["content"][0]["text"].as_str().unwrap().to_string(),
+                v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
             )
         };
 
         // 1. Single expression with trailing `;`, object literal, persistent S & cwd
-        let (is_err, txt) = call(&mut srv, 1, "execute", json!({ "code": "{ a: 1, m: S.initMarker, hasCwd: typeof cwd === 'string' && cwd.length > 0 };" }));
+        let (is_err, txt) = call(
+            &mut srv,
+            1,
+            "execute",
+            json!({ "code": "{ a: 1, m: S.initMarker, hasCwd: typeof cwd === 'string' && cwd.length > 0 };" }),
+        );
         assert!(!is_err, "{txt}");
         let p: Value = serde_json::from_str(&txt).unwrap();
         assert_eq!(p["ok"], true);
@@ -2208,10 +2263,18 @@ mod tests {
         let p: Value = serde_json::from_str(&txt).unwrap();
         assert_eq!(p["ok"], true);
         assert_eq!(p["reset"], true);
-        let (is_err, txt) = call(&mut srv, 7, "execute", json!({ "code": "({ init: S.initMarker, temp: S.temp ?? null, last: $last ?? null })" }));
+        let (is_err, txt) = call(
+            &mut srv,
+            7,
+            "execute",
+            json!({ "code": "({ init: S.initMarker, temp: S.temp ?? null, last: $last ?? null })" }),
+        );
         assert!(!is_err, "{txt}");
         let p: Value = serde_json::from_str(&txt).unwrap();
-        assert_eq!(p["result"], json!({ "init": "loaded", "temp": null, "last": null }));
+        assert_eq!(
+            p["result"],
+            json!({ "init": "loaded", "temp": null, "last": null })
+        );
 
         // 5. Async rejection preserves logs and returns structured error
         let (is_err, txt) = call(

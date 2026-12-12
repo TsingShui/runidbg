@@ -212,14 +212,21 @@ fn heap_freelist_local_frame_and_snapshot_restore_reclaim_memory() {
     "#;
 
     let session = JsSession::new(&[], Path::new("."), true).expect("create JsSession");
-    session.eval_source(script).expect("eval heap/snapshot test");
+    session
+        .eval_source(script)
+        .expect("eval heap/snapshot test");
     let raw = session.call_rpc_json("report", "[]").expect("call report");
     let v: serde_json::Value = serde_json::from_str(&raw).expect("parse report json");
 
     assert_eq!(v["afterAllocFreeHeap"], v["baselineHeap"]);
     assert_eq!(v["afterLocalFrameObjs"], v["baselineObjs"]);
-    assert!(v["beforeRestoreHeap"].as_u64().unwrap() >= v["baselineHeap"].as_u64().unwrap() + 65536);
+    assert!(
+        v["beforeRestoreHeap"].as_u64().unwrap() >= v["baselineHeap"].as_u64().unwrap() + 65536
+    );
     assert_eq!(v["afterRestoreHeap"], v["baselineHeap"]);
-    assert_eq!(v["beforeRestoreObjs"].as_u64().unwrap(), v["baselineObjs"].as_u64().unwrap() + 1);
+    assert_eq!(
+        v["beforeRestoreObjs"].as_u64().unwrap(),
+        v["baselineObjs"].as_u64().unwrap() + 1
+    );
     assert_eq!(v["afterRestoreObjs"], v["baselineObjs"]);
 }

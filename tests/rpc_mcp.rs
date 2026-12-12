@@ -258,10 +258,7 @@ fn send_http_raw(addr: SocketAddr, method: &str, path: &str, body: Option<&str>)
 
 #[test]
 fn test_rpc_phase1_hard_timeout_metrics_and_reload() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "runidbg_p1_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("runidbg_p1_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let script_path = tmp_dir.join("service.js");
 
@@ -311,7 +308,10 @@ rpc.exports = {{
 
     // 2. Infinite loop is hard-killed by Unicorn max_instructions -> HTTP 504
     let (st, timeout_resp) = send_http(addr, "POST", "/call/infiniteLoop", Some("[]"));
-    assert_eq!(st, 504, "expected 504 on instruction budget exceeded: {timeout_resp}");
+    assert_eq!(
+        st, 504,
+        "expected 504 on instruction budget exceeded: {timeout_resp}"
+    );
 
     // 3. Worker immediately recovers and serves subsequent requests
     let (st, resp2) = send_http(addr, "POST", "/call/version", Some("[]"));
@@ -530,7 +530,10 @@ fn test_mcp_server_protocol_and_tools() {
     }
     let asm_doc = mcp_search(&mut server, 40, json!({ "topic": "asm" }));
     assert!(asm_doc.contains("disasm("), "asm topic missing disasm");
-    assert!(asm_doc.contains("DisasmInstruction"), "asm topic missing DisasmInstruction");
+    assert!(
+        asm_doc.contains("DisasmInstruction"),
+        "asm topic missing DisasmInstruction"
+    );
     let trace_doc = mcp_search(&mut server, 41, json!({ "topic": "trace" }));
     for sym in [
         "dump(",
@@ -548,11 +551,21 @@ fn test_mcp_server_protocol_and_tools() {
         assert!(trace_doc.contains(sym), "trace topic missing `{sym}`");
     }
     let tt_doc = mcp_search(&mut server, 411, json!({ "topic": "timetravel" }));
-    assert!(tt_doc.contains("traceSlice("), "timetravel topic missing traceSlice");
-    assert!(tt_doc.contains("TimeTravelTraceSliceOptions"), "timetravel topic missing slice options");
+    assert!(
+        tt_doc.contains("traceSlice("),
+        "timetravel topic missing traceSlice"
+    );
+    assert!(
+        tt_doc.contains("TimeTravelTraceSliceOptions"),
+        "timetravel topic missing slice options"
+    );
 
     // Multi-token AND & dotted queries + limit
-    let q_disasm = mcp_search(&mut server, 42, json!({ "query": "disasm mem", "limit": 5 }));
+    let q_disasm = mcp_search(
+        &mut server,
+        42,
+        json!({ "query": "disasm mem", "limit": 5 }),
+    );
     assert!(q_disasm.contains("disasm("), "{q_disasm}");
     let q_crypto = mcp_search(&mut server, 43, json!({ "query": "trace cryptoscan" }));
     assert!(q_crypto.contains("cryptoScan("), "{q_crypto}");
@@ -563,27 +576,56 @@ fn test_mcp_server_protocol_and_tools() {
     let q_rodata = mcp_search(&mut server, 46, json!({ "query": "decompile rodata" }));
     assert!(q_rodata.contains("foldRodata"), "{q_rodata}");
     let q_dot_emu = mcp_search(&mut server, 461, json!({ "query": "Emu.disasm" }));
-    assert!(q_dot_emu.contains("## Emu") && q_dot_emu.contains("disasm("), "{q_dot_emu}");
+    assert!(
+        q_dot_emu.contains("## Emu") && q_dot_emu.contains("disasm("),
+        "{q_dot_emu}"
+    );
     let q_dot_trace = mcp_search(&mut server, 462, json!({ "query": "Trace.diff" }));
-    assert!(q_dot_trace.contains("## Trace") && q_dot_trace.contains("diff("), "{q_dot_trace}");
+    assert!(
+        q_dot_trace.contains("## Trace") && q_dot_trace.contains("diff("),
+        "{q_dot_trace}"
+    );
     let q_dot_mem = mcp_search(&mut server, 463, json!({ "query": "emu.mem.disasm" }));
-    assert!(q_dot_mem.contains("MemNamespace") && q_dot_mem.contains("disasm("), "{q_dot_mem}");
+    assert!(
+        q_dot_mem.contains("MemNamespace") && q_dot_mem.contains("disasm("),
+        "{q_dot_mem}"
+    );
     let q_dot_jni = mcp_search(&mut server, 464, json!({ "query": "jni.hookField" }));
-    assert!(q_dot_jni.contains("JniNamespace") && q_dot_jni.contains("hookField("), "{q_dot_jni}");
+    assert!(
+        q_dot_jni.contains("JniNamespace") && q_dot_jni.contains("hookField("),
+        "{q_dot_jni}"
+    );
     let q_dot_tt = mcp_search(&mut server, 465, json!({ "query": "tt.traceSlice" }));
-    assert!(q_dot_tt.contains("TimeTravelHandle") && q_dot_tt.contains("traceSlice("), "{q_dot_tt}");
+    assert!(
+        q_dot_tt.contains("TimeTravelHandle") && q_dot_tt.contains("traceSlice("),
+        "{q_dot_tt}"
+    );
     let q_dot_threads = mcp_search(&mut server, 466, json!({ "query": "Trace.listThreads" }));
-    assert!(q_dot_threads.contains("## Trace") && q_dot_threads.contains("listThreads("), "{q_dot_threads}");
-    let (bad_topic_err, bad_topic_txt) =
-        mcp_call_raw(&mut server, 47, "search_api", json!({ "topic": "no_such_topic" }));
+    assert!(
+        q_dot_threads.contains("## Trace") && q_dot_threads.contains("listThreads("),
+        "{q_dot_threads}"
+    );
+    let (bad_topic_err, bad_topic_txt) = mcp_call_raw(
+        &mut server,
+        47,
+        "search_api",
+        json!({ "topic": "no_such_topic" }),
+    );
     assert!(bad_topic_err);
-    assert_eq!(serde_json::from_str::<Value>(&bad_topic_txt).unwrap()["ok"], false);
+    assert_eq!(
+        serde_json::from_str::<Value>(&bad_topic_txt).unwrap()["ok"],
+        false
+    );
 
     // 6. execute ergonomics: expr w/ trailing `;`, object literal, block `return`, async/await, S, circular JSON, BigInt/Bytes/Error
     let e_expr = mcp_exec(&mut server, 100, json!({ "code": "40 + 2;" }));
     assert_eq!(e_expr["result"], 42);
 
-    let e_obj = mcp_exec(&mut server, 101, json!({ "code": "{ answer: $last, hasCwd: cwd.length > 0 };" }));
+    let e_obj = mcp_exec(
+        &mut server,
+        101,
+        json!({ "code": "{ answer: $last, hasCwd: cwd.length > 0 };" }),
+    );
     assert_eq!(e_obj["result"]["answer"], 42);
     assert_eq!(e_obj["result"]["hasCwd"], true);
 
@@ -606,7 +648,11 @@ fn test_mcp_server_protocol_and_tools() {
     assert_eq!(e_block["result"]["raw"]["length"], 4);
     assert_eq!(e_block["logs"], json!(["[log] hello-code-mode"]));
 
-    let e_async_expr = mcp_exec(&mut server, 103, json!({ "code": "await Promise.resolve(S.counter + 5);" }));
+    let e_async_expr = mcp_exec(
+        &mut server,
+        103,
+        json!({ "code": "await Promise.resolve(S.counter + 5);" }),
+    );
     assert_eq!(e_async_expr["result"], 15);
 
     let e_circ = mcp_exec(
@@ -622,7 +668,10 @@ fn test_mcp_server_protocol_and_tools() {
         }),
     );
     assert_eq!(e_circ["result"]["self"], "[Circular]");
-    assert_eq!(e_circ["result"]["dag"], json!([{ "tag": "ok" }, { "tag": "ok" }]));
+    assert_eq!(
+        e_circ["result"]["dag"],
+        json!([{ "tag": "ok" }, { "tag": "ok" }])
+    );
     assert_eq!(e_circ["result"]["err"]["__type"], "error");
     assert_eq!(e_circ["result"]["err"]["name"], "RangeError");
     assert_eq!(e_circ["result"]["err"]["message"], "oob");
@@ -643,15 +692,26 @@ fn test_mcp_server_protocol_and_tools() {
     assert_eq!(e_trunc["lastSummary"]["length"], 150);
     assert!(e_trunc["hint"].as_str().unwrap().contains("$last"));
 
-    let e_slice = mcp_exec(&mut server, 106, json!({ "code": "$last.slice(-2).map(x => x.i)" }));
+    let e_slice = mcp_exec(
+        &mut server,
+        106,
+        json!({ "code": "$last.slice(-2).map(x => x.i)" }),
+    );
     assert_eq!(e_slice["result"], json!([148, 149]));
 
     // 8. reset: true (without code and with code)
     let e_reset_only = mcp_exec(&mut server, 107, json!({ "reset": true }));
     assert_eq!(e_reset_only["reset"], true);
     assert_eq!(e_reset_only["result"], Value::Null);
-    let e_after_reset = mcp_exec(&mut server, 108, json!({ "code": "({ counter: S.counter ?? null, last: $last ?? null })" }));
-    assert_eq!(e_after_reset["result"], json!({ "counter": null, "last": null }));
+    let e_after_reset = mcp_exec(
+        &mut server,
+        108,
+        json!({ "code": "({ counter: S.counter ?? null, last: $last ?? null })" }),
+    );
+    assert_eq!(
+        e_after_reset["result"],
+        json!({ "counter": null, "last": null })
+    );
 
     let e_reset_with_code = mcp_exec(
         &mut server,
@@ -724,10 +784,14 @@ fn test_mcp_server_protocol_and_tools() {
     assert_eq!(e_emu["result"]["memDisLen"], 4);
     assert!(e_emu["result"]["memDis0Asm"].is_string());
     assert_eq!(e_emu["result"]["staticDisLen"], 2);
-    assert!(e_emu["result"]["staticDis0AddrHex"].as_str().unwrap().starts_with("0x"));
+    assert!(e_emu["result"]["staticDis0AddrHex"]
+        .as_str()
+        .unwrap()
+        .starts_with("0x"));
 
     // 10. Full Trace + ALL 3 remaining NEW JS Trace APIs (dump/searchVal/searchAscii/searchBytes, calltree, cryptoScan)
-    let tmp_idx = std::env::temp_dir().join(format!("runidbg_mcp_cm_trace_{}.idx", std::process::id()));
+    let tmp_idx =
+        std::env::temp_dir().join(format!("runidbg_mcp_cm_trace_{}.idx", std::process::id()));
     let tmp_idx_lit = serde_json::to_string(&tmp_idx.to_string_lossy()).unwrap();
     let e_trace = mcp_exec(
         &mut server,
@@ -810,8 +874,10 @@ fn test_mcp_server_protocol_and_tools() {
     let _ = std::fs::remove_file(tmp_idx.with_extension("modules"));
 
     // 11. Tape save/checkpoint/inspect/load/seek & Time-Travel via `execute`
-    let tmp_tape = std::env::temp_dir().join(format!("runidbg_mcp_cm_tape_{}.rtape", std::process::id()));
-    let tmp_tt = std::env::temp_dir().join(format!("runidbg_mcp_cm_tt_{}.rtape", std::process::id()));
+    let tmp_tape =
+        std::env::temp_dir().join(format!("runidbg_mcp_cm_tape_{}.rtape", std::process::id()));
+    let tmp_tt =
+        std::env::temp_dir().join(format!("runidbg_mcp_cm_tt_{}.rtape", std::process::id()));
     let tmp_tape_lit = serde_json::to_string(&tmp_tape.to_string_lossy()).unwrap();
     let tmp_tt_lit = serde_json::to_string(&tmp_tt.to_string_lossy()).unwrap();
     let e_tape_tt = mcp_exec(
@@ -902,15 +968,23 @@ fn test_mcp_server_protocol_and_tools() {
         }),
     );
     assert_eq!(e_crash["logs"], json!(["[log] triggering-crash"]));
-    let crash_txt = e_crash["crash"].as_str().expect("auto-attached crash field");
-    assert!(crash_txt.contains("runidbg Guest Crash Report"), "{crash_txt}");
+    let crash_txt = e_crash["crash"]
+        .as_str()
+        .expect("auto-attached crash field");
+    assert!(
+        crash_txt.contains("runidbg Guest Crash Report"),
+        "{crash_txt}"
+    );
     assert!(crash_txt.contains("READ_UNMAPPED"), "{crash_txt}");
 
     // Regression: subsequent unrelated JS errors (Error / TypeError / fs error) must NOT attach stale crash report
     for (req_id, bad_code) in [
         (1141, "throw new Error('unrelated error');"),
         (1142, "const x = null; x.foo;"),
-        (1143, "fs.readText('/definitely_nonexistent_runidbg_path_12345');"),
+        (
+            1143,
+            "fs.readText('/definitely_nonexistent_runidbg_path_12345');",
+        ),
     ] {
         let e_unrelated = mcp_exec_err(&mut server, req_id, json!({ "code": bad_code }));
         assert!(
@@ -920,8 +994,9 @@ fn test_mcp_server_protocol_and_tools() {
     }
 
     // 14. Streamable HTTP MCP (`/mcp`) with Code Mode tools
-    let http_mcp = runidbg_arm64_emu_tracer::script::mcp::start_mcp_http_server("127.0.0.1:0", &root, None)
-        .expect("start_mcp_http_server");
+    let http_mcp =
+        runidbg_arm64_emu_tracer::script::mcp::start_mcp_http_server("127.0.0.1:0", &root, None)
+            .expect("start_mcp_http_server");
     let mcp_addr = http_mcp.local_addr();
 
     let ping_req = json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }).to_string();
@@ -958,10 +1033,8 @@ fn test_mcp_tt_trace_slice_threads_and_run_threads() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut server = McpServer::new(&root, None).expect("McpServer::new");
 
-    let work_dir = std::env::temp_dir().join(format!(
-        "runidbg_mcp_slice_e2e_{}",
-        std::process::id()
-    ));
+    let work_dir =
+        std::env::temp_dir().join(format!("runidbg_mcp_slice_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work_dir);
     std::fs::create_dir_all(&work_dir).expect("create temp work_dir");
 
@@ -1091,7 +1164,10 @@ fn test_mcp_tt_trace_slice_threads_and_run_threads() {
     assert!(end_insn >= 1);
     assert_eq!(r["seek0Insn"], 0);
     assert_eq!(r["cursorAfterDirect"], end_insn);
-    assert_eq!(r["cursorAfterIndependent"], 0, "independent handle slice must not disturb S.tt cursor");
+    assert_eq!(
+        r["cursorAfterIndependent"], 0,
+        "independent handle slice must not disturb S.tt cursor"
+    );
     assert_eq!(r["singleSlice"]["perThread"], false);
     assert!(r["singleSlice"]["recordedInsns"].as_u64().unwrap() >= 1);
     let single_idx = r["singleSlice"]["idxPath"].as_str().expect("idxPath");
@@ -1105,7 +1181,12 @@ fn test_mcp_tt_trace_slice_threads_and_run_threads() {
     assert_eq!(r["threadsRaw"][0]["tid"], 0);
 
     assert_eq!(r["ptSlice"]["perThread"], true);
-    assert!(r["ptSlice"]["threads"][0]["recordedInsns"].as_u64().unwrap() >= 1);
+    assert!(
+        r["ptSlice"]["threads"][0]["recordedInsns"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
     let first_tid = r["firstTid"].as_u64().expect("first tid");
     assert!(per_thread_dir.join("threads.json").is_file());
     assert!(per_thread_rtrace.is_file());
@@ -1117,24 +1198,35 @@ fn test_mcp_tt_trace_slice_threads_and_run_threads() {
 
     let dir_lines = r["inspectDir"]["lines"].as_array().expect("lines array");
     assert!(
-        dir_lines.iter().any(|l| l.as_str().unwrap_or("").contains("[SIMD]")),
+        dir_lines
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("[SIMD]")),
         "expected [SIMD] line in dump: {dir_lines:?}"
     );
     assert!(
-        dir_lines.iter().any(|l| l.as_str().unwrap_or("").contains("[NZCV]")),
+        dir_lines
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("[NZCV]")),
         "expected [NZCV] line in dump: {dir_lines:?}"
     );
     assert!(
-        r["inspectDir"]["simdDeltas"].as_array().is_some_and(|a| !a.is_empty()),
+        r["inspectDir"]["simdDeltas"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "expected structured simdDeltas: {}",
         r["inspectDir"]
     );
     assert!(
-        r["inspectDir"]["nzcv"].as_array().is_some_and(|a| !a.is_empty()),
+        r["inspectDir"]["nzcv"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "expected structured nzcv: {}",
         r["inspectDir"]
     );
-    assert_eq!(r["inspectV2"]["totalRecords"], r["inspectDir"]["totalRecords"]);
+    assert_eq!(
+        r["inspectV2"]["totalRecords"],
+        r["inspectDir"]["totalRecords"]
+    );
     assert_eq!(r["inspectV2"]["simdDeltas"], r["inspectDir"]["simdDeltas"]);
     assert_eq!(r["inspectV2"]["nzcv"], r["inspectDir"]["nzcv"]);
 
@@ -1254,11 +1346,15 @@ fn test_mcp_emu_trace_call_per_thread_dir_and_simd() {
     assert!(dumped["returned"].as_u64().unwrap() >= 6);
     let lines = dumped["lines"].as_array().expect("lines array");
     assert!(
-        lines.iter().any(|l| l.as_str().unwrap_or("").contains("[SIMD]")),
+        lines
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("[SIMD]")),
         "expected [SIMD] line in dump: {lines:?}"
     );
     assert!(
-        lines.iter().any(|l| l.as_str().unwrap_or("").contains("[NZCV]")),
+        lines
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("[NZCV]")),
         "expected [NZCV] line in dump: {lines:?}"
     );
     let simd_deltas = dumped["simdDeltas"].as_array().expect("simdDeltas");
@@ -1270,7 +1366,8 @@ fn test_mcp_emu_trace_call_per_thread_dir_and_simd() {
     );
     let nzcv = dumped["nzcv"].as_array().expect("nzcv");
     assert!(
-        nzcv.iter().any(|n| n["nzcv"] == json!(0x6000_0000u64) && n["flags"] == json!("-ZC-")),
+        nzcv.iter()
+            .any(|n| n["nzcv"] == json!(0x6000_0000u64) && n["flags"] == json!("-ZC-")),
         "expected NZCV -ZC- in nzcv, got: {nzcv:?}"
     );
 

@@ -113,7 +113,8 @@ impl EventLogBus {
 
     #[inline]
     pub fn set_record_uc_handle(&self, handle: *mut unicorn_engine::hook::sys::uc_engine) {
-        self.record_uc_handle.store(handle as usize, Ordering::Release);
+        self.record_uc_handle
+            .store(handle as usize, Ordering::Release);
     }
 
     #[inline]
@@ -239,12 +240,17 @@ impl EventLogBus {
     #[inline]
     pub fn dec_insn_on_crash(&self) {
         let cur = self.cur_insn.load(Ordering::Relaxed);
-        self.cur_insn.store(cur.saturating_sub(1), Ordering::Relaxed);
+        self.cur_insn
+            .store(cur.saturating_sub(1), Ordering::Relaxed);
     }
 
     pub fn set_live_fork(&self, live: bool) {
         if let Ok(mut g) = self.inner.lock() {
-            g.mode = if live { BusMode::LiveFork } else { BusMode::Replay };
+            g.mode = if live {
+                BusMode::LiveFork
+            } else {
+                BusMode::Replay
+            };
         }
     }
 

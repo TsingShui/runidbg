@@ -254,7 +254,16 @@ impl TraceReader {
             }
             let start_lo = start_addr.saturating_sub((pat_len - 1) as u64);
             let start_hi = start_addr.saturating_add((write_len.saturating_sub(1)) as u64);
-            check_range(mem, start_lo, start_hi, seq, pc, hits, dedup_seq, dedup_addrs)
+            check_range(
+                mem,
+                start_lo,
+                start_hi,
+                seq,
+                pc,
+                hits,
+                dedup_seq,
+                dedup_addrs,
+            )
         };
 
         let mut i = 0usize;
@@ -691,11 +700,15 @@ impl TraceReader {
         let start_u128 = addr as u128;
 
         // 辅助：解析写入类扩展记录（MemWrite/HleMemset/HleMemcpy/HleSource）的覆盖字节区间，并推进配套 HleMeta 下标
-        let decode_write_span = |rec: ExtRecord, i: &mut usize, limit: usize| -> Option<(u64, u64)> {
+        let decode_write_span = |rec: ExtRecord,
+                                 i: &mut usize,
+                                 limit: usize|
+         -> Option<(u64, u64)> {
             match ExtKind::from_u8(rec.kind) {
                 Some(ExtKind::MemWrite) => Some((rec.addr, (rec.size_or_reg as u64).clamp(1, 8))),
-                Some(ExtKind::HleMemset) => (rec.addr != 0 && rec.value > 0)
-                    .then_some((rec.addr, rec.value)),
+                Some(ExtKind::HleMemset) => {
+                    (rec.addr != 0 && rec.value > 0).then_some((rec.addr, rec.value))
+                }
                 Some(ExtKind::HleMemcpy) => {
                     let hlen = if *i + 1 < limit {
                         let next = read_packed::<ExtRecord>(mmap, *i + 1);
@@ -827,9 +840,8 @@ impl TraceReader {
             return out;
         }
         // 每个目标字节槽位当前追寻的物理地址（None 表示已解出具体字节值或超出 u64 边界）
-        let mut cur_addr: Vec<Option<u64>> = (0..len)
-            .map(|off| addr.checked_add(off as u64))
-            .collect();
+        let mut cur_addr: Vec<Option<u64>> =
+            (0..len).map(|off| addr.checked_add(off as u64)).collect();
         let mut remaining = cur_addr.iter().filter(|a| a.is_some()).count();
 
         let mut i = end_idx;
@@ -949,5 +961,4 @@ impl TraceReader {
         }
         out
     }
-
 }

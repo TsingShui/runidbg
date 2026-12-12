@@ -9,11 +9,7 @@ use runidbg_arm64_emu_tracer::tracer::TraceLevel;
 use runidbg_arm64_emu_tracer::AndroidEmulator;
 
 fn temp_tape_path(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "runidbg_test_{}_{}.rtape",
-        tag,
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("runidbg_test_{}_{}.rtape", tag, std::process::id()))
 }
 
 #[test]
@@ -25,11 +21,11 @@ fn tape_multi_checkpoint_delta_and_rewind() {
         .package_name("com.example.tape")
         .build()
         .unwrap();
-    let zstd = emu
-        .load_library("samples/libzstd-jni-1.5.7-28.so")
-        .unwrap();
+    let zstd = emu.load_library("samples/libzstd-jni-1.5.7-28.so").unwrap();
     let buf_addr = emu.cpu_mut().get_data_mut().mem.alloc_heap(64).unwrap();
-    emu.cpu_mut().mem_write(buf_addr, b"BEFORE_MUTATION!").unwrap();
+    emu.cpu_mut()
+        .mem_write(buf_addr, b"BEFORE_MUTATION!")
+        .unwrap();
     emu.jni_mut()
         .set_static_field("com/test/TapeState", "counter", JValue::Int(100));
     emu.vfs_mut()
@@ -42,7 +38,9 @@ fn tape_multi_checkpoint_delta_and_rewind() {
     assert_eq!(summary0.checkpoints[0].label, "cp0_init");
 
     // 变更堆内存、JNI 静态字段、VFS 文件，并运行一次真实 ZSTD 压缩解压
-    emu.cpu_mut().mem_write(buf_addr, b"AFTER_MUTATION!!").unwrap();
+    emu.cpu_mut()
+        .mem_write(buf_addr, b"AFTER_MUTATION!!")
+        .unwrap();
     emu.jni_mut()
         .set_static_field("com/test/TapeState", "counter", JValue::Int(200));
     emu.vfs_mut()
@@ -210,10 +208,12 @@ fn tape_cross_backend_relay_dynarmic_and_unicorn_with_trace() {
             .expect("zstd module must be restored from tape");
 
         uc_emu
-            .set_tracer(runidbg_arm64_emu_tracer::tracer::BinaryTracer::new_in_memory_with_level(
-                262_144,
-                TraceLevel::Fast,
-            ))
+            .set_tracer(
+                runidbg_arm64_emu_tracer::tracer::BinaryTracer::new_in_memory_with_level(
+                    262_144,
+                    TraceLevel::Fast,
+                ),
+            )
             .unwrap();
         let comp_len = uc_emu
             .call_symbol(
@@ -430,7 +430,9 @@ fn tape_delta_chain_zero_unmap_remap_mprotect_and_duplicate_label() {
         emu.cpu_mut().get_data_mut().mem = mem;
         addr
     };
-    emu.cpu_mut().mem_write(region_a, b"PAGE_A_V0_NONZERO").unwrap();
+    emu.cpu_mut()
+        .mem_write(region_a, b"PAGE_A_V0_NONZERO")
+        .unwrap();
     emu.cpu_mut()
         .mem_write(region_a + 0x1000, b"PAGE_A2_V0_DATA!!")
         .unwrap();
@@ -455,8 +457,12 @@ fn tape_delta_chain_zero_unmap_remap_mprotect_and_duplicate_label() {
         emu.cpu_mut().get_data_mut().mem = mem;
         addr
     };
-    emu.cpu_mut().mem_write(region_a, b"PAGE_A_V1_UPDATED").unwrap();
-    emu.cpu_mut().mem_write(region_b, b"REGION_B_V1_ALIVE").unwrap();
+    emu.cpu_mut()
+        .mem_write(region_a, b"PAGE_A_V1_UPDATED")
+        .unwrap();
+    emu.cpu_mut()
+        .mem_write(region_b, b"REGION_B_V1_ALIVE")
+        .unwrap();
     let cp1 = emu.append_tape_checkpoint(&tape_path, "cp1_map_b").unwrap();
     assert!(cp1.is_delta);
     assert!(cp1.stored_pages >= 2);
@@ -476,14 +482,23 @@ fn tape_delta_chain_zero_unmap_remap_mprotect_and_duplicate_label() {
             runidbg_arm64_emu_tracer::memory::MemoryManager::new(0, 0),
         );
         mem.munmap(emu.cpu_mut(), region_b, 0x1000).unwrap();
-        mem.mprotect(emu.cpu_mut(), region_a, 0x2000, Prot::READ).unwrap();
+        mem.mprotect(emu.cpu_mut(), region_a, 0x2000, Prot::READ)
+            .unwrap();
         emu.cpu_mut().get_data_mut().mem = mem;
     }
     let cp2 = emu
         .append_tape_checkpoint(&tape_path, "cp2_zero_unmap_ro")
         .unwrap();
-    assert!(cp2.zeroed_pages >= 1, "expected zeroed_pages >= 1, got {}", cp2.zeroed_pages);
-    assert!(cp2.removed_pages >= 1, "expected removed_pages >= 1, got {}", cp2.removed_pages);
+    assert!(
+        cp2.zeroed_pages >= 1,
+        "expected zeroed_pages >= 1, got {}",
+        cp2.zeroed_pages
+    );
+    assert!(
+        cp2.removed_pages >= 1,
+        "expected removed_pages >= 1, got {}",
+        cp2.removed_pages
+    );
 
     // CP3 (DELTA): 重新在 region_b 映射并写入全新数据
     {
@@ -502,8 +517,12 @@ fn tape_delta_chain_zero_unmap_remap_mprotect_and_duplicate_label() {
         .unwrap();
         emu.cpu_mut().get_data_mut().mem = mem;
     }
-    emu.cpu_mut().mem_write(region_b, b"REGION_B_V3_REBORN").unwrap();
-    let cp3 = emu.append_tape_checkpoint(&tape_path, "cp3_remap_b").unwrap();
+    emu.cpu_mut()
+        .mem_write(region_b, b"REGION_B_V3_REBORN")
+        .unwrap();
+    let cp3 = emu
+        .append_tape_checkpoint(&tape_path, "cp3_remap_b")
+        .unwrap();
     assert_eq!(cp3.index, 3);
 
     // 乱序穿梭验证：CP3 -> CP0 -> CP2 -> CP1 -> CP3
@@ -570,7 +589,9 @@ fn tape_corrupted_malformed_rejection_and_eventlog_forward_compat() {
     // 1. 0 字节占位文件允许 append_tape_checkpoint 自动初始化为 BASE 磁带
     std::fs::write(&base_tape_path, b"").unwrap();
     let emu = AndroidEmulator::builder().build().unwrap();
-    let cp0 = emu.append_tape_checkpoint(&base_tape_path, "from_empty").unwrap();
+    let cp0 = emu
+        .append_tape_checkpoint(&base_tape_path, "from_empty")
+        .unwrap();
     assert!(!cp0.is_delta);
     assert_eq!(cp0.label, "from_empty");
     let valid_bytes = std::fs::read(&base_tape_path).unwrap();
@@ -714,16 +735,21 @@ fn tape_subsystems_vfs_fds_net_regs_and_shared_pt_load_perms() {
     let q31_val: u128 = 0xCAFE_BABE_DEAD_BEEF_1122_3344_5566_7788;
     emu.cpu_mut().reg_write_q(0, q0_val).unwrap();
     emu.cpu_mut().reg_write_q(31, q31_val).unwrap();
-    emu.cpu_mut().reg_write(RegisterARM64::NZCV, 0xA000_0000).unwrap();
-    emu.cpu_mut().reg_write(RegisterARM64::TPIDR_EL0, 0x1234_5678).unwrap();
+    emu.cpu_mut()
+        .reg_write(RegisterARM64::NZCV, 0xA000_0000)
+        .unwrap();
+    emu.cpu_mut()
+        .reg_write(RegisterARM64::TPIDR_EL0, 0x1234_5678)
+        .unwrap();
 
     // 4. JNI 自定义对象实例字段
-    let obj = emu.jni_mut().objects.add_local(
-        runidbg_arm64_emu_tracer::jni::JObject::Custom {
+    let obj = emu
+        .jni_mut()
+        .objects
+        .add_local(runidbg_arm64_emu_tracer::jni::JObject::Custom {
             class_name: "com/example/Box".to_string(),
             fields: std::collections::HashMap::new(),
-        },
-    );
+        });
     emu.jni_mut()
         .set_instance_field(obj, "secret", JValue::Long(9876543210));
     emu.jni_mut().objects.new_global(obj);
@@ -738,7 +764,10 @@ fn tape_subsystems_vfs_fds_net_regs_and_shared_pt_load_perms() {
     assert_eq!(tail, b"6789");
     // 验证 VirtualNic 保留
     assert_eq!(emu2.vfs().net.config.nic.name, "eth9");
-    assert_eq!(emu2.vfs().net.config.nic.mac, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x09]);
+    assert_eq!(
+        emu2.vfs().net.config.nic.mac,
+        [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x09]
+    );
     assert_eq!(emu2.vfs().net.config.nic.ipv4, [10, 42, 0, 7]);
     // 验证寄存器（Q0/Q31/NZCV/TPIDR_EL0）精确还原
     assert_eq!(emu2.cpu().reg_read_q(0).unwrap(), q0_val);
@@ -834,8 +863,14 @@ fn tape_gdb_resume_preserves_lr_and_cross_backend_symbol_debug() {
         dyn_emu.cpu_mut().mem_write(code_addr, &bytes).unwrap();
         dyn_emu.cpu_mut().reg_write(RegisterARM64::X0, 10).unwrap();
         dyn_emu.cpu_mut().reg_write(RegisterARM64::X1, 32).unwrap();
-        dyn_emu.cpu_mut().reg_write(RegisterARM64::LR, fake_caller_lr).unwrap();
-        dyn_emu.cpu_mut().reg_write(RegisterARM64::PC, code_addr).unwrap();
+        dyn_emu
+            .cpu_mut()
+            .reg_write(RegisterARM64::LR, fake_caller_lr)
+            .unwrap();
+        dyn_emu
+            .cpu_mut()
+            .reg_write(RegisterARM64::PC, code_addr)
+            .unwrap();
         dyn_emu.save_tape(&tape_path, "mid_fn").unwrap();
     }
 
@@ -1021,9 +1056,7 @@ fn tape_hypervisor_cross_backend_relay_and_trace() {
     let mut hv_emu = match probe {
         Ok(e) => e,
         Err(err) => {
-            eprintln!(
-                "[skip] Hypervisor.framework entitlement not signed on test binary: {err}"
-            );
+            eprintln!("[skip] Hypervisor.framework entitlement not signed on test binary: {err}");
             return;
         }
     };
@@ -1050,7 +1083,12 @@ fn tape_hypervisor_cross_backend_relay_and_trace() {
         .mem
         .alloc_heap(payload.len() as u64)
         .unwrap();
-    let dst = hv_emu.cpu_mut().get_data_mut().mem.alloc_heap(bound).unwrap();
+    let dst = hv_emu
+        .cpu_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(bound)
+        .unwrap();
     let out = hv_emu
         .cpu_mut()
         .get_data_mut()

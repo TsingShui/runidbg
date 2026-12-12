@@ -346,7 +346,9 @@ fn official_chromium_cronet_143_full_lifecycle() {
     assert_eq!(emu.call_jni_onload(&module).unwrap(), Some(0x0001_0006));
     assert!(emu.jni().registered_natives.len() >= 100);
 
-    let engine = emu.call_symbol(&module, "Cronet_Engine_Create", &[]).unwrap();
+    let engine = emu
+        .call_symbol(&module, "Cronet_Engine_Create", &[])
+        .unwrap();
     assert_ne!(engine, 0);
     let ver_ptr = emu
         .call_symbol(&module, "Cronet_Engine_GetVersionString", &[engine])
@@ -378,7 +380,11 @@ fn official_chromium_cronet_143_full_lifecycle() {
     )
     .unwrap();
     let got_lang_ptr = emu
-        .call_symbol(&module, "Cronet_EngineParams_accept_language_get", &[params])
+        .call_symbol(
+            &module,
+            "Cronet_EngineParams_accept_language_get",
+            &[params],
+        )
         .unwrap();
     assert_eq!(
         read_guest_cstr(emu.uc(), got_lang_ptr, 128),
@@ -392,7 +398,9 @@ fn official_chromium_cronet_143_full_lifecycle() {
     emu.call_symbol(&module, "Cronet_EngineParams_Destroy", &[params])
         .unwrap();
 
-    let buf = emu.call_symbol(&module, "Cronet_Buffer_Create", &[]).unwrap();
+    let buf = emu
+        .call_symbol(&module, "Cronet_Buffer_Create", &[])
+        .unwrap();
     assert_ne!(buf, 0);
     emu.call_symbol(&module, "Cronet_Buffer_InitWithAlloc", &[buf, 4096])
         .unwrap();

@@ -51,12 +51,9 @@ pub(super) fn with_unicorn_only<R>(
     if let Some(res) = with_active_uc(|uc| (f.take().unwrap())(uc)) {
         return res;
     }
-    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用",
-        )
-    })?;
+    let mut h = host
+        .try_borrow_mut()
+        .map_err(|_| throw_err(ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用"))?;
     let entry = h
         .emus
         .get_mut(emu_id)
@@ -279,7 +276,10 @@ pub(super) fn js_addr_to_u64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rqui
         }
         return Err(throw_err(ctx, format!("无效的地址字符串: {s}")));
     }
-    Err(throw_err(ctx, "地址必须为非负整数、BigInt 或 0x 十六进制字符串"))
+    Err(throw_err(
+        ctx,
+        "地址必须为非负整数、BigInt 或 0x 十六进制字符串",
+    ))
 }
 
 pub(super) fn js_val_to_i64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Result<i64> {
@@ -342,7 +342,10 @@ pub(super) fn js_val_to_i64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquic
         }
         return Err(throw_err(ctx, format!("无效的有符号整数字符串: {s}")));
     }
-    Err(throw_err(ctx, "数值必须为整数、BigInt 或十进制/0x十六进制字符串"))
+    Err(throw_err(
+        ctx,
+        "数值必须为整数、BigInt 或十进制/0x十六进制字符串",
+    ))
 }
 
 pub(super) fn require_nonneg_int(ctx: &Ctx<'_>, v: f64, name: &str) -> rquickjs::Result<u64> {
@@ -722,7 +725,10 @@ pub(super) fn js_field_val_to_jvalue<'js>(
     }
 }
 
-pub(super) fn jvalue_opt_to_js<'js>(ctx: &Ctx<'js>, stored: Option<JValue>) -> rquickjs::Result<Value<'js>> {
+pub(super) fn jvalue_opt_to_js<'js>(
+    ctx: &Ctx<'js>,
+    stored: Option<JValue>,
+) -> rquickjs::Result<Value<'js>> {
     match stored {
         None | Some(JValue::Void) => Ok(Value::new_null(ctx.clone())),
         Some(JValue::Boolean(b)) => Ok(Value::new_bool(ctx.clone(), b)),

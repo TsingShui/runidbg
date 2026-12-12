@@ -402,7 +402,11 @@ impl<'a> SliceLifter<'a> {
         self.arena.concat_le_bytes(&bytes)
     }
 
-    pub(super) fn apply_single_hle_event(&mut self, ev: &HleTraceEvent, synth_writes: &[ExtRecord]) {
+    pub(super) fn apply_single_hle_event(
+        &mut self,
+        ev: &HleTraceEvent,
+        synth_writes: &[ExtRecord],
+    ) {
         match ev.op {
             "memcpy" | "memmove" | "realloc_copy" => {
                 let len = ev.len.min(64 * 1024);
@@ -552,7 +556,8 @@ impl<'a> SliceLifter<'a> {
                 .collect();
             writes.sort_by_key(|e| e.addr);
             self.clear_mem_writeback_base(ops.get(2));
-            let is_q_pair = matches!(ops.first(), Some(Operand::Reg { reg, .. }) if reg.size() == 16);
+            let is_q_pair =
+                matches!(ops.first(), Some(Operand::Reg { reg, .. }) if reg.size() == 16);
             if is_q_pair {
                 if let Some(first_w) = writes.first() {
                     let base = first_w.addr;
@@ -693,7 +698,8 @@ impl<'a> SliceLifter<'a> {
                 .collect();
             reads.sort_by_key(|e| e.addr);
             self.clear_mem_writeback_base(ops.get(2));
-            let is_q_pair = matches!(ops.first(), Some(Operand::Reg { reg, .. }) if reg.size() == 16);
+            let is_q_pair =
+                matches!(ops.first(), Some(Operand::Reg { reg, .. }) if reg.size() == 16);
             if is_q_pair {
                 if let Some(first_r) = reads.first() {
                     let base = first_r.addr;
@@ -715,11 +721,7 @@ impl<'a> SliceLifter<'a> {
                 let base = first_r.addr;
                 for slot_i in 0..2 {
                     if let Some(Operand::Reg { reg: rt, .. }) = ops.get(slot_i) {
-                        let elem_bytes = if is_signed {
-                            4
-                        } else {
-                            rt.size().clamp(4, 8)
-                        };
+                        let elem_bytes = if is_signed { 4 } else { rt.size().clamp(4, 8) };
                         let addr_i = base.wrapping_add((slot_i * elem_bytes) as u64);
                         let sample_val = sample_bytes_from_reads(&reads, addr_i, elem_bytes);
                         let reg_w = (rt.size() * 8).clamp(32, 64) as u8;
@@ -750,9 +752,9 @@ impl<'a> SliceLifter<'a> {
                             let loaded = self.load_sym_bytes(cur_addr, elem_bytes, sample_val);
                             let mut lanes = self.vec_read_lanes(*r, 16, elem_bytes);
                             if lane < lanes.len() {
-                                lanes[lane] = self
-                                    .arena
-                                    .adapt_width(loaded, (elem_bytes * 8) as u8, false);
+                                lanes[lane] =
+                                    self.arena
+                                        .adapt_width(loaded, (elem_bytes * 8) as u8, false);
                                 self.vec_write_lanes(*r, &lanes, elem_bytes);
                             }
                             cur_addr = cur_addr.wrapping_add(elem_bytes as u64);
@@ -950,11 +952,7 @@ impl<'a> SliceLifter<'a> {
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let bit_off = i * elem_bytes * 8;
-            let src = if bit_off < 64 {
-                lo
-            } else {
-                hi.unwrap_or(lo)
-            };
+            let src = if bit_off < 64 { lo } else { hi.unwrap_or(lo) };
             let local_lsb = (bit_off % 64) as u8;
             let lane = if elem_bits == 64 {
                 src
@@ -991,7 +989,10 @@ impl<'a> SliceLifter<'a> {
         let lo_end = lanes.len().min(lanes_per_half);
         let lo = build_half(&mut self.arena, &lanes[..lo_end]);
         let hi = if lanes.len() > lanes_per_half {
-            build_half(&mut self.arena, &lanes[lanes_per_half..lanes.len().min(lanes_per_half * 2)])
+            build_half(
+                &mut self.arena,
+                &lanes[lanes_per_half..lanes.len().min(lanes_per_half * 2)],
+            )
         } else {
             self.arena.c(0, 64)
         };
@@ -1008,9 +1009,9 @@ impl<'a> SliceLifter<'a> {
             return false;
         };
         let dst_is_vec = vec_slot_index(*rd).is_some();
-        let src_is_vec = ops
-            .get(1)
-            .is_some_and(|o| matches!(o, Operand::Reg { reg, .. } if vec_slot_index(*reg).is_some()));
+        let src_is_vec = ops.get(1).is_some_and(
+            |o| matches!(o, Operand::Reg { reg, .. } if vec_slot_index(*reg).is_some()),
+        );
 
         if !dst_is_vec && !src_is_vec {
             return false;
@@ -1389,7 +1390,11 @@ impl<'a> SliceLifter<'a> {
             };
             let a_lanes = self.vec_read_lanes(*rn, total_b, elem_b);
             let b_lanes = self.vec_read_lanes(*rm, total_b, elem_b);
-            let op = if mnem == "add" { BvBinOp::Add } else { BvBinOp::Sub };
+            let op = if mnem == "add" {
+                BvBinOp::Add
+            } else {
+                BvBinOp::Sub
+            };
             let bits = (elem_b * 8) as u8;
             let out: Vec<NodeId> = a_lanes
                 .into_iter()
@@ -1512,12 +1517,20 @@ impl<'a> SliceLifter<'a> {
             let mut out = Vec::with_capacity(n);
             match mnem {
                 "uzp1" => {
-                    for i in (0..n).step_by(2) { out.push(a[i]); }
-                    for i in (0..n).step_by(2) { out.push(b[i]); }
+                    for i in (0..n).step_by(2) {
+                        out.push(a[i]);
+                    }
+                    for i in (0..n).step_by(2) {
+                        out.push(b[i]);
+                    }
                 }
                 "uzp2" => {
-                    for i in (1..n).step_by(2) { out.push(a[i]); }
-                    for i in (1..n).step_by(2) { out.push(b[i]); }
+                    for i in (1..n).step_by(2) {
+                        out.push(a[i]);
+                    }
+                    for i in (1..n).step_by(2) {
+                        out.push(b[i]);
+                    }
                 }
                 "zip1" => {
                     for i in 0..half {
@@ -1586,10 +1599,13 @@ impl<'a> SliceLifter<'a> {
                 if shift_bits >= dst_w {
                     return None;
                 }
-                let clear_mask = !(0xFFFFu64.wrapping_shl(u32::from(shift_bits))) & width_mask(dst_w);
+                let clear_mask =
+                    !(0xFFFFu64.wrapping_shl(u32::from(shift_bits))) & width_mask(dst_w);
                 let m = self.arena.c(clear_mask, dst_w);
                 let cleared = self.arena.binop(BvBinOp::And, cur, m, dst_w);
-                let ins = self.arena.c(imm16.wrapping_shl(u32::from(shift_bits)), dst_w);
+                let ins = self
+                    .arena
+                    .c(imm16.wrapping_shl(u32::from(shift_bits)), dst_w);
                 Some(self.arena.binop(BvBinOp::Or, cleared, ins, dst_w))
             }
             "neg" | "negs" => {
@@ -1927,15 +1943,16 @@ impl<'a> SliceLifter<'a> {
         };
         let base_slot = parse_reg_slot(regs[0].name())?;
         let idx_slot = parse_reg_slot(regs[1].name())?;
-        let idx_is_sym = self.sym_regs[idx_slot as usize].is_some()
-            || self.origin_regs.contains(&idx_slot);
-        let base_is_sym = self.sym_regs[base_slot as usize].is_some()
-            || self.origin_regs.contains(&base_slot);
+        let idx_is_sym =
+            self.sym_regs[idx_slot as usize].is_some() || self.origin_regs.contains(&idx_slot);
+        let base_is_sym =
+            self.sym_regs[base_slot as usize].is_some() || self.origin_regs.contains(&base_slot);
         if !idx_is_sym || base_is_sym {
             return None;
         }
         // 若被访问的表字节本身曾被当前切片写入（动态缓冲区而非只读表），不误判为只读 S-Box
-        if (0..u64::from(elem_bytes)).any(|off| self.sym_mem.contains_key(&eff_addr.wrapping_add(off)))
+        if (0..u64::from(elem_bytes))
+            .any(|off| self.sym_mem.contains_key(&eff_addr.wrapping_add(off)))
         {
             return None;
         }
@@ -1968,9 +1985,8 @@ impl<'a> SliceLifter<'a> {
                 _ => v & width_mask(idx_reg_w),
             })
         });
-        let base_addr = self.concrete_regs[base_slot as usize].or_else(|| {
-            sample_idx.map(|iv| eff_addr.wrapping_sub(iv.wrapping_shl(scale_shift)))
-        })?;
+        let base_addr = self.concrete_regs[base_slot as usize]
+            .or_else(|| sample_idx.map(|iv| eff_addr.wrapping_sub(iv.wrapping_shl(scale_shift))))?;
         // 校验基址 + 索引 * scale == eff_addr
         if let Some(iv) = sample_idx {
             if base_addr.wrapping_add(iv.wrapping_shl(scale_shift)) != eff_addr {
@@ -1979,12 +1995,7 @@ impl<'a> SliceLifter<'a> {
         }
         let load_w = (elem_bytes * 8).clamp(8, 64);
         let tnode = self.arena.table_load(
-            base_addr,
-            elem_bytes,
-            idx_expr,
-            load_w,
-            sample_idx,
-            sample_out,
+            base_addr, elem_bytes, idx_expr, load_w, sample_idx, sample_out,
         );
         Some(self.arena.adapt_width(tnode, reg_w, is_signed))
     }

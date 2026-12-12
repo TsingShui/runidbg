@@ -300,7 +300,11 @@ pub(super) fn register_vfs_device<'js>(
             "vfsSetTimeSpec",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, secs: Value<'js>, nanos: Value<'js>| -> rquickjs::Result<()> {
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      secs: Value<'js>,
+                      nanos: Value<'js>|
+                      -> rquickjs::Result<()> {
                     let sec = js_addr_to_u64_strict(&ctx, &secs)?;
                     let nsec = js_addr_to_u64_strict(&ctx, &nanos)?;
                     if nsec >= 1_000_000_000 {
@@ -309,7 +313,9 @@ pub(super) fn register_vfs_device<'js>(
                     let ns = sec
                         .checked_mul(1_000_000_000)
                         .and_then(|s| s.checked_add(nsec))
-                        .ok_or_else(|| throw_err(&ctx, "timespec (secs, nanos) 转换为纳秒后超出 u64 上限"))?;
+                        .ok_or_else(|| {
+                            throw_err(&ctx, "timespec (secs, nanos) 转换为纳秒后超出 u64 上限")
+                        })?;
                     let mut h = host.try_borrow_mut().map_err(|_| {
                         throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
                     })?;
@@ -366,10 +372,16 @@ pub(super) fn register_vfs_device<'js>(
                     obj.set("realtimeNs", BigInt::from_u64(ctx.clone(), realtime_ns)?)?;
                     obj.set("unixSecs", (now_ns / 1_000_000_000) as f64)?;
                     obj.set("subsecNanos", (now_ns % 1_000_000_000) as u32)?;
-                    obj.set("clockStepNs", BigInt::from_u64(ctx.clone(), vfs.clock_step_nanos())?)?;
+                    obj.set(
+                        "clockStepNs",
+                        BigInt::from_u64(ctx.clone(), vfs.clock_step_nanos())?,
+                    )?;
                     obj.set("bootNs", BigInt::from_u64(ctx.clone(), vfs.boot_clock_ns)?)?;
                     obj.set("uptimeNs", BigInt::from_u64(ctx.clone(), uptime_ns)?)?;
-                    obj.set("realtimeOffsetNs", BigInt::from_i64(ctx.clone(), vfs.realtime_offset_ns)?)?;
+                    obj.set(
+                        "realtimeOffsetNs",
+                        BigInt::from_i64(ctx.clone(), vfs.realtime_offset_ns)?,
+                    )?;
                     obj.set("useRealClock", vfs.use_real_clock)?;
                     Ok(obj)
                 },
@@ -383,7 +395,10 @@ pub(super) fn register_vfs_device<'js>(
             "vfsAdvanceTimeNanos",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, delta_ns: Value<'js>| -> rquickjs::Result<BigInt<'js>> {
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      delta_ns: Value<'js>|
+                      -> rquickjs::Result<BigInt<'js>> {
                     let delta = js_addr_to_u64_strict(&ctx, &delta_ns)?;
                     let mut h = host.try_borrow_mut().map_err(|_| {
                         throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
@@ -449,7 +464,10 @@ pub(super) fn register_vfs_device<'js>(
             "vfsSetRealtimeOffsetNanos",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, offset_ns: Value<'js>| -> rquickjs::Result<()> {
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      offset_ns: Value<'js>|
+                      -> rquickjs::Result<()> {
                     let off = js_val_to_i64_strict(&ctx, &offset_ns)?;
                     let mut h = host.try_borrow_mut().map_err(|_| {
                         throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")

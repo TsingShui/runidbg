@@ -172,10 +172,7 @@ impl GdbServer {
     }
 
     /// 使用已绑定的 `TcpListener` 启动无损恢复 GDB RSP 调试会话（保留当前所有寄存器，便于测试 `127.0.0.1:0`）
-    pub fn serve_listener_resume(
-        emu: &mut AndroidEmulator,
-        listener: TcpListener,
-    ) -> Result<()> {
+    pub fn serve_listener_resume(emu: &mut AndroidEmulator, listener: TcpListener) -> Result<()> {
         if !emu.backend_kind().supports_gdb() {
             return Err(crate::error::EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 GDB 调试模式（GDB 仅支持 `unicorn` 后端）",
@@ -191,11 +188,7 @@ impl GdbServer {
     pub fn serve_time_travel(player: &mut TimeTravelPlayer, listen_addr: &str) -> Result<()> {
         let listener = TcpListener::bind(listen_addr)
             .with_context(|| format!("绑定时间旅行 GDB Stub 监听地址失败: {listen_addr}"))?;
-        let pc = player
-            .emu()
-            .uc()
-            .reg_read(RegisterARM64::PC)
-            .unwrap_or(0);
+        let pc = player.emu().uc().reg_read(RegisterARM64::PC).unwrap_or(0);
         tracing::info!(
             target: "runidbg::gdb",
             addr = %listener.local_addr()?,
@@ -212,7 +205,9 @@ impl GdbServer {
         player: &mut TimeTravelPlayer,
         listener: TcpListener,
     ) -> Result<()> {
-        let (stream, _peer) = listener.accept().context("接收时间旅行 GDB 客户端连接失败")?;
+        let (stream, _peer) = listener
+            .accept()
+            .context("接收时间旅行 GDB 客户端连接失败")?;
         Self::handle_time_travel_client(player, stream)
     }
 
@@ -786,17 +781,21 @@ fn handle_tt_monitor_cmd(player: &mut TimeTravelPlayer, hex_cmd: &str) -> String
                 None => Ok(1u64),
             };
             match (u64::from_str_radix(addr_clean, 16), len_res) {
-                (Ok(addr), Ok(len)) => match player.find_prev_mem_access(addr, len, WatchKind::Write) {
-                    Ok(Some(hit)) => {
-                        let loc = player.describe_location(hit.pc);
-                        format!(
+                (Ok(addr), Ok(len)) => {
+                    match player.find_prev_mem_access(addr, len, WatchKind::Write) {
+                        Ok(Some(hit)) => {
+                            let loc = player.describe_location(hit.pc);
+                            format!(
                             "Prev write to 0x{:x} ({}B) at insn #{} pc=0x{:016x} ({}) val=0x{:x}\n",
                             hit.addr, hit.size, hit.insn, hit.pc, loc, hit.value as u64
                         )
+                        }
+                        Ok(None) => {
+                            format!("No prior write to 0x{addr:x} found before current insn\n")
+                        }
+                        Err(e) => format!("Reverse watch error: {e}\n"),
                     }
-                    Ok(None) => format!("No prior write to 0x{addr:x} found before current insn\n"),
-                    Err(e) => format!("Reverse watch error: {e}\n"),
-                },
+                }
                 (Err(_), _) => format!("Invalid hex address: {addr_s}\n"),
                 (_, Err(e)) => e,
             }
@@ -845,10 +844,7 @@ fn continue_exec(emu: &mut AndroidEmulator, breakpoints: &Arc<Mutex<HashSet<u64>
         return "W00".to_string();
     }
 
-    let bps_snapshot: HashSet<u64> = breakpoints
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let bps_snapshot: HashSet<u64> = breakpoints.lock().map(|g| g.clone()).unwrap_or_default();
 
     // 若当前 PC 恰好停在某个断点上，先单步越过当前指令再继续运行
     let resume_pc = if bps_snapshot.contains(&start_pc) {
@@ -865,7 +861,10 @@ fn continue_exec(emu: &mut AndroidEmulator, breakpoints: &Arc<Mutex<HashSet<u64>
         if step_res.is_err() {
             return "S0b".to_string();
         }
-        let next = emu.uc().reg_read(RegisterARM64::PC).unwrap_or(RET_MAGIC_ADDR);
+        let next = emu
+            .uc()
+            .reg_read(RegisterARM64::PC)
+            .unwrap_or(RET_MAGIC_ADDR);
         if next == RET_MAGIC_ADDR {
             return "W00".to_string();
         }

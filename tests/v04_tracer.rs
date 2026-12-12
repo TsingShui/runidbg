@@ -23,20 +23,26 @@ fn test_dual_stream_full_trace_and_offline_reader() {
     let code_base = 0x4200_0000u64;
     let data_base = 0x4201_0000u64;
     // 仅追踪 code_base 这一页（验证地址过滤器）
-    tracer.filter_mut().allow_range(code_base, code_base + PAGE_SIZE);
+    tracer
+        .filter_mut()
+        .allow_range(code_base, code_base + PAGE_SIZE);
 
-    let mut uc = Unicorn::new_with_data(
-        Arch::ARM64,
-        Mode::LITTLE_ENDIAN,
-        TracerTestState { tracer },
-    )
-    .unwrap();
+    let mut uc =
+        Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, TracerTestState { tracer })
+            .unwrap();
     let mut mem = MemoryManager::new(0x5000_0000, 0x0100_0000);
     mem.init_heap(&mut uc).unwrap();
     CpuContext::init(&mut uc, &mut mem).unwrap();
 
-    mem.map_labeled(&mut uc, code_base, PAGE_SIZE, Prot::ALL, "[test:v04_code]", 0)
-        .unwrap();
+    mem.map_labeled(
+        &mut uc,
+        code_base,
+        PAGE_SIZE,
+        Prot::ALL,
+        "[test:v04_code]",
+        0,
+    )
+    .unwrap();
     mem.map_labeled(
         &mut uc,
         data_base,
@@ -79,7 +85,10 @@ fn test_dual_stream_full_trace_and_offline_reader() {
     // 使用离线 TraceReader 零拷贝验证双流落盘数据
     let reader = TraceReader::open(&idx_path, Some(&ext_path)).unwrap();
     assert_eq!(reader.len(), 5, "应精确记录 5 条指令");
-    assert!(reader.ext_len() >= 2, "应记录至少 1 次 MemWrite 与 1 次 MemRead");
+    assert!(
+        reader.ext_len() >= 2,
+        "应记录至少 1 次 MemWrite 与 1 次 MemRead"
+    );
 
     // 检索寄存器写入 0x1337 的记录（含执行后归属修正：应准确归属到 #0 的 MOVZ X1, #0x1337）
     let val_hits = reader.search_value(0x1337);
@@ -88,7 +97,10 @@ fn test_dual_stream_full_trace_and_offline_reader() {
     assert_eq!(attr_hits[0].0, 0, "X1=0x1337 应精确归属到第 #0 条指令 MOVZ");
     assert_eq!(attr_hits[0].2, 1, "变更寄存器应为 X1");
     let d0 = reader.reg_deltas_for(0);
-    assert!(d0.contains(&(1, 0x1337)), "reg_deltas_for(0) 应包含 X1=0x1337");
+    assert!(
+        d0.contains(&(1, 0x1337)),
+        "reg_deltas_for(0) 应包含 X1=0x1337"
+    );
 
     // 内存字节流匹配（小端 0x1337 -> [0x37, 0x13]）
     let pat_hits = reader.search_mem_bytes(&[0x37, 0x13]);
@@ -124,12 +136,9 @@ fn test_dual_stream_full_trace_and_offline_reader() {
 #[test]
 fn test_fast_trace_mode_zero_reg_diff() {
     let tracer = BinaryTracer::new_in_memory_with_level(32, TraceLevel::Fast);
-    let mut uc = Unicorn::new_with_data(
-        Arch::ARM64,
-        Mode::LITTLE_ENDIAN,
-        TracerTestState { tracer },
-    )
-    .unwrap();
+    let mut uc =
+        Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, TracerTestState { tracer })
+            .unwrap();
     let mut mem = MemoryManager::new(0x5000_0000, 0x0100_0000);
     mem.init_heap(&mut uc).unwrap();
     CpuContext::init(&mut uc, &mut mem).unwrap();

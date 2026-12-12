@@ -74,14 +74,18 @@ fn test_android_emulator_facade_and_expanded_hle() {
     assert_eq!(&out, b"sig:0a\0");
 
     // 2. 验证 pthread TLS key 创建/读写
-    assert_eq!(emu.call_address(key_create_addr, &[key_addr, 0]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(key_create_addr, &[key_addr, 0]).unwrap(),
+        0
+    );
     let mut key_bytes = [0u8; 4];
     emu.uc().mem_read(key_addr, &mut key_bytes).unwrap();
     let key = u32::from_le_bytes(key_bytes) as u64;
     assert!(key >= 1);
 
     assert_eq!(
-        emu.call_address(set_spec_addr, &[key, 0xCAFE_BABE]).unwrap(),
+        emu.call_address(set_spec_addr, &[key, 0xCAFE_BABE])
+            .unwrap(),
         0
     );
     assert_eq!(

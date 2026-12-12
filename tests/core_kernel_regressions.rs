@@ -191,7 +191,10 @@ fn test_cooperative_sys_futex_sched_yield_and_nanosleep() {
     let rc_mismatch = emu
         .call_address(fn_futex, &[mismatch_word, FUTEX_WAIT_PRIV, 99, 0, 0, 0])
         .unwrap();
-    assert_eq!(rc_mismatch, EAGAIN_NEG, "FUTEX_WAIT mismatch must return -EAGAIN");
+    assert_eq!(
+        rc_mismatch, EAGAIN_NEG,
+        "FUTEX_WAIT mismatch must return -EAGAIN"
+    );
 
     // ---- 1b. FUTEX_WAIT + FUTEX_WAKE across main & worker + cooperative SYS_sched_yield ----
     // Shared block: +0=futex_word(u32), +4=entered(u32), +8=woken(u32), +16=tid(u64), +24=retval(u64)
@@ -406,7 +409,11 @@ fn test_cooperative_sys_futex_sched_yield_and_nanosleep() {
         ),
     );
     assert_eq!(emu.call_address(driver2_pc, &[]).unwrap(), 0);
-    assert_eq!(read_u32(&emu, sb2 + 8), 0, "non-matching bitset must wake 0");
+    assert_eq!(
+        read_u32(&emu, sb2 + 8),
+        0,
+        "non-matching bitset must wake 0"
+    );
     assert_eq!(read_u32(&emu, sb2 + 12), 1, "matching bitset must wake 1");
     assert_eq!(read_u32(&emu, sb2 + 4), 2);
     assert_eq!(read_u64(&emu, sb2 + 24), 0x2222);
@@ -420,10 +427,7 @@ fn test_cooperative_sys_futex_sched_yield_and_nanosleep() {
     write_u64(&mut emu, ts_to, now_sec + 2);
     write_u64(&mut emu, ts_to + 8, 0);
     let rc_to = emu
-        .call_address(
-            fn_futex,
-            &[f_to, FUTEX_WAIT_BITSET_PRIV, 0, ts_to, 0, 0xFF],
-        )
+        .call_address(fn_futex, &[f_to, FUTEX_WAIT_BITSET_PRIV, 0, ts_to, 0, 0xFF])
         .unwrap();
     assert_eq!(
         rc_to, ETIMEDOUT_NEG,
@@ -620,7 +624,10 @@ fn test_posix_sync_primitives_and_pthread_key_destructors() {
             .unwrap(),
         0
     );
-    assert_eq!(emu.call_address(p_mutex_init, &[rec_mtx, mattr]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_mutex_init, &[rec_mtx, mattr]).unwrap(),
+        0
+    );
     assert_eq!(emu.call_address(p_mutex_lock, &[rec_mtx]).unwrap(), 0);
     assert_eq!(emu.call_address(p_mutex_lock, &[rec_mtx]).unwrap(), 0);
 
@@ -677,7 +684,10 @@ fn test_posix_sync_primitives_and_pthread_key_destructors() {
             .unwrap(),
         0
     );
-    assert_eq!(emu.call_address(p_mutex_init, &[err_mtx, mattr]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_mutex_init, &[err_mtx, mattr]).unwrap(),
+        0
+    );
     assert_eq!(emu.call_address(p_mattr_destroy, &[mattr]).unwrap(), 0);
     assert_eq!(emu.call_address(p_mutex_lock, &[err_mtx]).unwrap(), 0);
     assert_eq!(
@@ -890,7 +900,11 @@ fn test_posix_sync_primitives_and_pthread_key_destructors() {
         ),
     );
     assert_eq!(emu.call_address(rw_driver_pc, &[]).unwrap(), 0);
-    assert_eq!(read_u32(&emu, rw_sb + 64), 1, "concurrent reader must succeed");
+    assert_eq!(
+        read_u32(&emu, rw_sb + 64),
+        1,
+        "concurrent reader must succeed"
+    );
     assert_eq!(
         read_u32(&emu, rw_sb + 68) as u64,
         PTHREAD_EBUSY,
@@ -924,7 +938,11 @@ fn test_posix_sync_primitives_and_pthread_key_destructors() {
         (-1i64) as u64
     );
     let errno_ptr = emu.call_address(p_errno, &[]).unwrap();
-    assert_eq!(read_u32(&emu, errno_ptr), 11, "sem_trywait must set errno=EAGAIN");
+    assert_eq!(
+        read_u32(&emu, errno_ptr),
+        11,
+        "sem_trywait must set errno=EAGAIN"
+    );
 
     // sem_timedwait on 0 with unsignaled deadline -> -1 and errno == ETIMEDOUT (110)
     assert_eq!(emu.call_address(p_clock, &[0, ts_sem]).unwrap(), 0);
@@ -1144,7 +1162,10 @@ fn test_posix_sync_primitives_and_pthread_key_destructors() {
             dt_sentinel: .quad 0xD702CAFE12345678"
         ),
     );
-    assert_eq!(emu.call_address(p_key_create, &[key_ptr, dtor_pc]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_key_create, &[key_ptr, dtor_pc]).unwrap(),
+        0
+    );
     let key = read_u32(&emu, key_ptr) as u64;
 
     // Worker A: pthread_setspecific(key, 0xCAFE_BABE_1111_2222); return 0x7777_8888
@@ -1215,7 +1236,11 @@ fn test_posix_sync_primitives_and_pthread_key_destructors() {
         "pthread_join must receive original pthread_exit value despite destructor running"
     );
 
-    assert_eq!(read_u64(&emu, dtor_log), 2, "destructor must run for both workers");
+    assert_eq!(
+        read_u64(&emu, dtor_log),
+        2,
+        "destructor must run for both workers"
+    );
     assert_eq!(read_u64(&emu, dtor_log + 8), 0xCAFE_BABE_1111_2222);
     assert_eq!(read_u64(&emu, dtor_log + 16), 0xFEED_FACE_3333_4444);
     assert_eq!(read_u64(&emu, dtor_log + 24), 0xD702_CAFE_1234_5678);
@@ -1266,10 +1291,17 @@ fn run_rtape_v3_thread_relay_case(source_backend: BackendKind, target_backend: B
             sb + 72
         ),
     );
-    assert_eq!(emu.call_address(p_key_create, &[sb + 96, dtor_pc]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_key_create, &[sb + 96, dtor_pc]).unwrap(),
+        0
+    );
     let key = read_u32(&emu, sb + 96) as u64;
     // Set a main-thread TLS value to verify main TLS map persistence across .rtape v3
-    assert_eq!(emu.call_address(p_setspec, &[key, 0x1234_ABCD_5678]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_setspec, &[key, 0x1234_ABCD_5678])
+            .unwrap(),
+        0
+    );
 
     // Worker(arg): lock(mutex); setspecific(key, 0xDEAD_BEEF_CAFE); write arg^0x5555 to sb+64; unlock(mutex); return 0x4242_1337
     let worker_pc = code_base + 0x100;
@@ -1342,7 +1374,10 @@ fn run_rtape_v3_thread_relay_case(source_backend: BackendKind, target_backend: B
 
     // Drive the restored ready worker to completion
     let slices = restored.run_threads(2_000).expect("run_threads");
-    assert!(slices >= 1, "restored ready worker must execute at least 1 slice");
+    assert!(
+        slices >= 1,
+        "restored ready worker must execute at least 1 slice"
+    );
 
     // Verify shared memory mutation, destructor execution, and pthread_join return value
     assert_eq!(
@@ -1354,10 +1389,7 @@ fn run_rtape_v3_thread_relay_case(source_backend: BackendKind, target_backend: B
         0x0000_DEAD_BEEF_CAFE,
         "persisted pthread_key destructor must run when restored worker exits"
     );
-    assert_eq!(
-        restored.call_address(p_join, &[wtid, sb + 88]).unwrap(),
-        0
-    );
+    assert_eq!(restored.call_address(p_join, &[wtid, sb + 88]).unwrap(), 0);
     assert_eq!(read_u64(&restored, sb + 88), 0x4242_1337);
 }
 
@@ -1483,19 +1515,39 @@ fn test_optional_simd_nzcv_tracing_and_arm64_write_mask_edge_cases() {
     // (sampled on entry to k+1 by Unicorn UC_HOOK_CODE), while SIMD/NZCV deltas are attributed to k.
     // idx 6: ld1 {v5.16b}, [x0], #16 -> X0 (bit 0) writeback observed at idx 7
     let after_ld1 = r_on.get(7).unwrap();
-    assert_ne!({ after_ld1.reg_diff_mask } & (1 << 0), 0, "ld1 post-index must track X0 writeback");
+    assert_ne!(
+        { after_ld1.reg_diff_mask } & (1 << 0),
+        0,
+        "ld1 post-index must track X0 writeback"
+    );
     // idx 7: st1 {v5.16b}, [x1], #16 -> X1 (bit 1) writeback observed at idx 8
     let after_st1 = r_on.get(8).unwrap();
-    assert_ne!({ after_st1.reg_diff_mask } & (1 << 1), 0, "st1 post-index must track X1 writeback");
+    assert_ne!(
+        { after_st1.reg_diff_mask } & (1 << 1),
+        0,
+        "st1 post-index must track X1 writeback"
+    );
     // idx 12: cmp x5, #10 -> must NOT report GPR diff at idx 13 (XZR != SP)
     let after_cmp = r_on.get(13).unwrap();
-    assert_eq!({ after_cmp.reg_diff_mask }, 0, "cmp (subs xzr) must not report GPR delta");
+    assert_eq!(
+        { after_cmp.reg_diff_mask },
+        0,
+        "cmp (subs xzr) must not report GPR delta"
+    );
     // idx 13: stp x19, x20, [sp, #-32]! -> SP (bit 31) updated at idx 14
     let after_stp = r_on.get(14).unwrap();
-    assert_ne!({ after_stp.reg_diff_mask } & (1 << 31), 0, "stp pre-index must track SP");
+    assert_ne!(
+        { after_stp.reg_diff_mask } & (1 << 31),
+        0,
+        "stp pre-index must track SP"
+    );
     // idx 14: ldp x21, x22, [sp], #32 -> SP (bit 31) updated at idx 15
     let after_ldp = r_on.get(15).unwrap();
-    assert_ne!({ after_ldp.reg_diff_mask } & (1 << 31), 0, "ldp post-index must track SP");
+    assert_ne!(
+        { after_ldp.reg_diff_mask } & (1 << 31),
+        0,
+        "ldp post-index must track SP"
+    );
     // idx 15 & 16: sub/add sp -> SP (bit 31) updated at idx 16 & 17
     assert_ne!({ r_on.get(16).unwrap().reg_diff_mask } & (1 << 31), 0);
     assert_ne!({ r_on.get(17).unwrap().reg_diff_mask } & (1 << 31), 0);
@@ -1513,22 +1565,52 @@ fn test_optional_simd_nzcv_tracing_and_arm64_write_mask_edge_cases() {
     let q2_expected = u128::from_le_bytes([0x53u8; 16]);
     let q3_expected = u128::from_le_bytes([0x11u8; 16]);
 
-    assert_eq!(r_on.simd_deltas_for(&r_on.get(0).unwrap()), vec![(0, q0_expected)]);
-    assert_eq!(r_on.simd_deltas_for(&r_on.get(1).unwrap()), vec![(1, q1_expected)]);
-    assert_eq!(r_on.simd_deltas_for(&r_on.get(2).unwrap()), vec![(2, q2_expected)]);
-    assert_eq!(r_on.simd_deltas_for(&r_on.get(3).unwrap()), vec![(3, q3_expected)]);
-    assert_eq!(r_on.simd_deltas_for(&r_on.get(5).unwrap()), vec![(4, q2_expected)]);
-    assert_eq!(r_on.simd_deltas_for(&r_on.get(6).unwrap()), vec![(5, q2_expected)]);
+    assert_eq!(
+        r_on.simd_deltas_for(&r_on.get(0).unwrap()),
+        vec![(0, q0_expected)]
+    );
+    assert_eq!(
+        r_on.simd_deltas_for(&r_on.get(1).unwrap()),
+        vec![(1, q1_expected)]
+    );
+    assert_eq!(
+        r_on.simd_deltas_for(&r_on.get(2).unwrap()),
+        vec![(2, q2_expected)]
+    );
+    assert_eq!(
+        r_on.simd_deltas_for(&r_on.get(3).unwrap()),
+        vec![(3, q3_expected)]
+    );
+    assert_eq!(
+        r_on.simd_deltas_for(&r_on.get(5).unwrap()),
+        vec![(4, q2_expected)]
+    );
+    assert_eq!(
+        r_on.simd_deltas_for(&r_on.get(6).unwrap()),
+        vec![(5, q2_expected)]
+    );
 
     // 5. Verify exact NZCV deltas via TraceReader::nzcv_delta_for
     // idx 9: subs x6, x5, #10 -> Z=1, C=1 (0x6000_0000)
-    assert_eq!(r_on.nzcv_delta_for(&r_on.get(9).unwrap()), Some(0x6000_0000));
+    assert_eq!(
+        r_on.nzcv_delta_for(&r_on.get(9).unwrap()),
+        Some(0x6000_0000)
+    );
     // idx 10: subs x7, x5, #20 -> N=1 (0x8000_0000)
-    assert_eq!(r_on.nzcv_delta_for(&r_on.get(10).unwrap()), Some(0x8000_0000));
+    assert_eq!(
+        r_on.nzcv_delta_for(&r_on.get(10).unwrap()),
+        Some(0x8000_0000)
+    );
     // idx 11: adds x8, x5, #5 -> all clear (0x0000_0000)
-    assert_eq!(r_on.nzcv_delta_for(&r_on.get(11).unwrap()), Some(0x0000_0000));
+    assert_eq!(
+        r_on.nzcv_delta_for(&r_on.get(11).unwrap()),
+        Some(0x0000_0000)
+    );
     // idx 12: cmp x5, #10 -> Z=1, C=1 (0x6000_0000)
-    assert_eq!(r_on.nzcv_delta_for(&r_on.get(12).unwrap()), Some(0x6000_0000));
+    assert_eq!(
+        r_on.nzcv_delta_for(&r_on.get(12).unwrap()),
+        Some(0x6000_0000)
+    );
 
     // 6. Verify formatted dump output includes both [SIMD] and [NZCV] lines
     let dumped = r_on.dump(0, 15, false);
@@ -1591,17 +1673,29 @@ fn test_optional_simd_nzcv_tracing_and_arm64_write_mask_edge_cases() {
 
     // idx 1: ldaddal x9, x10, [x2] -> X10 = 40 observed on entry to idx 2
     let after_ldaddal = lse_on.records()[2];
-    assert_ne!({ after_ldaddal.reg_diff_mask } & (1 << 10), 0, "ldaddal must track X10");
+    assert_ne!(
+        { after_ldaddal.reg_diff_mask } & (1 << 10),
+        0,
+        "ldaddal must track X10"
+    );
     assert_eq!({ after_ldaddal.primary_reg_id }, 10);
     assert_eq!({ after_ldaddal.primary_reg_val }, 40);
     // idx 3: swpal x11, x12, [x2] -> X12 = 47 observed on entry to idx 4
     let after_swpal = lse_on.records()[4];
-    assert_ne!({ after_swpal.reg_diff_mask } & (1 << 12), 0, "swpal must track X12");
+    assert_ne!(
+        { after_swpal.reg_diff_mask } & (1 << 12),
+        0,
+        "swpal must track X12"
+    );
     assert_eq!({ after_swpal.primary_reg_id }, 12);
     assert_eq!({ after_swpal.primary_reg_val }, 47);
     // idx 8: casal x15, x14, [x2] (mismatch: x15=999 != 250 -> x15 overwritten with old mem value 250!) observed at idx 9
     let after_casal_fail = lse_on.records()[9];
-    assert_ne!({ after_casal_fail.reg_diff_mask } & (1 << 15), 0, "casal must track Rs=X15");
+    assert_ne!(
+        { after_casal_fail.reg_diff_mask } & (1 << 15),
+        0,
+        "casal must track Rs=X15"
+    );
     assert_eq!({ after_casal_fail.primary_reg_id }, 15);
     assert_eq!({ after_casal_fail.primary_reg_val }, 250);
 
@@ -1721,7 +1815,11 @@ fn test_thread_trace_pool_shared_code_cache_and_rtrace_v2_roundtrip() {
     assert_eq!(read_u64(&emu, sb + 24), 102);
 
     let summaries = emu.flush_per_thread_tracers().unwrap();
-    assert_eq!(summaries.len(), 3, "expected main + 2 workers in ThreadTracePool");
+    assert_eq!(
+        summaries.len(),
+        3,
+        "expected main + 2 workers in ThreadTracePool"
+    );
     let tids: Vec<u64> = summaries.iter().map(|s| s.tid).collect();
     emu.disable_per_thread_tracer().unwrap();
 
@@ -2003,13 +2101,17 @@ fn test_unicorn_lse_atomics_and_unhandled_udef_fast_crash() {
     let words: [u32; 3] = [0xf8e1_0002, 0xaa02_03e0, 0xd65f_03c0];
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     emu.cpu_mut().mem_write(code_base, &bytes).unwrap();
-    let old_val = emu.call_address(code_base, &[data_base, 32]).expect("LSE ldaddal");
+    let old_val = emu
+        .call_address(code_base, &[data_base, 32])
+        .expect("LSE ldaddal");
     assert_eq!(old_val, 10);
     assert_eq!(read_u64(&emu, data_base), 42);
 
     // 2. Undefined instruction (UDF #0 = 0x0000_0000) fails fast with GuestCrash instead of spinning
     let udef_pc = code_base + 0x100;
-    emu.cpu_mut().mem_write(udef_pc, &0u32.to_le_bytes()).unwrap();
+    emu.cpu_mut()
+        .mem_write(udef_pc, &0u32.to_le_bytes())
+        .unwrap();
     let err = emu
         .call_address(udef_pc, &[])
         .expect_err("UDF #0 must fail fast with GuestCrash");

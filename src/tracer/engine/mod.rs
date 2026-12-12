@@ -4,11 +4,11 @@ mod hooks;
 mod sink_switch;
 mod tracer;
 
-pub use hooks::{attach_code_hook, attach_mem_trace_hook};
 pub(crate) use hooks::{
     attach_block_hook_range_raw, attach_code_hook_range_raw, attach_mem_trace_hook_with_active,
     merge_allow_ranges_for_unicorn, widen_ranges_to_page_start_for_block_hook,
 };
+pub use hooks::{attach_code_hook, attach_mem_trace_hook};
 pub use sink_switch::TraceSwitch;
 pub use tracer::BinaryTracer;
 
@@ -17,7 +17,6 @@ pub(crate) use fast_cache::SharedCodeCacheHandle;
 /// 单次 HLE `memcpy`/`memmove`/`memset` 拆分为 `ExtKind::MemWrite` 载荷记录的最大字节数（4 KiB = 最多 512 条 ExtRecord），
 /// 完整覆盖字符串/密钥/结构体/协议载荷，同时防止超大 `memset`/`memcpy` 冲爆 `.ext` 缓冲。
 pub const MAX_HLE_MEM_WRITE_PAYLOAD_BYTES: usize = 4096;
-
 
 #[cfg(test)]
 mod tests {
@@ -33,13 +32,25 @@ mod tests {
     fn test_decode_arm64_write_masks_simd_and_nzcv() {
         let pc = 0x1000u64;
         // MOVI v0.16b, #0x42 => 0x4F02_E440
-        assert_eq!(decode_arm64_write_masks(0x4F02_E440, pc), (0, 1 << 0, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x4F02_E440, pc),
+            (0, 1 << 0, false)
+        );
         // ADD v3.16b, v1.16b, v2.16b => 0x4E22_8423
-        assert_eq!(decode_arm64_write_masks(0x4E22_8423, pc), (0, 1 << 3, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x4E22_8423, pc),
+            (0, 1 << 3, false)
+        );
         // AESE v4.16b, v5.16b => 0x4E28_48A4
-        assert_eq!(decode_arm64_write_masks(0x4E28_48A4, pc), (0, 1 << 4, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x4E28_48A4, pc),
+            (0, 1 << 4, false)
+        );
         // LDR q7, [x0] => 0x3DC0_0007
-        assert_eq!(decode_arm64_write_masks(0x3DC0_0007, pc), (0, 1 << 7, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x3DC0_0007, pc),
+            (0, 1 << 7, false)
+        );
         // LDR q7, [x0], #16 => 0x3CC1_0407
         assert_eq!(
             decode_arm64_write_masks(0x3CC1_0407, pc),
@@ -56,19 +67,40 @@ mod tests {
             (1 << 2, (1 << 0) | (1 << 1), false)
         );
         // FMOV d5, x1 => 0x9E67_0025
-        assert_eq!(decode_arm64_write_masks(0x9E67_0025, pc), (0, 1 << 5, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x9E67_0025, pc),
+            (0, 1 << 5, false)
+        );
         // FMOV x1, d5 => 0x9E66_00A1
-        assert_eq!(decode_arm64_write_masks(0x9E66_00A1, pc), (1 << 1, 0, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x9E66_00A1, pc),
+            (1 << 1, 0, false)
+        );
         // INS v6.d[1], x3 => 0x4E18_1C66
-        assert_eq!(decode_arm64_write_masks(0x4E18_1C66, pc), (0, 1 << 6, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x4E18_1C66, pc),
+            (0, 1 << 6, false)
+        );
         // DUP v8.2d, x4 => 0x4E08_0C88
-        assert_eq!(decode_arm64_write_masks(0x4E08_0C88, pc), (0, 1 << 8, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x4E08_0C88, pc),
+            (0, 1 << 8, false)
+        );
         // EXT v9.16b, v1.16b, v2.16b, #4 => 0x6E02_2029
-        assert_eq!(decode_arm64_write_masks(0x6E02_2029, pc), (0, 1 << 9, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x6E02_2029, pc),
+            (0, 1 << 9, false)
+        );
         // ZIP1 v10.16b, v1.16b, v2.16b => 0x4E02_382A
-        assert_eq!(decode_arm64_write_masks(0x4E02_382A, pc), (0, 1 << 10, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x4E02_382A, pc),
+            (0, 1 << 10, false)
+        );
         // TBL v11.16b, {v0.16b}, v1.16b => 0x4E01_000B
-        assert_eq!(decode_arm64_write_masks(0x4E01_000B, pc), (0, 1 << 11, false));
+        assert_eq!(
+            decode_arm64_write_masks(0x4E01_000B, pc),
+            (0, 1 << 11, false)
+        );
         // ADDS x0, x1, x2 => 0xAB02_0020
         assert_eq!(decode_arm64_write_masks(0xAB02_0020, pc), (1 << 0, 0, true));
         // CMP x1, x2 (SUBS xzr, x1, x2) => 0xEB02_003F
@@ -146,7 +178,10 @@ mod tests {
         for (i, ext) in enabled.ext_records().iter().enumerate() {
             let seq = ext.seq_low32;
             if i > 0 {
-                assert!(seq >= prev_seq, "ext stream must stay monotonic in seq_low32");
+                assert!(
+                    seq >= prev_seq,
+                    "ext stream must stay monotonic in seq_low32"
+                );
             }
             prev_seq = seq;
         }
@@ -248,7 +283,10 @@ mod tests {
         assert_eq!(t.records().len(), 5);
         let r4 = t.records()[4];
         let r4_diff = r4.reg_diff_mask;
-        assert_eq!(r4_diff, 0, "switching RegDelta -> Fast -> RegDelta must not emit stale GPR delta");
+        assert_eq!(
+            r4_diff, 0,
+            "switching RegDelta -> Fast -> RegDelta must not emit stale GPR delta"
+        );
         let reader = TraceReader::from_records(t.records(), Some(t.ext_records()), Vec::new());
         let r3 = reader.get(3).unwrap();
         assert!(

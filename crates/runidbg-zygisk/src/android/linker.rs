@@ -117,10 +117,7 @@ pub fn parse_elf64_file_info(bytes: &[u8], load_base: u64, path: &str) -> Option
             max_vaddr = max_vaddr.max(v_end);
             load_segs.push((p_vaddr, p_offset, p_filesz));
             let s = load_base.wrapping_add(p_vaddr) & !0xFFF;
-            let e = load_base
-                .wrapping_add(v_end)
-                .saturating_add(0xFFF)
-                & !0xFFF;
+            let e = load_base.wrapping_add(v_end).saturating_add(0xFFF) & !0xFFF;
             load_ranges.push((s, e));
             if (p_flags & PF_X) != 0 {
                 rx_ranges.push((s, e));
@@ -182,13 +179,9 @@ pub fn parse_elf64_file_info(bytes: &[u8], load_base: u64, path: &str) -> Option
     let end = if max_vaddr == 0 {
         base
     } else {
-        load_base
-            .wrapping_add(max_vaddr)
-            .saturating_add(0xFFF)
-            & !0xFFF
+        load_base.wrapping_add(max_vaddr).saturating_add(0xFFF) & !0xFFF
     };
-    let soname = dt_soname
-        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+    let soname = dt_soname.unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
 
     Some(LoadedModuleInfo {
         path: path.to_string(),
@@ -267,10 +260,7 @@ pub fn resolve_emulated_dependency_closure<'a>(
                         if !HybridConfig::is_system_library_path(&dep_mod.path)
                             && !HybridConfig::is_cpp_runtime_library_path(&dep_mod.path)
                             && !HybridConfig::is_cpp_runtime_library_path(&dep_mod.soname)
-                            && !cfg
-                                .force_native_libs
-                                .iter()
-                                .any(|f| dep_mod.matches_lib(f))
+                            && !cfg.force_native_libs.iter().any(|f| dep_mod.matches_lib(f))
                             && !dep_mod.path.contains("runidbg_zygisk")
                             && !dep_mod.path.contains("runidbg_agent")
                             && selected.insert(dep_idx)
@@ -547,8 +537,8 @@ pub mod runtime {
             } else {
                 max_va.saturating_add(0xFFF) & !0xFFF
             };
-            let soname = dt_soname
-                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
+            let soname =
+                dt_soname.unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
 
             ctx.list.push(LoadedModuleInfo {
                 path,
@@ -616,7 +606,9 @@ pub mod runtime {
         let sym_bytes = symbol.as_bytes();
 
         let check_sym = |sym_idx: u32| -> Option<u64> {
-            let sym_va = m.symtab_va.checked_add((sym_idx as u64) * (m.syment as u64))?;
+            let sym_va = m
+                .symtab_va
+                .checked_add((sym_idx as u64) * (m.syment as u64))?;
             if !vma_range_readable(vmas, sym_va, 24) {
                 return None;
             }
@@ -655,17 +647,19 @@ pub mod runtime {
                 let bloom_idx = ((h / 64) % bloom_size) as u64;
                 if vma_range_readable(vmas, bloom_va + bloom_idx * 8, 8) {
                     // SAFETY: 已校验可读
-                    let word = unsafe { ptr::read_unaligned((bloom_va + bloom_idx * 8) as *const u64) };
-                    let mask = (1u64 << (h % 64))
-                        | (1u64 << ((u64::from(h) >> (bloom_shift & 63)) % 64));
+                    let word =
+                        unsafe { ptr::read_unaligned((bloom_va + bloom_idx * 8) as *const u64) };
+                    let mask =
+                        (1u64 << (h % 64)) | (1u64 << ((u64::from(h) >> (bloom_shift & 63)) % 64));
                     if (word & mask) == mask {
                         let buckets_va = bloom_va + (bloom_size as u64) * 8;
                         let chains_va = buckets_va + (nbuckets as u64) * 4;
                         let b_idx = (h % nbuckets) as u64;
                         if vma_range_readable(vmas, buckets_va + b_idx * 4, 4) {
                             // SAFETY: 已校验可读
-                            let mut sym_idx =
-                                unsafe { ptr::read_unaligned((buckets_va + b_idx * 4) as *const u32) };
+                            let mut sym_idx = unsafe {
+                                ptr::read_unaligned((buckets_va + b_idx * 4) as *const u32)
+                            };
                             if sym_idx >= symoffset {
                                 for _ in 0..4096 {
                                     let Some(chain_off) = sym_idx.checked_sub(symoffset) else {
@@ -908,28 +902,31 @@ pub mod runtime {
 
         for spec in &cfg.hooks {
             let backend_override = spec.backend_override();
-            let (lib_pat, hook_label, resolved_mod_and_pc): (&str, String, Option<(&LoadedModuleInfo, u64)>) =
-                match spec {
-                    HookTargetSpec::JniOnLoad { lib, .. } => {
-                        let found = modules.iter().find(|m| m.matches_lib(lib)).and_then(|m| {
-                            lookup_elf64_symbol_in_memory(m, "JNI_OnLoad", &vmas).map(|pc| (m, pc))
-                        });
-                        (lib.as_str(), format!("{lib}!JNI_OnLoad"), found)
-                    }
-                    HookTargetSpec::Symbol { lib, symbol, .. } => {
-                        let found = modules.iter().find(|m| m.matches_lib(lib)).and_then(|m| {
-                            lookup_elf64_symbol_in_memory(m, symbol, &vmas).map(|pc| (m, pc))
-                        });
-                        (lib.as_str(), format!("{lib}!{symbol}"), found)
-                    }
-                    HookTargetSpec::Offset { lib, offset, .. } => {
-                        let found = modules
-                            .iter()
-                            .find(|m| m.matches_lib(lib))
-                            .map(|m| (m, m.base.wrapping_add(*offset)));
-                        (lib.as_str(), format!("{lib}+0x{offset:x}"), found)
-                    }
-                };
+            let (lib_pat, hook_label, resolved_mod_and_pc): (
+                &str,
+                String,
+                Option<(&LoadedModuleInfo, u64)>,
+            ) = match spec {
+                HookTargetSpec::JniOnLoad { lib, .. } => {
+                    let found = modules.iter().find(|m| m.matches_lib(lib)).and_then(|m| {
+                        lookup_elf64_symbol_in_memory(m, "JNI_OnLoad", &vmas).map(|pc| (m, pc))
+                    });
+                    (lib.as_str(), format!("{lib}!JNI_OnLoad"), found)
+                }
+                HookTargetSpec::Symbol { lib, symbol, .. } => {
+                    let found = modules.iter().find(|m| m.matches_lib(lib)).and_then(|m| {
+                        lookup_elf64_symbol_in_memory(m, symbol, &vmas).map(|pc| (m, pc))
+                    });
+                    (lib.as_str(), format!("{lib}!{symbol}"), found)
+                }
+                HookTargetSpec::Offset { lib, offset, .. } => {
+                    let found = modules
+                        .iter()
+                        .find(|m| m.matches_lib(lib))
+                        .map(|m| (m, m.base.wrapping_add(*offset)));
+                    (lib.as_str(), format!("{lib}+0x{offset:x}"), found)
+                }
+            };
             let _ = lib_pat;
 
             let Some((m, raw_pc)) = resolved_mod_and_pc else {
@@ -1248,10 +1245,10 @@ pub mod runtime {
                 };
                 let fn_va = untag_tbi(m.fn_ptr as usize as u64);
 
-                let mut found_mod = router
-                    .read()
-                    .ok()
-                    .and_then(|r| r.find_emulated_module(fn_va).map(|em| (em.name.clone(), em.base)));
+                let mut found_mod = router.read().ok().and_then(|r| {
+                    r.find_emulated_module(fn_va)
+                        .map(|em| (em.name.clone(), em.base))
+                });
 
                 // 若该 .so 尚在 .init_array 期间注册（未及返回 dlopen），先即时刷新一次模块扫描！
                 if found_mod.is_none() && !refreshed_once {

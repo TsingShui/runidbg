@@ -11,11 +11,7 @@ use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::RegisterARM64;
 
 fn temp_trace_paths(tag: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_dx_test_{}_{}",
-        tag,
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_dx_test_{}_{}", tag, std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     (dir.join("trace.idx"), dir.join("trace.ext"))
 }
@@ -49,7 +45,10 @@ fn write_insns(emu: &mut AndroidEmulator, base: u64, insns: &[u32]) {
 #[test]
 fn test_hle_trace_recording_and_omniscient_query() {
     let (idx_path, ext_path) = temp_trace_paths("hle_query");
-    let mut emu = AndroidEmulator::builder().hle_accel(true).build().expect("emu");
+    let mut emu = AndroidEmulator::builder()
+        .hle_accel(true)
+        .build()
+        .expect("emu");
 
     // 分配代码页与数据页
     let code_base: u64 = 0x4100_0000;
@@ -130,15 +129,18 @@ fn test_hle_trace_recording_and_omniscient_query() {
     let reader = TraceReader::open(&idx_path, Some(&ext_path)).expect("open trace");
     let hle = reader.hle_events();
     assert!(
-        hle.iter().any(|e| e.op == "malloc" && e.dst == p1 && e.len == 64),
+        hle.iter()
+            .any(|e| e.op == "malloc" && e.dst == p1 && e.len == 64),
         "missing malloc(p1): {hle:?}"
     );
     assert!(
-        hle.iter().any(|e| e.op == "memcpy" && e.dst == p2 && e.src == p1 && e.len == 16),
+        hle.iter()
+            .any(|e| e.op == "memcpy" && e.dst == p2 && e.src == p1 && e.len == 16),
         "missing memcpy(p2, p1, 16): {hle:?}"
     );
     assert!(
-        hle.iter().any(|e| e.op == "memset" && e.dst == p1 && e.src == 0xAA && e.len == 16),
+        hle.iter()
+            .any(|e| e.op == "memset" && e.dst == p1 && e.src == 0xAA && e.len == 16),
         "missing memset(p1, 0xaa, 16): {hle:?}"
     );
     assert!(
@@ -193,7 +195,10 @@ fn test_hle_trace_recording_and_omniscient_query() {
 #[test]
 fn test_offline_taint_forward_and_backward_with_stack_reuse_and_hle_memcpy() {
     let (idx_path, ext_path) = temp_trace_paths("taint_slicing");
-    let mut emu = AndroidEmulator::builder().hle_accel(true).build().expect("emu");
+    let mut emu = AndroidEmulator::builder()
+        .hle_accel(true)
+        .build()
+        .expect("emu");
 
     let code_base: u64 = 0x4200_0000;
     let data_base: u64 = 0x4210_0000;
@@ -315,7 +320,9 @@ fn test_offline_taint_forward_and_backward_with_stack_reuse_and_hle_memcpy() {
     );
     // 关键断言：tmp_slot 被无关常量覆写后，最终不再携带污点！
     assert!(
-        !fwd.tainted_mem_ranges.iter().any(|&(a, _, _)| a == tmp_slot),
+        !fwd.tainted_mem_ranges
+            .iter()
+            .any(|&(a, _, _)| a == tmp_slot),
         "reused tmp_slot must NOT remain tainted after unrelated overwrite: {:?}",
         fwd.tainted_mem_ranges
     );
@@ -390,9 +397,7 @@ fn test_dual_run_trace_diff() {
     let run_once = |x0_in: u64, ip: &PathBuf, ep: &PathBuf| {
         let mut emu = AndroidEmulator::builder().build().expect("emu");
         let code_base: u64 = 0x4300_0000;
-        emu.cpu_mut()
-            .mem_map(code_base, 0x4000, Prot::ALL)
-            .unwrap();
+        emu.cpu_mut().mem_map(code_base, 0x4000, Prot::ALL).unwrap();
         // add x1, x0, #1
         // cmp x0, #0
         // b.eq +8 (skip next insn)
@@ -658,7 +663,8 @@ fn test_mcp_trace_taint_query_diff() {
     let hits = exec_js(
         &mut server,
         2,
-        "const h = S.tr.query({ value: '0x11223345', width: 4 }); S.tr.close(); return h;".to_string(),
+        "const h = S.tr.query({ value: '0x11223345', width: 4 }); S.tr.close(); return h;"
+            .to_string(),
     );
     let hits_arr = hits.as_array().unwrap();
     assert!(!hits_arr.is_empty());
@@ -704,7 +710,10 @@ fn test_snapshot_and_rtape_preserve_host_scratch_and_freeze_layout() {
     assert_ne!(s1, s2);
     emu.restore_snapshot(&snap).expect("restore_snapshot");
     let s2_again = emu.alloc_host_scratch_for_test(256);
-    assert_eq!(s2_again, s2, "EmuSnapshot must roll back host_scratch allocator");
+    assert_eq!(
+        s2_again, s2,
+        "EmuSnapshot must roll back host_scratch allocator"
+    );
 
     // 4. 保存 cp1（包含存活的 s1/s2 与 freeze_layout=true），随后倒带回 cp0（卸载了 [host-scratch] 页）
     emu.append_tape_checkpoint(&tape_path, "cp1")
@@ -747,7 +756,9 @@ impl EmuScratchTestExt for AndroidEmulator {
             &mut self.cpu_mut().get_data_mut().mem,
             MemoryManager::new(0, 0),
         );
-        let ptr = mem.alloc_host_scratch(self.cpu_mut(), size).expect("alloc_host_scratch");
+        let ptr = mem
+            .alloc_host_scratch(self.cpu_mut(), size)
+            .expect("alloc_host_scratch");
         self.cpu_mut().get_data_mut().mem = mem;
         ptr
     }
@@ -756,7 +767,10 @@ impl EmuScratchTestExt for AndroidEmulator {
 #[test]
 fn test_taint_ldp_stp_xzr_qpair_neon_and_hle_memmove_memset() {
     let (idx_path, ext_path) = temp_trace_paths("taint_pair_neon");
-    let mut emu = AndroidEmulator::builder().hle_accel(true).build().expect("emu");
+    let mut emu = AndroidEmulator::builder()
+        .hle_accel(true)
+        .build()
+        .expect("emu");
 
     let code_base: u64 = 0x4500_0000;
     let data_base: u64 = 0x4510_0000;
@@ -834,7 +848,9 @@ fn test_taint_ldp_stp_xzr_qpair_neon_and_hle_memmove_memset() {
     emu.attach_tracer(code_base, code_base + 0x1000).unwrap();
     emu.call_address(
         code_base,
-        &[in_addr, pair_buf, q_buf, q_out, lane_out, zero_out, move_buf],
+        &[
+            in_addr, pair_buf, q_buf, q_out, lane_out, zero_out, move_buf,
+        ],
     )
     .unwrap();
     emu.tracer().flush().unwrap();
@@ -850,7 +866,9 @@ fn test_taint_ldp_stp_xzr_qpair_neon_and_hle_memmove_memset() {
 
     // 1. STP XZR, X1: slot0 (pair_buf+0..8) 绝对不能被污染
     assert!(
-        !fwd.tainted_mem_ranges.iter().any(|&(a, _, _)| a == pair_buf),
+        !fwd.tainted_mem_ranges
+            .iter()
+            .any(|&(a, _, _)| a == pair_buf),
         "XZR slot of STP must NOT be tainted: {:?}",
         fwd.tainted_mem_ranges
     );
@@ -884,7 +902,9 @@ fn test_taint_ldp_stp_xzr_qpair_neon_and_hle_memmove_memset() {
     );
     // 4. 向量自清零 EOR V1.16B, V1.16B, V1.16B 之后写入 zero_out 必须无污点！
     assert!(
-        !fwd.tainted_mem_ranges.iter().any(|&(a, _, _)| a == zero_out),
+        !fwd.tainted_mem_ranges
+            .iter()
+            .any(|&(a, _, _)| a == zero_out),
         "vector self-zero output zero_out must NOT be tainted: {:?}",
         fwd.tainted_mem_ranges
     );
@@ -984,7 +1004,9 @@ fn test_js_highbit_bigint_and_mem_read_filter_regression() {
             }};
         }})()"#
     );
-    let out = session.eval_json_string(&script).expect("regression script");
+    let out = session
+        .eval_json_string(&script)
+        .expect("regression script");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["frozenBySession"], true);
     assert_eq!(v["readHits"], 401);
@@ -1010,44 +1032,73 @@ fn test_second_pass_core_and_taint_regressions() {
     let ovf_idx = tmp.join("ovf.idx");
     let ovf_ext = tmp.join("ovf.ext");
     assert!(BinaryTracer::new_mmap(&ovf_idx, usize::MAX / 4).is_err());
-    assert!(BinaryTracer::new_dual_mmap(&ovf_idx, &ovf_ext, 1024, usize::MAX / 4, TraceLevel::Full).is_err());
+    assert!(BinaryTracer::new_dual_mmap(
+        &ovf_idx,
+        &ovf_ext,
+        1024,
+        usize::MAX / 4,
+        TraceLevel::Full
+    )
+    .is_err());
 
     // 2. resolve_sibling_ext_path 同时支持 a.idx -> a.ext 与 a.bin -> a.bin.ext
     let bin_idx = tmp.join("custom.bin");
     let bin_ext = tmp.join("custom.bin.ext");
     std::fs::write(&bin_idx, b"").unwrap();
     std::fs::write(&bin_ext, b"").unwrap();
-    assert_eq!(resolve_sibling_ext_path(&bin_idx).as_deref(), Some(bin_ext.as_path()));
+    assert_eq!(
+        resolve_sibling_ext_path(&bin_idx).as_deref(),
+        Some(bin_ext.as_path())
+    );
 
     // 3. aligned_with_header + hle_free 精确回收且不泄漏/不破坏相邻块
-    let mut emu = AndroidEmulator::builder().hle_accel(true).build().expect("emu");
+    let mut emu = AndroidEmulator::builder()
+        .hle_accel(true)
+        .build()
+        .expect("emu");
     {
         let mem = &mut emu.cpu_mut().get_data_mut().mem;
         let in_use_before = mem.heap_used();
-        let raw_a = mem.alloc_heap_aligned_with_header(32, 64).expect("aligned 64");
+        let raw_a = mem
+            .alloc_heap_aligned_with_header(32, 64)
+            .expect("aligned 64");
         let ptr_a = raw_a + 16;
         assert_eq!(ptr_a % 64, 0, "user pointer must be 64-byte aligned");
-        let raw_b = mem.alloc_heap_aligned_with_header(48, 256).expect("aligned 256");
+        let raw_b = mem
+            .alloc_heap_aligned_with_header(48, 256)
+            .expect("aligned 256");
         let ptr_b = raw_b + 16;
         assert_eq!(ptr_b % 256, 0, "user pointer must be 256-byte aligned");
         assert!(mem.hle_free(ptr_b));
         assert!(mem.hle_free(ptr_a));
-        assert_eq!(mem.heap_used(), in_use_before, "aligned blocks must be reclaimed with zero leak");
+        assert_eq!(
+            mem.heap_used(),
+            in_use_before,
+            "aligned blocks must be reclaimed with zero leak"
+        );
     }
 
     // 4. HLE asprintf + memalign 带 16B HEAPBLK1 头：free(b) 不错杀存活相邻块 a，realloc 完整保留数据
     let code_base: u64 = 0x4600_0000;
     let data_base: u64 = 0x4610_0000;
     emu.cpu_mut().mem_map(code_base, 0x4000, Prot::ALL).unwrap();
-    emu.cpu_mut().mem_map(data_base, 0x4000, Prot::READ | Prot::WRITE).unwrap();
+    emu.cpu_mut()
+        .mem_map(data_base, 0x4000, Prot::READ | Prot::WRITE)
+        .unwrap();
     let fmt_addr = data_base;
     let strp_a = data_base + 0x100;
     let strp_b = data_base + 0x108;
     emu.cpu_mut().mem_write(fmt_addr, b"hello\0").unwrap();
-    let asprintf_slot = emu.register_hle_builtin("asprintf", HleBuiltin::Asprintf).unwrap();
-    let realloc_slot = emu.register_hle_builtin("realloc", HleBuiltin::Realloc).unwrap();
+    let asprintf_slot = emu
+        .register_hle_builtin("asprintf", HleBuiltin::Asprintf)
+        .unwrap();
+    let realloc_slot = emu
+        .register_hle_builtin("realloc", HleBuiltin::Realloc)
+        .unwrap();
     let free_slot = emu.register_hle_builtin("free", HleBuiltin::Free).unwrap();
-    let memalign_slot = emu.register_hle_builtin("memalign", HleBuiltin::Memalign).unwrap();
+    let memalign_slot = emu
+        .register_hle_builtin("memalign", HleBuiltin::Memalign)
+        .unwrap();
 
     let mut insns: Vec<u32> = vec![
         0xAA1E_03FB, // mov x27, x30
@@ -1090,14 +1141,21 @@ fn test_second_pass_core_and_taint_regressions() {
         0xD65F_03C0, // ret
     ]);
     write_insns(&mut emu, code_base, &insns);
-    let realloc_ptr = emu.call_address(code_base, &[fmt_addr, strp_a, strp_b]).unwrap();
+    let realloc_ptr = emu
+        .call_address(code_base, &[fmt_addr, strp_a, strp_b])
+        .unwrap();
     let mut got = [0u8; 6];
     emu.cpu().mem_read(realloc_ptr, &mut got).unwrap();
-    assert_eq!(&got, b"hello\0", "realloc on asprintf buffer must preserve payload");
+    assert_eq!(
+        &got, b"hello\0",
+        "realloc on asprintf buffer must preserve payload"
+    );
 
     // 5. .plt 风格 BR X17 跳入 malloc：前向必须清除 X0 旧污点，反向切片必须在 hle_ret 终止不穿透到 size
     let (plt_idx, plt_ext) = temp_trace_paths("taint_plt_br");
-    let malloc_slot = emu.register_hle_builtin("malloc", HleBuiltin::Malloc).unwrap();
+    let malloc_slot = emu
+        .register_hle_builtin("malloc", HleBuiltin::Malloc)
+        .unwrap();
     let plt_code = code_base + 0x1000;
     let plt_stub = code_base + 0x1800;
     let out_slot = data_base + 0x300;
@@ -1114,7 +1172,7 @@ fn test_second_pass_core_and_taint_regressions() {
     let mut caller_insns: Vec<u32> = vec![
         0xAA1E_03FB, // mov x27, x30
         0xAA01_03F4, // mov x20, x1 (out_slot)
-        // x0 初始带污点（malloc size），通过 BL plt_stub -> BR x17 -> HLE malloc
+                     // x0 初始带污点（malloc size），通过 BL plt_stub -> BR x17 -> HLE malloc
     ];
     emit_blr_target(&mut caller_insns, plt_stub);
     caller_insns.extend_from_slice(&[
@@ -1124,7 +1182,8 @@ fn test_second_pass_core_and_taint_regressions() {
     ]);
     write_insns(&mut emu, plt_code, &caller_insns);
 
-    let tracer = BinaryTracer::new_dual_mmap(&plt_idx, &plt_ext, 4096, 16384, TraceLevel::Full).unwrap();
+    let tracer =
+        BinaryTracer::new_dual_mmap(&plt_idx, &plt_ext, 4096, 16384, TraceLevel::Full).unwrap();
     emu.set_tracer(tracer).unwrap();
     emu.attach_tracer(plt_code, plt_code + 0x1000).unwrap();
     emu.call_address(plt_code, &[64, out_slot]).unwrap();
@@ -1133,11 +1192,19 @@ fn test_second_pass_core_and_taint_regressions() {
     let reader = TraceReader::open(&plt_idx, Some(&plt_ext)).unwrap();
     let fwd = reader.taint_forward(&TaintSeed::Reg { reg_id: 0 }, &TaintOptions::default());
     assert!(
-        !fwd.tainted_mem_ranges.iter().any(|&(a, _, _)| a == out_slot),
+        !fwd.tainted_mem_ranges
+            .iter()
+            .any(|&(a, _, _)| a == out_slot),
         "BR X17 PLT malloc must clear tainted size X0 before STR [out_slot]: {:?}",
         fwd.tainted_mem_ranges
     );
-    let bwd = reader.taint_backward(&TaintSeed::Mem { addr: out_slot, len: 8 }, &TaintOptions::default());
+    let bwd = reader.taint_backward(
+        &TaintSeed::Mem {
+            addr: out_slot,
+            len: 8,
+        },
+        &TaintOptions::default(),
+    );
     assert!(
         bwd.steps.iter().any(|s| s.kind == "hle_ret"),
         "backward slice through PLT BR X17 malloc must terminate at hle_ret: {:?}",

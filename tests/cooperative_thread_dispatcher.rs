@@ -88,9 +88,7 @@ fn test_pthread_cond_timedwait_returns_etimedout_when_unsignaled() {
     write_u64(&mut emu, ts + 8, 0);
 
     // Zero other threads -> must advance virtual clock and return ETIMEDOUT (110)
-    let rc = emu
-        .call_address(p_timedwait, &[cond, mutex, ts])
-        .unwrap();
+    let rc = emu.call_address(p_timedwait, &[cond, mutex, ts]).unwrap();
     assert_eq!(rc, PTHREAD_ETIMEDOUT);
     assert_eq!(emu.call_address(p_mutex_unlock, &[mutex]).unwrap(), 0);
 
@@ -132,10 +130,20 @@ fn test_pthread_cond_timedwait_returns_etimedout_when_unsignaled() {
         &mut emu,
         worker_pc,
         &clean_asm,
-        &[other_mutex, other_cond, p_mutex_lock, p_cond_wait, p_mutex_unlock],
+        &[
+            other_mutex,
+            other_cond,
+            p_mutex_lock,
+            p_cond_wait,
+            p_mutex_unlock,
+        ],
     );
 
-    assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, worker_pc, 0]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid_ptr, 0, worker_pc, 0])
+            .unwrap(),
+        0
+    );
     let wtid = read_u64(&emu, tid_ptr);
     assert_eq!(emu.call_address(p_detach, &[wtid]).unwrap(), 0);
 
@@ -145,9 +153,7 @@ fn test_pthread_cond_timedwait_returns_etimedout_when_unsignaled() {
     write_u64(&mut emu, ts + 8, 0);
 
     assert_eq!(emu.call_address(p_mutex_lock, &[mutex]).unwrap(), 0);
-    let rc2 = emu
-        .call_address(p_timedwait, &[cond, mutex, ts])
-        .unwrap();
+    let rc2 = emu.call_address(p_timedwait, &[cond, mutex, ts]).unwrap();
     assert_eq!(rc2, PTHREAD_ETIMEDOUT);
     assert_eq!(emu.call_address(p_mutex_unlock, &[mutex]).unwrap(), 0);
 }
@@ -294,10 +300,18 @@ fn test_producer_consumer_thread_pool_and_run_threads() {
 
     // Spawn 2 detached worker pool threads
     let tid_ptr = alloc(&mut emu, 8);
-    assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, worker_pc, state]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid_ptr, 0, worker_pc, state])
+            .unwrap(),
+        0
+    );
     let tid1 = read_u64(&emu, tid_ptr);
     assert_eq!(emu.call_address(p_detach, &[tid1]).unwrap(), 0);
-    assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, worker_pc, state]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid_ptr, 0, worker_pc, state])
+            .unwrap(),
+        0
+    );
     let tid2 = read_u64(&emu, tid_ptr);
     assert_eq!(emu.call_address(p_detach, &[tid2]).unwrap(), 0);
 
@@ -403,18 +417,28 @@ fn test_producer_consumer_thread_pool_and_run_threads() {
     );
 
     let ts_buf = alloc(&mut emu, 16);
-    assert_eq!(emu.call_address(prod_pc, &[state, 100, ts_buf]).unwrap(), 307);
+    assert_eq!(
+        emu.call_address(prod_pc, &[state, 100, ts_buf]).unwrap(),
+        307
+    );
     assert_eq!(read_u32(&emu, state + 0x1c), 1);
 
     // Run a second task through the same already-parked worker pool!
-    assert_eq!(emu.call_address(prod_pc, &[state, 42, ts_buf]).unwrap(), 133);
+    assert_eq!(
+        emu.call_address(prod_pc, &[state, 42, ts_buf]).unwrap(),
+        133
+    );
 
     // Now set shutdown = 1, broadcast cond_work, and drain via explicit run_threads()
     write_u32(&mut emu, state + 0x30, 1);
     assert_eq!(emu.call_address(p_bcast, &[cond_work]).unwrap(), 0);
     let slices = emu.run_threads(2000).unwrap();
     assert!(slices >= 2, "expected both workers to wake and exit");
-    assert_eq!(emu.active_thread_count(), 1, "only main thread should remain live");
+    assert_eq!(
+        emu.active_thread_count(),
+        1,
+        "only main thread should remain live"
+    );
 }
 
 #[test]
@@ -503,8 +527,16 @@ fn test_per_thread_tls_and_pthread_specific_isolation() {
     let tid2_ptr = alloc(&mut emu, 8);
     let ret1_ptr = alloc(&mut emu, 8);
     let ret2_ptr = alloc(&mut emu, 8);
-    assert_eq!(emu.call_address(p_create, &[tid1_ptr, 0, worker_pc, 0x111]).unwrap(), 0);
-    assert_eq!(emu.call_address(p_create, &[tid2_ptr, 0, worker_pc, 0x222]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid1_ptr, 0, worker_pc, 0x111])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        emu.call_address(p_create, &[tid2_ptr, 0, worker_pc, 0x222])
+            .unwrap(),
+        0
+    );
     let tid1 = read_u64(&emu, tid1_ptr);
     let tid2 = read_u64(&emu, tid2_ptr);
     assert_ne!(tid1, tid2);
@@ -664,7 +696,11 @@ fn test_cond_timedwait_monotonic_np_with_realtime_offset() {
         ],
     );
 
-    assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, worker_pc, 0]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid_ptr, 0, worker_pc, 0])
+            .unwrap(),
+        0
+    );
     let wtid = read_u64(&emu, tid_ptr);
 
     assert_eq!(emu.call_address(p_mutex_lock, &[mutex]).unwrap(), 0);
@@ -734,7 +770,11 @@ fn test_mixed_clock_domains_sleep_does_not_skip_realtime_timedwait() {
     );
     emit_asm(&mut emu, worker_pc, &worker_asm, &[p_sleep, worker_done]);
 
-    assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, worker_pc, 0]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid_ptr, 0, worker_pc, 0])
+            .unwrap(),
+        0
+    );
     let wtid = read_u64(&emu, tid_ptr);
     assert_eq!(emu.call_address(p_detach, &[wtid]).unwrap(), 0);
 
@@ -749,9 +789,7 @@ fn test_mixed_clock_domains_sleep_does_not_skip_realtime_timedwait() {
     write_u64(&mut emu, ts, rt_sec);
     write_u64(&mut emu, ts + 8, rt_nsec);
 
-    let rc = emu
-        .call_address(p_timedwait, &[cond, mutex, ts])
-        .unwrap();
+    let rc = emu.call_address(p_timedwait, &[cond, mutex, ts]).unwrap();
     assert_eq!(rc, PTHREAD_ETIMEDOUT);
     assert_eq!(read_u32(&emu, worker_done), 0);
     assert!(emu.time_nanos() < 11_000_000_000);
@@ -784,7 +822,11 @@ fn test_worker_abort_and_exit_stop_cleanly_without_timeout() {
         );
         emit_asm(&mut emu, code_base, &worker_asm, &[p_abort]);
 
-        assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, code_base, 0]).unwrap(), 0);
+        assert_eq!(
+            emu.call_address(p_create, &[tid_ptr, 0, code_base, 0])
+                .unwrap(),
+            0
+        );
         let wtid = read_u64(&emu, tid_ptr);
         assert!(emu.call_address(p_join, &[wtid, 0]).is_ok());
     }
@@ -813,7 +855,11 @@ fn test_worker_abort_and_exit_stop_cleanly_without_timeout() {
         );
         emit_asm(&mut emu, code_base, &worker_asm, &[p_exit]);
 
-        assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, code_base, 0]).unwrap(), 0);
+        assert_eq!(
+            emu.call_address(p_create, &[tid_ptr, 0, code_base, 0])
+                .unwrap(),
+            0
+        );
         let wtid = read_u64(&emu, tid_ptr);
         assert_eq!(emu.call_address(p_join, &[wtid, 0]).unwrap(), 77);
     }
@@ -866,9 +912,17 @@ fn test_deadlock_force_wake_transfers_mutex_ownership_to_main() {
          ret",
         imm = (14 - 2) * 4
     );
-    emit_asm(&mut emu, w1_pc, &w1_asm, &[m1, p_mutex_lock, c2, p_cond_wait]);
+    emit_asm(
+        &mut emu,
+        w1_pc,
+        &w1_asm,
+        &[m1, p_mutex_lock, c2, p_cond_wait],
+    );
 
-    assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, w1_pc, 0]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid_ptr, 0, w1_pc, 0]).unwrap(),
+        0
+    );
     let w1_tid = read_u64(&emu, tid_ptr);
     assert_eq!(emu.call_address(p_detach, &[w1_tid]).unwrap(), 0);
 
@@ -908,7 +962,10 @@ fn test_deadlock_force_wake_transfers_mutex_ownership_to_main() {
         &w2_asm,
         &[m1, p_mutex_trylock, trylock_rc, p_mutex_unlock],
     );
-    assert_eq!(emu.call_address(p_create, &[tid_ptr, 0, w2_pc, 0]).unwrap(), 0);
+    assert_eq!(
+        emu.call_address(p_create, &[tid_ptr, 0, w2_pc, 0]).unwrap(),
+        0
+    );
     let w2_tid = read_u64(&emu, tid_ptr);
     assert_eq!(emu.call_address(p_join, &[w2_tid, 0]).unwrap(), 0);
     assert_eq!(read_u32(&emu, trylock_rc), 0);

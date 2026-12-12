@@ -1,6 +1,5 @@
 use crate::tracer::record::{format_ascii_hint, format_reg_name};
 
-
 const DECODED_INSN_CACHE_SIZE: usize = 16_384;
 const DECODED_INSN_CACHE_MASK: usize = DECODED_INSN_CACHE_SIZE - 1;
 

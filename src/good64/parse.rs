@@ -145,8 +145,8 @@ impl Expr {
                     .get(name)
                     .copied()
                     .ok_or_else(|| anyhow!("未定义的标签: '{name}'"))?;
-                let delta = i64::try_from(*off)
-                    .map_err(|_| anyhow!("标签偏移超出 64 位范围: {off}"))?;
+                let delta =
+                    i64::try_from(*off).map_err(|_| anyhow!("标签偏移超出 64 位范围: {off}"))?;
                 Ok(base.wrapping_add(delta as u64))
             }
         }
@@ -617,8 +617,8 @@ pub(crate) fn parse_mem_addr(ops: &[String]) -> Result<MemAddr> {
             .require_64("内存基址")?;
         base.require_gpr_or_sp("内存基址")?;
         let raw_off = parse_imm(&ops[1])?;
-        let off = i64::try_from(raw_off)
-            .map_err(|_| anyhow!("后索引偏移超出 64 位范围: {raw_off}"))?;
+        let off =
+            i64::try_from(raw_off).map_err(|_| anyhow!("后索引偏移超出 64 位范围: {raw_off}"))?;
         return Ok(MemAddr::PostIndex { base, off });
     }
 
@@ -715,8 +715,7 @@ pub(crate) fn parse_mem_addr(ops: &[String]) -> Result<MemAddr> {
         bail!("暂不支持该内存寻址格式: '{first}'");
     }
     let raw_off = parse_imm(inner_parts[1])?;
-    let off = i64::try_from(raw_off)
-        .map_err(|_| anyhow!("内存偏移超出 64 位范围: {raw_off}"))?;
+    let off = i64::try_from(raw_off).map_err(|_| anyhow!("内存偏移超出 64 位范围: {raw_off}"))?;
     if is_pre {
         Ok(MemAddr::PreIndex { base, off })
     } else {
@@ -727,11 +726,7 @@ pub(crate) fn parse_mem_addr(ops: &[String]) -> Result<MemAddr> {
 /// 解析目标分支/PC 相对地址：
 /// - `#imm` 按 **PC 相对字节偏移** 处理；
 /// - 标签或裸地址按 **绝对地址**（`target - pc`）处理。
-pub(crate) fn resolve_pc_delta(
-    tok: &str,
-    pc: u64,
-    labels: &HashMap<String, u64>,
-) -> Result<i128> {
+pub(crate) fn resolve_pc_delta(tok: &str, pc: u64, labels: &HashMap<String, u64>) -> Result<i128> {
     let trimmed = tok.trim();
     if let Some(after_hash) = trimmed.strip_prefix('#') {
         return parse_int_literal(after_hash);

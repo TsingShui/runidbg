@@ -1,5 +1,7 @@
 use anyhow::{ensure, Result};
-use runidbg_arm64_emu_tracer::jni::{JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc};
+use runidbg_arm64_emu_tracer::jni::{
+    JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc,
+};
 use runidbg_arm64_emu_tracer::AndroidEmulator;
 
 /// 捕获 MMKV 内部日志回调 `MMKV.mmkvLogImp`
@@ -117,11 +119,8 @@ fn main() -> Result<()> {
     let v_bytes = emu.new_jbyte_array(expected_bytes.clone());
     let ok = emu.call_registered_native(CLS, "encodeBytes", &[handle, k_bytes.0, v_bytes.0])?;
     ensure!(ok != 0, "encodeBytes 失败");
-    let decoded_bytes_ref = JObjectRef(emu.call_registered_native(
-        CLS,
-        "decodeBytes",
-        &[handle, k_bytes.0],
-    )?);
+    let decoded_bytes_ref =
+        JObjectRef(emu.call_registered_native(CLS, "decodeBytes", &[handle, k_bytes.0])?);
     let decoded_bytes = match emu.jni().objects.get(decoded_bytes_ref) {
         Some(JObject::ByteArray(b)) => b.clone(),
         _ => Vec::new(),
@@ -154,6 +153,8 @@ fn main() -> Result<()> {
     println!("[+] MMKV.count() = {count}, actualSize() = {actual_size} bytes");
     ensure!(count == 4, "预期 count=4，实际 {count}");
 
-    println!("[SUCCESS] 官方 Tencent libmmkv.so (v1.3.9, arm64-v8a) 全链路 AES 加密与扩容闭环验证通过!");
+    println!(
+        "[SUCCESS] 官方 Tencent libmmkv.so (v1.3.9, arm64-v8a) 全链路 AES 加密与扩容闭环验证通过!"
+    );
     Ok(())
 }

@@ -249,9 +249,9 @@ fn operand_has_lane(op: &Operand) -> bool {
 #[inline]
 fn operand_reg_slot(op: &Operand, track_sp: bool) -> Option<u8> {
     match op {
-        Operand::Reg { reg, .. }
-        | Operand::ShiftReg { reg, .. }
-        | Operand::QualReg { reg, .. } => reg_to_slot(*reg, track_sp),
+        Operand::Reg { reg, .. } | Operand::ShiftReg { reg, .. } | Operand::QualReg { reg, .. } => {
+            reg_to_slot(*reg, track_sp)
+        }
         _ => None,
     }
 }
@@ -316,9 +316,7 @@ struct DecodedSemantics {
 
 fn collect_operand_regs(op: &Operand, track_sp: bool, out: &mut Vec<u8>) {
     match op {
-        Operand::Reg { reg, .. }
-        | Operand::ShiftReg { reg, .. }
-        | Operand::QualReg { reg, .. } => {
+        Operand::Reg { reg, .. } | Operand::ShiftReg { reg, .. } | Operand::QualReg { reg, .. } => {
             if let Some(s) = reg_to_slot(*reg, track_sp) {
                 if !out.contains(&s) {
                     out.push(s);
@@ -444,7 +442,10 @@ fn classify_mnemonic(mnem: &str) -> InsnCategory {
     }
 
     // 2. 纯常量定义
-    if matches!(mnem, "movz" | "movn" | "adr" | "adrp" | "cset" | "csetm" | "mrs") {
+    if matches!(
+        mnem,
+        "movz" | "movn" | "adr" | "adrp" | "cset" | "csetm" | "mrs"
+    ) {
         return InsnCategory::ConstDef;
     }
 
@@ -1549,7 +1550,11 @@ impl TraceReader {
                 apply_hle_backward(hle, idx, seq, &mut wanted_mem, &mut push_step);
                 // 若 HLE memcpy 将需求搬运进 stop_mem_ranges，立即钉死为边界输入
                 if !opts.stop_mem_ranges.is_empty() {
-                    let to_pin: Vec<u64> = wanted_mem.iter().copied().filter(|&a| is_stop_mem(a)).collect();
+                    let to_pin: Vec<u64> = wanted_mem
+                        .iter()
+                        .copied()
+                        .filter(|&a| is_stop_mem(a))
+                        .collect();
                     for a in to_pin {
                         wanted_mem.remove(&a);
                         pinned_origin_mem.insert(a);
@@ -1569,7 +1574,10 @@ impl TraceReader {
                     let is_entropy = is_hle_entropy_or_time_reg(hle.op);
                     let src_label = if is_entropy {
                         let vstr = ret_val.map(|v| format!(" -> 0x{v:x}")).unwrap_or_default();
-                        let note = format!("[ORIGIN: HLE {}() #{seq} @ 0x{:016x}{vstr}]", hle.op, hle.pc);
+                        let note = format!(
+                            "[ORIGIN: HLE {}() #{seq} @ 0x{:016x}{vstr}]",
+                            hle.op, hle.pc
+                        );
                         origin_annotations.push(note.clone());
                         // 若命中 rand/random 起源，自动回溯最近一次 srand(seed) 调用并一并标注（lrand48 由 srand48 独立播种，不误关联 srand）
                         if matches!(hle.op, "rand" | "random") {

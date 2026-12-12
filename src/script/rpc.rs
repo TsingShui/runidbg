@@ -104,7 +104,13 @@ impl RpcMetrics {
         self.latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
     }
 
-    fn snapshot_json(&self, workers: usize, queue_len: usize, queue_cap: usize, epoch: u64) -> Value {
+    fn snapshot_json(
+        &self,
+        workers: usize,
+        queue_len: usize,
+        queue_cap: usize,
+        epoch: u64,
+    ) -> Value {
         let total = self.requests_total.load(Ordering::Relaxed);
         let sum_us = self.latency_sum_us.load(Ordering::Relaxed);
         let avg_ms = if total > 0 {
@@ -170,7 +176,9 @@ impl RpcMetrics {
         out.push_str("# TYPE runidbg_rpc_reloads_total counter\n");
         out.push_str(&format!("runidbg_rpc_reloads_total {reloads}\n"));
         out.push_str("# TYPE runidbg_rpc_requests_total counter\n");
-        out.push_str(&format!("runidbg_rpc_requests_total{{status=\"ok\"}} {ok}\n"));
+        out.push_str(&format!(
+            "runidbg_rpc_requests_total{{status=\"ok\"}} {ok}\n"
+        ));
         out.push_str(&format!(
             "runidbg_rpc_requests_total{{status=\"error\"}} {err}\n"
         ));
@@ -508,9 +516,8 @@ pub fn start_rpc_server(source: RpcSource, config: RpcServerConfig) -> Result<Rp
                 let listener = match tokio::net::TcpListener::bind(&listen_addr).await {
                     Ok(l) => l,
                     Err(e) => {
-                        let _ = bound_tx.send(Err(anyhow!(
-                            "绑定 RPC 监听地址失败 ({listen_addr}): {e}"
-                        )));
+                        let _ = bound_tx
+                            .send(Err(anyhow!("绑定 RPC 监听地址失败 ({listen_addr}): {e}")));
                         return;
                     }
                 };
@@ -872,10 +879,8 @@ fn next_req_id(state: &AppState) -> String {
 
 fn with_req_id(mut resp: Response, req_id: &str) -> Response {
     if let Ok(val) = HeaderValue::from_str(req_id) {
-        resp.headers_mut().insert(
-            header::HeaderName::from_static("x-request-id"),
-            val,
-        );
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), val);
     }
     resp
 }
@@ -944,7 +949,10 @@ async fn handle_call_method(
                 latency_ms = started.elapsed().as_millis() as u64,
                 "rpc call ok"
             );
-            json_resp(StatusCode::OK, json!({ "ok": true, "req_id": req_id, "result": val }))
+            json_resp(
+                StatusCode::OK,
+                json!({ "ok": true, "req_id": req_id, "result": val }),
+            )
         }
         Err(err) => {
             let (status, payload) = sanitize_client_error(&err, &req_id);

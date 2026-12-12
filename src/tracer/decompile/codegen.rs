@@ -344,11 +344,15 @@ impl<'a> CCodeEmitter<'a> {
             any_helper = true;
         }
         if emitter.need_bswap32 {
-            code.push_str("static inline uint32_t BSWAP32(uint32_t x) { return __builtin_bswap32(x); }\n");
+            code.push_str(
+                "static inline uint32_t BSWAP32(uint32_t x) { return __builtin_bswap32(x); }\n",
+            );
             any_helper = true;
         }
         if emitter.need_bswap64 {
-            code.push_str("static inline uint64_t BSWAP64(uint64_t x) { return __builtin_bswap64(x); }\n");
+            code.push_str(
+                "static inline uint64_t BSWAP64(uint64_t x) { return __builtin_bswap64(x); }\n",
+            );
             any_helper = true;
         }
         if emitter.need_rbit32 {
@@ -407,7 +411,11 @@ impl<'a> CCodeEmitter<'a> {
             code.push_str("#ifdef __SIZEOF_INT128__\nstatic inline uint64_t SMULH64(uint64_t a, uint64_t b) { return (uint64_t)(((__int128)(int64_t)a * (__int128)(int64_t)b) >> 64); }\n#else\nstatic inline uint64_t SMULH64(uint64_t a, uint64_t b) { uint64_t ua = a, ub = b, hi = 0; uint64_t a0 = ua & 0xffffffffull, a1 = ua >> 32, b0 = ub & 0xffffffffull, b1 = ub >> 32; uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1; uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffull) + (p10 & 0xffffffffull); hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32); if ((int64_t)a < 0) hi -= ub; if ((int64_t)b < 0) hi -= ua; return hi; }\n#endif\n");
             any_helper = true;
         }
-        if emitter.need_aes_aese || emitter.need_aes_aesd || emitter.need_aes_mc || emitter.need_aes_imc {
+        if emitter.need_aes_aese
+            || emitter.need_aes_aesd
+            || emitter.need_aes_mc
+            || emitter.need_aes_imc
+        {
             emit_c_aes_helpers(
                 &mut code,
                 emitter.need_aes_aese,
@@ -646,11 +654,7 @@ impl<'a> CCodeEmitter<'a> {
                     format!("MEM_U8(0x{addr:x}ULL)")
                 }
             }
-            BvNode::TableLoad {
-                table_id,
-                idx,
-                ..
-            } => {
+            BvNode::TableLoad { table_id, idx, .. } => {
                 let sidx = self.fmt_expr(idx, 0);
                 format!("{}[{sidx}]", self.arena.tables[table_id].name)
             }
@@ -668,14 +672,22 @@ impl<'a> CCodeEmitter<'a> {
                 match kind {
                     AesOpKind::Aese => {
                         self.need_aes_aese = true;
-                        let klo = key_lo.map(|k| self.fmt_expr(k, 0)).unwrap_or_else(|| "0ULL".to_string());
-                        let khi = key_hi.map(|k| self.fmt_expr(k, 0)).unwrap_or_else(|| "0ULL".to_string());
+                        let klo = key_lo
+                            .map(|k| self.fmt_expr(k, 0))
+                            .unwrap_or_else(|| "0ULL".to_string());
+                        let khi = key_hi
+                            .map(|k| self.fmt_expr(k, 0))
+                            .unwrap_or_else(|| "0ULL".to_string());
                         format!("AES_AESE_{half}({slo}, {shi}, {klo}, {khi})")
                     }
                     AesOpKind::Aesd => {
                         self.need_aes_aesd = true;
-                        let klo = key_lo.map(|k| self.fmt_expr(k, 0)).unwrap_or_else(|| "0ULL".to_string());
-                        let khi = key_hi.map(|k| self.fmt_expr(k, 0)).unwrap_or_else(|| "0ULL".to_string());
+                        let klo = key_lo
+                            .map(|k| self.fmt_expr(k, 0))
+                            .unwrap_or_else(|| "0ULL".to_string());
+                        let khi = key_hi
+                            .map(|k| self.fmt_expr(k, 0))
+                            .unwrap_or_else(|| "0ULL".to_string());
                         format!("AES_AESD_{half}({slo}, {shi}, {klo}, {khi})")
                     }
                     AesOpKind::Aesmc => {
@@ -1031,17 +1043,92 @@ fn emit_c_aes_helpers(code: &mut String, aese: bool, aesd: bool, mc: bool, imc: 
 
 fn sanitize_c_ident(raw: &str) -> String {
     const C_KEYWORDS: &[&str] = &[
-        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
-        "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
-        "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
-        "union", "unsigned", "void", "volatile", "while", "uint8_t", "uint16_t", "uint32_t",
-        "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "out", "LOAD16_LE", "LOAD32_LE",
-        "LOAD64_LE", "STORE16_LE", "STORE32_LE", "STORE64_LE", "AES_SBOX", "AES_INV_SBOX",
-        "AES_AESE_128", "AES_AESE_LO", "AES_AESE_HI", "AES_AESD_128", "AES_AESD_LO", "AES_AESD_HI",
-        "AES_MC_128", "AES_MC_LO", "AES_MC_HI", "AES_IMC_128", "AES_IMC_LO", "AES_IMC_HI",
-        "aes_pack64", "aes_unpack128", "aes_xtime", "aes_gmul", "ROTR32", "ROTR64", "BSWAP16",
-        "BSWAP32", "BSWAP64", "RBIT32", "RBIT64", "CLZ32", "CLZ64", "ASHR8", "ASHR16", "ASHR32",
-        "ASHR64", "UDIV32", "UDIV64", "SDIV32", "SDIV64", "UMULH64", "SMULH64",
+        "auto",
+        "break",
+        "case",
+        "char",
+        "const",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extern",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "register",
+        "restrict",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "struct",
+        "switch",
+        "typedef",
+        "union",
+        "unsigned",
+        "void",
+        "volatile",
+        "while",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "out",
+        "LOAD16_LE",
+        "LOAD32_LE",
+        "LOAD64_LE",
+        "STORE16_LE",
+        "STORE32_LE",
+        "STORE64_LE",
+        "AES_SBOX",
+        "AES_INV_SBOX",
+        "AES_AESE_128",
+        "AES_AESE_LO",
+        "AES_AESE_HI",
+        "AES_AESD_128",
+        "AES_AESD_LO",
+        "AES_AESD_HI",
+        "AES_MC_128",
+        "AES_MC_LO",
+        "AES_MC_HI",
+        "AES_IMC_128",
+        "AES_IMC_LO",
+        "AES_IMC_HI",
+        "aes_pack64",
+        "aes_unpack128",
+        "aes_xtime",
+        "aes_gmul",
+        "ROTR32",
+        "ROTR64",
+        "BSWAP16",
+        "BSWAP32",
+        "BSWAP64",
+        "RBIT32",
+        "RBIT64",
+        "CLZ32",
+        "CLZ64",
+        "ASHR8",
+        "ASHR16",
+        "ASHR32",
+        "ASHR64",
+        "UDIV32",
+        "UDIV64",
+        "SDIV32",
+        "SDIV64",
+        "UMULH64",
+        "SMULH64",
     ];
     let trimmed = raw.trim();
     let mut out = String::with_capacity(trimmed.len());

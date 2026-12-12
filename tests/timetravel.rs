@@ -15,11 +15,7 @@ use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::RegisterARM64;
 
 fn temp_tt_path(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "runidbg_tt_{}_{}.rtape",
-        tag,
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("runidbg_tt_{}_{}.rtape", tag, std::process::id()))
 }
 
 fn rsp_checksum(body: &str) -> u8 {
@@ -86,9 +82,7 @@ fn timetravel_zstd_determinism_seek_micro_ring_and_reverse_watch() {
             .package_name("com.example.tt.zstd")
             .build()
             .unwrap();
-        let zstd = emu
-            .load_library("samples/libzstd-jni-1.5.7-28.so")
-            .unwrap();
+        let zstd = emu.load_library("samples/libzstd-jni-1.5.7-28.so").unwrap();
         let bound = emu
             .call_symbol(&zstd, "ZSTD_compressBound", &[payload.len() as u64])
             .unwrap();
@@ -285,12 +279,18 @@ fn timetravel_gdb_rsp_reverse_step_continue_watchpoint_and_monitor() {
         assert_eq!(rsp_send(&mut s, &format!("Z2,{buf_addr:x},4")), "OK");
         let w3 = rsp_send(&mut s, "bc");
         assert_eq!(w3, format!("T05watch:{buf_addr:x};"));
-        assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p20")), code_addr + 13 * 4);
+        assert_eq!(
+            decode_le_u64_hex(&rsp_send(&mut s, "p20")),
+            code_addr + 13 * 4
+        );
         assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p1")), 0x33);
 
         let w2 = rsp_send(&mut s, "bc");
         assert_eq!(w2, format!("T05watch:{buf_addr:x};"));
-        assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p20")), code_addr + 7 * 4);
+        assert_eq!(
+            decode_le_u64_hex(&rsp_send(&mut s, "p20")),
+            code_addr + 7 * 4
+        );
         assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p1")), 0x22);
 
         let w1 = rsp_send(&mut s, "bc");
@@ -480,7 +480,10 @@ fn timetravel_metasec_realclock_jni_offline_replay_determinism() {
     s.eval_source(&record_script).unwrap();
     let rec_info: serde_json::Value =
         serde_json::from_str(&s.call_rpc_json("info", "[]").unwrap()).unwrap();
-    assert!(rec_info["gorgon"].as_str().unwrap_or("").starts_with("8404"));
+    assert!(rec_info["gorgon"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("8404"));
     assert!(rec_info["totalInsns"].as_u64().unwrap() > 100_000);
     assert!(
         rec_info["clockEvents"].as_u64().unwrap() > 0,
@@ -693,10 +696,16 @@ fn timetravel_gdb_live_fork_awatch_swbreak_and_forward_watch_post_insn() {
         // 2. Z2 写观察点 + 正向 c 停在指令执行后（insn 5 执行完毕 -> 停在 insn 6），此时读内存立即看到新值 0x22！
         assert_eq!(rsp_send(&mut s, &format!("Z2,{buf_addr:x},4")), "OK");
         assert_eq!(rsp_send(&mut s, "c"), format!("T05watch:{buf_addr:x};"));
-        assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p20")), code_addr + 6 * 4);
+        assert_eq!(
+            decode_le_u64_hex(&rsp_send(&mut s, "p20")),
+            code_addr + 6 * 4
+        );
         let mem_hex = rsp_send(&mut s, &format!("m{buf_addr:x},4"));
         let val_after = u32::from_le_bytes(decode_hex_str(&mem_hex).try_into().unwrap());
-        assert_eq!(val_after, 0x22, "forward watchpoint must stop post-insn with new value committed");
+        assert_eq!(
+            val_after, 0x22,
+            "forward watchpoint must stop post-insn with new value committed"
+        );
         assert_eq!(rsp_send(&mut s, &format!("z2,{buf_addr:x},4")), "OK");
 
         // 3. Z4 访问观察点（含非法 len=0 返回 E01）+ 反向 bc 必须返回 T05awatch:;
@@ -705,9 +714,15 @@ fn timetravel_gdb_live_fork_awatch_swbreak_and_forward_watch_post_insn() {
         let seek_end = format!("qRcmd,{}", encode_hex_str(b"seek 11"));
         let _ = rsp_send(&mut s, &seek_end);
         assert_eq!(rsp_send(&mut s, "bc"), format!("T05awatch:{buf_addr:x};")); // insn 9 (write)
-        assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p20")), code_addr + 9 * 4);
+        assert_eq!(
+            decode_le_u64_hex(&rsp_send(&mut s, "p20")),
+            code_addr + 9 * 4
+        );
         assert_eq!(rsp_send(&mut s, "bc"), format!("T05awatch:{buf_addr:x};")); // insn 7 (read)
-        assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p20")), code_addr + 7 * 4);
+        assert_eq!(
+            decode_le_u64_hex(&rsp_send(&mut s, "p20")),
+            code_addr + 7 * 4
+        );
         assert_eq!(rsp_send(&mut s, &format!("z4,{buf_addr:x},4")), "OK");
 
         // 4. 失败的内存写入 M0,4:... 返回 E0E 且不得误触发 Live Fork
@@ -716,7 +731,10 @@ fn timetravel_gdb_live_fork_awatch_swbreak_and_forward_watch_post_insn() {
         assert_eq!(rsp_send(&mut s, "M0,4:01000000"), "E0E");
         let info_cmd = format!("qRcmd,{}", encode_hex_str(b"info"));
         let info_out = String::from_utf8(decode_hex_str(&rsp_send(&mut s, &info_cmd))).unwrap();
-        assert!(info_out.contains("forked=false"), "failed M must not fork: {info_out}");
+        assert!(
+            info_out.contains("forked=false"),
+            "failed M must not fork: {info_out}"
+        );
 
         // 5. 在 insn=0 通过 P 修改寄存器进入 Live Fork -> 单步推进 -> bs 干净退出 Live Fork 并恢复原 insn=0！
         assert_eq!(rsp_send(&mut s, "P1=efbeadde00000000"), "OK");
@@ -726,15 +744,24 @@ fn timetravel_gdb_live_fork_awatch_swbreak_and_forward_watch_post_insn() {
         assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p20")), code_addr + 4);
         assert_eq!(rsp_send(&mut s, "bs"), "T05replaylog:begin;");
         let info_back = String::from_utf8(decode_hex_str(&rsp_send(&mut s, &info_cmd))).unwrap();
-        assert!(info_back.contains("forked=false"), "bs at start_insn must exit Live Fork: {info_back}");
+        assert!(
+            info_back.contains("forked=false"),
+            "bs at start_insn must exit Live Fork: {info_back}"
+        );
         assert_eq!(decode_le_u64_hex(&rsp_send(&mut s, "p20")), code_addr);
 
         // 6. monitor rw 支持十六进制长度并拒绝非法长度 0
-        let bad_rw = format!("qRcmd,{}", encode_hex_str(format!("rw 0x{buf_addr:x} 0").as_bytes()));
+        let bad_rw = format!(
+            "qRcmd,{}",
+            encode_hex_str(format!("rw 0x{buf_addr:x} 0").as_bytes())
+        );
         let bad_out = String::from_utf8(decode_hex_str(&rsp_send(&mut s, &bad_rw))).unwrap();
         assert!(bad_out.contains("Invalid watch length"), "got: {bad_out}");
         let _ = rsp_send(&mut s, &seek_end);
-        let hex_rw = format!("qRcmd,{}", encode_hex_str(format!("rw 0x{buf_addr:x} 0x4").as_bytes()));
+        let hex_rw = format!(
+            "qRcmd,{}",
+            encode_hex_str(format!("rw 0x{buf_addr:x} 0x4").as_bytes())
+        );
         let rw_out = String::from_utf8(decode_hex_str(&rsp_send(&mut s, &hex_rw))).unwrap();
         assert!(rw_out.contains("insn #9"), "got: {rw_out}");
 
@@ -761,8 +788,24 @@ fn timetravel_multi_call_host_fs_zero_insn_max_insns_and_guards() {
                 &mut emu.cpu_mut().get_data_mut().mem,
                 runidbg_arm64_emu_tracer::memory::MemoryManager::new(0, 0),
             );
-            mem.map_labeled(emu.cpu_mut(), code_addr, 0x1000, Prot::READ | Prot::EXEC, "[mc:code]", 0).unwrap();
-            mem.map_labeled(emu.cpu_mut(), buf_addr, 0x1000, Prot::READ | Prot::WRITE, "[mc:data]", 0).unwrap();
+            mem.map_labeled(
+                emu.cpu_mut(),
+                code_addr,
+                0x1000,
+                Prot::READ | Prot::EXEC,
+                "[mc:code]",
+                0,
+            )
+            .unwrap();
+            mem.map_labeled(
+                emu.cpu_mut(),
+                buf_addr,
+                0x1000,
+                Prot::READ | Prot::WRITE,
+                "[mc:data]",
+                0,
+            )
+            .unwrap();
             emu.cpu_mut().get_data_mut().mem = mem;
         }
         // func(buf, val): str w1, [x0]; add x0, x1, #1; ret (3 insns per call)
@@ -782,8 +825,12 @@ fn timetravel_multi_call_host_fs_zero_insn_max_insns_and_guards() {
         .unwrap();
         // 录制期间禁止 restore_snapshot / load_library_bytes / 重复 start
         assert!(emu.restore_snapshot(&snap_before).is_err());
-        assert!(emu.load_library_bytes("dummy.so", &[0u8; 64], false).is_err());
-        assert!(emu.start_time_travel_record(RecordConfig::default()).is_err());
+        assert!(emu
+            .load_library_bytes("dummy.so", &[0u8; 64], false)
+            .is_err());
+        assert!(emu
+            .start_time_travel_record(RecordConfig::default())
+            .is_err());
 
         let r1 = emu.call_address(code_addr, &[buf_addr, 0xAA]).unwrap();
         assert_eq!(r1, 0xAB);
@@ -798,10 +845,16 @@ fn timetravel_multi_call_host_fs_zero_insn_max_insns_and_guards() {
     player.verify_determinism().unwrap();
     // 从第 2 次调用末尾反向追踪两次写入：依次命中 call #2 (insn 3, val=0xBB) 与 call #1 (insn 0, val=0xAA)
     player.seek_insn(6).unwrap();
-    let w2 = player.find_prev_mem_access(buf_addr, 4, WatchKind::Write).unwrap().unwrap();
+    let w2 = player
+        .find_prev_mem_access(buf_addr, 4, WatchKind::Write)
+        .unwrap()
+        .unwrap();
     assert_eq!(w2.insn, 3);
     assert_eq!(w2.value as u64, 0xBB);
-    let w1 = player.find_prev_mem_access(buf_addr, 4, WatchKind::Write).unwrap().unwrap();
+    let w1 = player
+        .find_prev_mem_access(buf_addr, 4, WatchKind::Write)
+        .unwrap()
+        .unwrap();
     assert_eq!(w1.insn, 0);
     assert_eq!(w1.value as u64, 0xAA);
     let _ = std::fs::remove_file(&multi_tape);
@@ -818,7 +871,8 @@ fn timetravel_multi_call_host_fs_zero_insn_max_insns_and_guards() {
         emu.save_tape(&p1_tape, "p1_base").unwrap();
         assert!(TimeTravelPlayer::open(&p1_tape).is_err());
 
-        emu.start_time_travel_record(RecordConfig::default()).unwrap();
+        emu.start_time_travel_record(RecordConfig::default())
+            .unwrap();
         let sum = emu.stop_time_travel_record(&zero_tape).unwrap();
         assert_eq!(sum.timeline.unwrap().end_insn, 0);
         let zplayer = TimeTravelPlayer::open(&zero_tape).unwrap();
@@ -833,7 +887,15 @@ fn timetravel_multi_call_host_fs_zero_insn_max_insns_and_guards() {
                 &mut emu.cpu_mut().get_data_mut().mem,
                 runidbg_arm64_emu_tracer::memory::MemoryManager::new(0, 0),
             );
-            mem.map_labeled(emu.cpu_mut(), code_addr, 0x1000, Prot::READ | Prot::EXEC, "[max:code]", 0).unwrap();
+            mem.map_labeled(
+                emu.cpu_mut(),
+                code_addr,
+                0x1000,
+                Prot::READ | Prot::EXEC,
+                "[max:code]",
+                0,
+            )
+            .unwrap();
             emu.cpu_mut().get_data_mut().mem = mem;
         }
         // 10 x NOP + RET
@@ -849,7 +911,9 @@ fn timetravel_multi_call_host_fs_zero_insn_max_insns_and_guards() {
             capture_jni: false,
         })
         .unwrap();
-        let _ = emu.call_address(code_addr, &[]).expect("max_insns stop must not trigger ExecutionTimeout");
+        let _ = emu
+            .call_address(code_addr, &[])
+            .expect("max_insns stop must not trigger ExecutionTimeout");
         assert_eq!(emu.recorded_insns(), 5);
         assert!(emu.last_crash().is_none());
         emu.stop_time_travel_record(&max_tape).unwrap();
@@ -869,7 +933,8 @@ fn timetravel_multi_call_host_fs_zero_insn_max_insns_and_guards() {
     {
         let mut emu = AndroidEmulator::builder().build().unwrap();
         emu.vfs_mut().mount_readonly("/system", &host_dir);
-        emu.start_time_travel_record(RecordConfig::default()).unwrap();
+        emu.start_time_travel_record(RecordConfig::default())
+            .unwrap();
         let fd = {
             let d = emu.cpu_mut().get_data_mut();
             d.vfs.open("/system/secret.txt", &d.mem)
@@ -993,4 +1058,3 @@ fn timetravel_js_edge_cases_replace_guard_null_opts_and_close() {
 
     let _ = std::fs::remove_file(&tape_path);
 }
-

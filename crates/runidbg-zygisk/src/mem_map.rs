@@ -250,7 +250,10 @@ pub fn query_host_region(canonical_addr: u64) -> Option<HostRegionPerm> {
 pub fn read_proc_self_maps_raw() -> Result<String, i32> {
     // SAFETY: 静态 NUL 结尾路径常量 + 标准 POSIX open/read/close
     unsafe {
-        let fd = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        let fd = libc::open(
+            c"/proc/self/maps".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        );
         if fd < 0 {
             return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
         }
@@ -625,9 +628,8 @@ impl MemoryRouter {
         }
 
         let (region_opt, from_cache) = query_host_region_checked(canonical);
-        let mut region = region_opt.ok_or_else(|| {
-            format!("数据访存页 0x{canonical_page:016x} 在宿主地址空间未映射")
-        })?;
+        let mut region = region_opt
+            .ok_or_else(|| format!("数据访存页 0x{canonical_page:016x} 在宿主地址空间未映射"))?;
         // Android 15 Scudo 分配器会在原生逃逸期间将预留的 `---p` 保护区经 `mprotect` 升级为 `rw-p`，
         // 仅当命中旧缓存且权限不足时刷新一次 `/proc/self/maps` 复核（避免双次扫描并正确识别已 unmap 页）
         if from_cache && ((is_write && !region.writable) || (!is_write && !region.readable)) {

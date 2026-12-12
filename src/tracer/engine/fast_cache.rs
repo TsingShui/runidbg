@@ -108,7 +108,8 @@ impl FastBlockEntry {
 
     #[inline(always)]
     pub(super) const fn end_pc(self) -> u64 {
-        self.pc.wrapping_add(((self.len_and_flags & FAST_BLOCK_LEN_MASK) as u64) << 2)
+        self.pc
+            .wrapping_add(((self.len_and_flags & FAST_BLOCK_LEN_MASK) as u64) << 2)
     }
 
     #[inline(always)]
@@ -415,7 +416,9 @@ impl FastRangeSet {
             Self::All => false,
             Self::Empty => true,
             Self::Single(lo, hi) => last_pc < *lo || start_pc > *hi,
-            Self::Multi(ranges) => !ranges.iter().any(|&(lo, hi)| last_pc >= lo && start_pc <= hi),
+            Self::Multi(ranges) => !ranges
+                .iter()
+                .any(|&(lo, hi)| last_pc >= lo && start_pc <= hi),
         }
     }
 
@@ -426,7 +429,9 @@ impl FastRangeSet {
             Self::All => true,
             Self::Empty => false,
             Self::Single(lo, hi) => start_pc >= *lo && last_pc <= *hi,
-            Self::Multi(ranges) => ranges.iter().any(|&(lo, hi)| start_pc >= lo && last_pc <= hi),
+            Self::Multi(ranges) => ranges
+                .iter()
+                .any(|&(lo, hi)| start_pc >= lo && last_pc <= hi),
         }
     }
 }

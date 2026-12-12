@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
-use crate::backend::{capture_generic_context, BackendKind, BackendWithData, CpuBackend, CpuEngine};
+use crate::backend::{
+    capture_generic_context, BackendKind, BackendWithData, CpuBackend, CpuEngine,
+};
 use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
 use crate::emulator::{AndroidEmulator, EmuState};
 use crate::error::{EmuError, EmuResult};
@@ -154,12 +156,10 @@ impl ActiveTimeTravelRecorder {
         // 2. 包装 JNI Handler（默认开启，实现离线脱离 JS 回放）
         let wrapped_jni_slot = if config.capture_jni {
             let slot: SharedJniHandlerSlot = Rc::new(RefCell::new(None));
-            let prev = emu
-                .jni_mut()
-                .swap_handler(Box::new(RecordJniHandler::new(
-                    Rc::clone(&slot),
-                    Arc::clone(&bus),
-                )));
+            let prev = emu.jni_mut().swap_handler(Box::new(RecordJniHandler::new(
+                Rc::clone(&slot),
+                Arc::clone(&bus),
+            )));
             *slot.borrow_mut() = Some(prev);
             Some(slot)
         } else {
@@ -215,9 +215,7 @@ impl ActiveTimeTravelRecorder {
                     }
                     if !ctx.base_captured.load(Ordering::Relaxed) {
                         ctx.capture_base(uc);
-                    } else if kf_interval > 0
-                        && cur >= ctx.next_kf_insn.load(Ordering::Relaxed)
-                    {
+                    } else if kf_interval > 0 && cur >= ctx.next_kf_insn.load(Ordering::Relaxed) {
                         ctx.capture_periodic(uc, cur);
                     }
                     ctx.bus.fetch_add_insn();
@@ -274,9 +272,7 @@ impl ActiveTimeTravelRecorder {
 
                     if !ctx.base_captured.load(Ordering::Relaxed) {
                         ctx.capture_base(uc);
-                    } else if kf_interval > 0
-                        && cur >= ctx.next_kf_insn.load(Ordering::Relaxed)
-                    {
+                    } else if kf_interval > 0 && cur >= ctx.next_kf_insn.load(Ordering::Relaxed) {
                         ctx.capture_periodic(uc, cur);
                     }
 
@@ -287,8 +283,7 @@ impl ActiveTimeTravelRecorder {
                     if max_insns > 0 && cur.saturating_add(n_insns) > max_insns {
                         let tctx = ctx.clone();
                         if let Ok(cid) = uc.add_code_hook(0, u64::MAX, move |uc, caddr, _csize| {
-                            if caddr == RET_MAGIC_ADDR
-                                || is_single_insn_trampoline_slot(uc, caddr)
+                            if caddr == RET_MAGIC_ADDR || is_single_insn_trampoline_slot(uc, caddr)
                             {
                                 return;
                             }
@@ -476,7 +471,11 @@ impl ActiveTimeTravelRecorder {
     }
 
     /// 结束录制、卸载 Hook、还原原 `JniHandler` 并写入完整 `.rtape` 时间旅行磁带文件
-    pub fn finish(self, emu: &mut AndroidEmulator, path: impl AsRef<Path>) -> EmuResult<TapeSummary> {
+    pub fn finish(
+        self,
+        emu: &mut AndroidEmulator,
+        path: impl AsRef<Path>,
+    ) -> EmuResult<TapeSummary> {
         // 0. 精准冲刷尚未提交的末尾 TB（根据当前 PC 决定完整提交或 mid-TB 截断）
         if let Ok(pc) = emu.cpu().reg_read(RegisterARM64::PC) {
             self.bus.sync_pending_with_pc(pc, true);

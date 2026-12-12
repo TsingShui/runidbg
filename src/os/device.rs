@@ -131,8 +131,8 @@ impl DeviceProfile {
             board: "pineapple".into(),
             hardware: "qcom".into(),
             soc_platform: "pineapple".into(),
-            fingerprint:
-                "samsung/e3qxxx/e3q:14/UP1A.231005.007/S928BXXS3AXFE:user/release-keys".into(),
+            fingerprint: "samsung/e3qxxx/e3q:14/UP1A.231005.007/S928BXXS3AXFE:user/release-keys"
+                .into(),
             build_id: "UP1A.231005.007".into(),
             build_display: "UP1A.231005.007.S928BXXS3AXFE".into(),
             incremental: "S928BXXS3AXFE".into(),
@@ -228,9 +228,15 @@ impl DeviceProfile {
         p.insert("ro.build.fingerprint".into(), self.fingerprint.clone());
         p.insert("ro.build.id".into(), self.build_id.clone());
         p.insert("ro.build.display.id".into(), self.build_display.clone());
-        p.insert("ro.build.version.release".into(), self.android_release.clone());
+        p.insert(
+            "ro.build.version.release".into(),
+            self.android_release.clone(),
+        );
         p.insert("ro.build.version.sdk".into(), self.sdk_int.to_string());
-        p.insert("ro.build.version.incremental".into(), self.incremental.clone());
+        p.insert(
+            "ro.build.version.incremental".into(),
+            self.incremental.clone(),
+        );
         p.insert(
             "ro.build.version.security_patch".into(),
             self.security_patch.clone(),

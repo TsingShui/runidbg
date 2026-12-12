@@ -104,15 +104,15 @@ fn build_data_sym_elf() -> Vec<u8> {
         0x1000_0000 | (immlo << 29) | (immhi << 5) | rd
     };
     let insns: [u32; 9] = [
-        adr_encode(8, (GOT_BASE - CODE_OFF) as i32),            // +0x00: adr x8, GOT[0] (&environ)
-        0xF940_0108,                                            // +0x04: ldr x8, [x8]         -> &environ
-        0xF940_0108,                                            // +0x08: ldr x8, [x8]         -> environ (char**)
-        0xF940_0100,                                            // +0x0c: ldr x0, [x8]         -> environ[0] (char*)
-        adr_encode(9, (GOT_BASE + 32 - (CODE_OFF + 16)) as i32),// +0x10: adr x9, GOT[4] (&unimpl_global_obj)
-        0xF940_0129,                                            // +0x14: ldr x9, [x9]         -> &unimpl_global_obj
-        0xD28A_CF0A,                                            // +0x18: mov x10, #0x5678
-        0xF900_012A,                                            // +0x1c: str x10, [x9]        -> write RW fallback
-        0xD65F_03C0,                                            // +0x20: ret
+        adr_encode(8, (GOT_BASE - CODE_OFF) as i32), // +0x00: adr x8, GOT[0] (&environ)
+        0xF940_0108,                                 // +0x04: ldr x8, [x8]         -> &environ
+        0xF940_0108, // +0x08: ldr x8, [x8]         -> environ (char**)
+        0xF940_0100, // +0x0c: ldr x0, [x8]         -> environ[0] (char*)
+        adr_encode(9, (GOT_BASE + 32 - (CODE_OFF + 16)) as i32), // +0x10: adr x9, GOT[4] (&unimpl_global_obj)
+        0xF940_0129, // +0x14: ldr x9, [x9]         -> &unimpl_global_obj
+        0xD28A_CF0A, // +0x18: mov x10, #0x5678
+        0xF900_012A, // +0x1c: str x10, [x9]        -> write RW fallback
+        0xD65F_03C0, // +0x20: ret
     ];
     for (i, &insn) in insns.iter().enumerate() {
         put_u32(&mut img, CODE_OFF as usize + i * 4, insn);
@@ -253,7 +253,8 @@ fn test_p0_builtin_libc_data_symbols_and_stt_object_fallback() {
     assert_eq!(ret_ptr, first_env_ptr);
 
     // 验证 .rtape 存档/恢复完整保留 HLE 数据符号区（data_symbols / next_data_addr / data_mapped_end）
-    let tape_path = std::env::temp_dir().join(format!("runidbg_p0_hled_{}.rtape", std::process::id()));
+    let tape_path =
+        std::env::temp_dir().join(format!("runidbg_p0_hled_{}.rtape", std::process::id()));
     emu.save_tape(&tape_path, "after_data_sym_load").unwrap();
     let (mut restored, _) = AndroidEmulator::from_tape(
         &tape_path,
@@ -437,7 +438,10 @@ fn test_bionic_ctype_builtin_data_symbol() {
         .load_library_bytes("libctype_notype.so", &elf_notype, false)
         .expect("load STT_NOTYPE _ctype_ ELF");
     let got_notype = read_u64(&emu, mod_notype.base_addr + 0x0700);
-    assert_eq!(got_notype, got_obj, "STT_NOTYPE 与 STT_OBJECT 应解析到同一 &_ctype_ 槽位");
+    assert_eq!(
+        got_notype, got_obj,
+        "STT_NOTYPE 与 STT_OBJECT 应解析到同一 &_ctype_ 槽位"
+    );
 
     // 2. 通过 dlsym(NULL, "_ctype_") 与 dlsym(dlopen("libc.so"), "_ctype_") 验证返回同一地址
     let dlsym_addr = emu
@@ -628,7 +632,10 @@ fn test_p1_faccessat_sysinfo_and_getppid_syscalls_and_hle() {
     let totalram = u64::from_le_bytes(si[0x20..0x28].try_into().unwrap());
     let procs = u16::from_le_bytes(si[0x50..0x52].try_into().unwrap());
     let mem_unit = u32::from_le_bytes(si[0x68..0x6c].try_into().unwrap());
-    assert!((3600..86400).contains(&uptime), "uptime 应为合理相对开机秒数: {uptime}");
+    assert!(
+        (3600..86400).contains(&uptime),
+        "uptime 应为合理相对开机秒数: {uptime}"
+    );
     let cur_unix_sec = (emu.vfs().mono_clock_ns / 1_000_000_000) as i64;
     let boot_time = cur_unix_sec - uptime;
     assert!(
@@ -702,10 +709,7 @@ fn test_p1_faccessat_sysinfo_and_getppid_syscalls_and_hle() {
 
 #[test]
 fn test_p1_raw_rtrace_magic_ext_auto_load_and_triage_scans_trace() {
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_p1_triage_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_p1_triage_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -713,8 +717,9 @@ fn test_p1_raw_rtrace_magic_ext_auto_load_and_triage_scans_trace() {
     let raw_rtrace = dir.join("raw_named.rtrace");
     let raw_rtrace_ext = dir.join("raw_named.rtrace.ext");
     {
-        let mut t = BinaryTracer::new_dual_mmap(&raw_rtrace, &raw_rtrace_ext, 64, 128, TraceLevel::Full)
-            .unwrap();
+        let mut t =
+            BinaryTracer::new_dual_mmap(&raw_rtrace, &raw_rtrace_ext, 64, 128, TraceLevel::Full)
+                .unwrap();
         let regs = [0u64; 32];
         t.record_step(0x4000_1000, 0xD503_201F, &regs);
         t.record_mem_access(true, 0x7000_0000, 4, 0x4142_4344);
@@ -792,10 +797,7 @@ fn test_p1_raw_rtrace_magic_ext_auto_load_and_triage_scans_trace() {
 
 #[test]
 fn test_p1_decompile_fold_rodata_backfills_hle_memcpy_and_rodata_segments() {
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_p1_decompile_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_p1_decompile_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -846,12 +848,15 @@ fn test_p1_decompile_fold_rodata_backfills_hle_memcpy_and_rodata_segments() {
     let code = assemble(asm, code_addr).unwrap();
     write_bytes(&mut emu, code_addr, &code);
 
-    let tracer = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 1024, 2048, TraceLevel::Full)
-        .unwrap();
+    let tracer =
+        BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 1024, 2048, TraceLevel::Full).unwrap();
     emu.set_tracer(tracer).unwrap();
     emu.attach_tracer(code_addr, code_addr + PAGE_SIZE).unwrap();
-    emu.call_address(code_addr, &[scratch_addr, key_addr, 6, out_addr, memcpy_addr])
-        .unwrap();
+    emu.call_address(
+        code_addr,
+        &[scratch_addr, key_addr, 6, out_addr, memcpy_addr],
+    )
+    .unwrap();
     emu.detach_tracer().unwrap();
     emu.tracer_mut().finalize().unwrap();
 
@@ -938,10 +943,7 @@ fn test_p1_decompile_fold_rodata_backfills_hle_memcpy_and_rodata_segments() {
 
 #[test]
 fn test_p2_strings_final_only_dedup_addr_and_nested_vmp_annotation() {
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_p2_ux_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_p2_ux_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -1144,10 +1146,7 @@ fn test_p2_js_jni_registered_natives_includes_module_and_offset() {
     use runidbg_arm64_emu_tracer::script::JsSession;
 
     let elf = build_data_sym_elf();
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_p2_js_jni_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_p2_js_jni_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let so_path = dir.join("libreg_test.so");
@@ -1229,10 +1228,7 @@ fn test_round2_audit_regressions() {
         TraceModuleInfo, TraceReader, VmAnalysisOptions,
     };
 
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_round2_audit_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_round2_audit_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 

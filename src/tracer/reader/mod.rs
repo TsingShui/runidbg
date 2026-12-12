@@ -385,7 +385,8 @@ impl TraceReader {
 
     /// 格式化为紧凑位置标签（如 `libfoo.so+0x1234` 或 `+0x1234`）
     pub fn format_addr_tag(&self, pc: u64, fallback_base: u64) -> Option<String> {
-        self.resolve_addr(pc, fallback_base).map(|r| r.format_short())
+        self.resolve_addr(pc, fallback_base)
+            .map(|r| r.format_short())
     }
 
     /// 返回 `seq_low32 <= max_seq` 的扩展流记录条数上界（供流式扫描零分配遍历 `.ext`）
@@ -727,7 +728,10 @@ impl TraceReader {
     }
 
     /// 获取指令 `idx` 关联的全部 HLE 事件及其紧随其后的合成 `MemWrite` 载荷（严格保留同 `seq` 内多 HLE 时序）
-    pub(crate) fn hle_events_with_writes_for(&self, idx: usize) -> Vec<(HleTraceEvent, Vec<ExtRecord>)> {
+    pub(crate) fn hle_events_with_writes_for(
+        &self,
+        idx: usize,
+    ) -> Vec<(HleTraceEvent, Vec<ExtRecord>)> {
         let Some(rec) = self.get(idx) else {
             return Vec::new();
         };
@@ -874,7 +878,6 @@ impl TraceReader {
         }
         out
     }
-
 }
 
 #[inline]
@@ -907,7 +910,6 @@ fn read_packed<T: Copy>(buf: &[u8], index: usize) -> T {
     // SAFETY: 已在 release 与 debug 模式下显式校验 end <= buf.len()
     unsafe { ptr::read_unaligned(buf.as_ptr().add(offset) as *const T) }
 }
-
 
 #[cfg(test)]
 mod tests {

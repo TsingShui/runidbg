@@ -12,7 +12,6 @@
 //!   支持块级快进与毫秒级 `seek_insn`、按需窗口切片追踪 `trace_slice_in_memory` / `trace_slice_to_dir`、亚毫秒级连续
 //!   `step_backward(1)`、以及基于关键帧窗口倒序扫描的 `continue_backward` 与反向内存观察点（`WatchKind::Write / Read / Access`）。
 
-
 mod event_bus;
 mod jni_handlers;
 mod player;
@@ -24,7 +23,7 @@ pub(crate) use event_bus::EventLogBus;
 pub use player::TimeTravelPlayer;
 pub(crate) use recorder::ActiveTimeTravelRecorder;
 pub use types::{
-    PerThreadTraceSliceSummary, RecordConfig, TimeTravelStop, TraceSliceOptions,
-    TraceSliceSummary, WatchHit, WatchKind, Watchpoint, TT_FLAG_CAPTURE_CLOCK,
-    TT_FLAG_CAPTURE_HOST_FS, TT_FLAG_CAPTURE_JNI,
+    PerThreadTraceSliceSummary, RecordConfig, TimeTravelStop, TraceSliceOptions, TraceSliceSummary,
+    WatchHit, WatchKind, Watchpoint, TT_FLAG_CAPTURE_CLOCK, TT_FLAG_CAPTURE_HOST_FS,
+    TT_FLAG_CAPTURE_JNI,
 };

@@ -17,20 +17,19 @@ use std::ffi::{c_void, CStr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use crate::android::zygisk::{build_trace_filename, write_rtrace_atomically};
 #[cfg(feature = "agent")]
 use crate::android::log_error;
+use crate::android::zygisk::{build_trace_filename, write_rtrace_atomically};
 use crate::android::{log_info, log_warn};
 use crate::config::{HookFilterSpec, HybridConfig, TraceBackend};
 use crate::hybrid::{HybridRuntime, TraceOutputEvent};
 use crate::mem_map::{query_host_region_uncached, untag_tbi};
 
-const AGENT_VERSION_CSTR: &CStr = match CStr::from_bytes_with_nul(
-    concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes(),
-) {
-    Ok(s) => s,
-    Err(_) => c"0.0.0",
-};
+const AGENT_VERSION_CSTR: &CStr =
+    match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
+        Ok(s) => s,
+        Err(_) => c"0.0.0",
+    };
 
 #[derive(Debug, Clone, Default)]
 struct AgentRuntimeState {
@@ -85,11 +84,7 @@ fn extract_safe_package_name(proc_name: &str) -> Option<&str> {
 
 /// 验证目录是否可创建且可写入（以 `write_rtrace_atomically` 写入 `latest_dir.txt` 实测权限）
 fn probe_writable_output_dir(dir: &Path) -> bool {
-    if !dir.is_absolute()
-        || dir
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
     let marker = format!("{}\n", dir.display());
@@ -176,7 +171,10 @@ pub fn agent_version_cstr() -> &'static CStr {
 ///
 /// # Safety
 /// 若 `jni_env` 非空，必须指向当前线程有效的 `JNIEnv` 结构体（调用方需保证解引用安全）。
-pub unsafe fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Result<(), (i32, String)> {
+pub unsafe fn agent_init(
+    config_json: Option<&str>,
+    jni_env: *mut c_void,
+) -> Result<(), (i32, String)> {
     let _init_guard = AGENT_INIT_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -209,8 +207,7 @@ pub unsafe fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Res
         .unwrap_or(false);
 
     let proc_name = detect_process_name(&cfg);
-    let output_dir = resolve_agent_output_dir(&cfg, &proc_name)
-        .map_err(|e| (-libc::EACCES, e))?;
+    let output_dir = resolve_agent_output_dir(&cfg, &proc_name).map_err(|e| (-libc::EACCES, e))?;
 
     log_info(&format!(
         "[RUNIDBG_TRACE_DIR] {} (mode=agent pkg={proc_name})",
@@ -224,7 +221,13 @@ pub unsafe fn agent_init(config_json: Option<&str>, jni_env: *mut c_void) -> Res
         let cache_dir = PathBuf::from(format!("/data/user/{user_id}/{pkg}/cache/runidbg"));
         if cache_dir != output_dir {
             let marker = format!("{}\n", output_dir.display());
-            let _ = write_rtrace_atomically(&cache_dir, "latest_dir.txt", marker.as_bytes(), 0o700, 0o600);
+            let _ = write_rtrace_atomically(
+                &cache_dir,
+                "latest_dir.txt",
+                marker.as_bytes(),
+                0o700,
+                0o600,
+            );
         }
     }
 
@@ -677,10 +680,7 @@ pub extern "C" fn runidbg_agent_scan_hooks() -> libc::c_int {
 /// 若 `buf` 非空，必须指向至少 `buf_len` 字节的可写内存。
 #[cfg(feature = "agent")]
 #[no_mangle]
-pub unsafe extern "C" fn runidbg_agent_status_json(
-    buf: *mut c_char,
-    buf_len: usize,
-) -> isize {
+pub unsafe extern "C" fn runidbg_agent_status_json(buf: *mut c_char, buf_len: usize) -> isize {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let json = agent_status_json();
         let bytes = json.as_bytes();

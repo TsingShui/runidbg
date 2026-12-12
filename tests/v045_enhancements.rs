@@ -13,10 +13,7 @@ use runidbg_arm64_emu_tracer::tracer::{
 use runidbg_arm64_emu_tracer::{AndroidEmulator, CpuBackend};
 
 fn temp_trace_paths(tag: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_v045_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_v045_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     (dir.join("trace.idx"), dir.join("trace.ext"))
@@ -123,7 +120,12 @@ fn test_p0_1_slice_boundary_from_seq_stop_pc_and_stop_mem() {
         },
     );
     assert_eq!(rep_from.stop_idx, 5);
-    assert_eq!(rep_from.verified, Some(true), "单轮切片应 bit-exact 自校验通过:\n{}", rep_from.c_code);
+    assert_eq!(
+        rep_from.verified,
+        Some(true),
+        "单轮切片应 bit-exact 自校验通过:\n{}",
+        rep_from.c_code
+    );
     assert_eq!(rep_from.expected_output, Some(expected));
     assert!(
         rep_from.slice_insns <= 5,
@@ -259,7 +261,12 @@ fn test_p0_2_fold_rodata_and_byte_reassembly_simplification() {
             ..Default::default()
         },
     );
-    assert_eq!(rep_no_fold.verified, Some(true), "C:\n{}", rep_no_fold.c_code);
+    assert_eq!(
+        rep_no_fold.verified,
+        Some(true),
+        "C:\n{}",
+        rep_no_fold.c_code
+    );
     assert!(
         rep_no_fold.simplified_nodes < rep_no_fold.raw_nodes,
         "byte-reassembly 应大幅坍缩节点: raw={} -> simplified={}\nC:\n{}",
@@ -331,14 +338,7 @@ fn test_p0_3_umulh_smulh_magic_div_ubfiz_sbfiz_rev16_and_real_cc() {
         str x12, [x2]
         ret
     "#;
-    let res = run_asm_with_trace(
-        "p0_3",
-        asm,
-        &in_val.to_le_bytes(),
-        &[],
-        8,
-        TraceLevel::Full,
-    );
+    let res = run_asm_with_trace("p0_3", asm, &in_val.to_le_bytes(), &[], 8, TraceLevel::Full);
     let expected = u64::from_le_bytes(res.out_bytes[0..8].try_into().unwrap());
     let reader = TraceReader::open(&res.idx_path, Some(&res.ext_path)).unwrap();
     let rep = reader.decompile_slice(
@@ -410,7 +410,11 @@ int main(void) {{
             rep.c_code
         );
         let run = Command::new(&bin_file).output().unwrap();
-        assert!(run.status.success(), "执行失败: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(
+            run.status.success(),
+            "执行失败: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 }
 
@@ -484,7 +488,10 @@ fn test_p1_5_hle_entropy_and_clock_origin_tracking() {
     );
     let summary = taint_rep.format_summary(0);
     assert!(
-        taint_rep.origin_annotations.iter().any(|s| s.contains("rand")),
+        taint_rep
+            .origin_annotations
+            .iter()
+            .any(|s| s.contains("rand")),
         "应标注 rand() 熵源起源:\n{summary}"
     );
     assert!(
@@ -581,8 +588,22 @@ fn test_p1_6_crypto_scan_aes_simon_tea_and_io_candidates() {
 #[test]
 fn test_p2_7_missing_ext_warning_and_level_tag() {
     let asm = "ldr x4, [x0]\nstr x4, [x2]\nret\n";
-    let full = run_asm_with_trace("p2_7_full", asm, &0x42u64.to_le_bytes(), &[], 8, TraceLevel::Full);
-    let fast = run_asm_with_trace("p2_7_fast", asm, &0x42u64.to_le_bytes(), &[], 8, TraceLevel::Fast);
+    let full = run_asm_with_trace(
+        "p2_7_full",
+        asm,
+        &0x42u64.to_le_bytes(),
+        &[],
+        8,
+        TraceLevel::Full,
+    );
+    let fast = run_asm_with_trace(
+        "p2_7_fast",
+        asm,
+        &0x42u64.to_le_bytes(),
+        &[],
+        8,
+        TraceLevel::Fast,
+    );
 
     // Full trace 缺 .ext 时必须发出告警
     let r_full_missing = TraceReader::open(&full.idx_path, None).unwrap();
@@ -638,26 +659,10 @@ fn test_p1_4_and_p2_9_filtered_query_vm_range_and_dual_run_diff_taint() {
     let rb = TraceReader::open(&run_b.idx_path, Some(&run_b.ext_path)).unwrap();
 
     // P1-4: query_addr_history_filtered 支持 reads/writes/seq_range 精细过滤
-    let writes_only = ra.query_addr_history_filtered(
-        run_a.out_buf + 8,
-        8,
-        None,
-        None,
-        false,
-        true,
-        false,
-        100,
-    );
-    let reads_only = ra.query_addr_history_filtered(
-        run_a.out_buf + 8,
-        8,
-        None,
-        None,
-        true,
-        false,
-        false,
-        100,
-    );
+    let writes_only =
+        ra.query_addr_history_filtered(run_a.out_buf + 8, 8, None, None, false, true, false, 100);
+    let reads_only =
+        ra.query_addr_history_filtered(run_a.out_buf + 8, 8, None, None, true, false, false, 100);
     assert_eq!(writes_only.len(), 1);
     assert_eq!(reads_only.len(), 1);
     assert_eq!(writes_only[0].kind, "write");
@@ -679,12 +684,18 @@ fn test_p1_4_and_p2_9_filtered_query_vm_range_and_dual_run_diff_taint() {
     assert_eq!(dt.spans[0].offset, 8);
     assert_eq!(dt.spans[0].len, 8);
     assert!(
-        dt.spans[0].origins_a_mem.iter().any(|&(a, _)| a == run_a.in_buf),
+        dt.spans[0]
+            .origins_a_mem
+            .iter()
+            .any(|&(a, _)| a == run_a.in_buf),
         "A 侧差异字节应溯源到 in_buf:\n{}",
         dt.format_summary()
     );
     assert!(
-        dt.spans[0].origins_b_mem.iter().any(|&(a, _)| a == run_b.in_buf),
+        dt.spans[0]
+            .origins_b_mem
+            .iter()
+            .any(|&(a, _)| a == run_b.in_buf),
         "B 侧差异字节应溯源到 in_buf:\n{}",
         dt.format_summary()
     );
@@ -977,7 +988,9 @@ int main(void) {{
         emu.cpu_mut()
             .mem_map(code_addr, 0x20000, unicorn_engine::unicorn_const::Prot::ALL)
             .unwrap();
-        let memset_addr = emu.register_hle_builtin("memset", HleBuiltin::Memset).unwrap();
+        let memset_addr = emu
+            .register_hle_builtin("memset", HleBuiltin::Memset)
+            .unwrap();
         let gtod_addr = emu
             .register_hle_builtin("gettimeofday", HleBuiltin::Gettimeofday)
             .unwrap();

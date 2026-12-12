@@ -38,7 +38,10 @@ pub(super) fn register_jni_dex<'js>(
                       -> rquickjs::Result<()> {
                     let handles = get_emu_handles(&ctx, &handles_table, emu_id)?;
                     let pfn = Persistent::save(&ctx, func);
-                    handles.jni_hooks.borrow_mut().insert_hook(&cls, &method, pfn);
+                    handles
+                        .jni_hooks
+                        .borrow_mut()
+                        .insert_hook(&cls, &method, pfn);
                     Ok(())
                 },
             )?,
@@ -151,7 +154,10 @@ pub(super) fn register_jni_dex<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Array<'js>> {
                     let h = host.try_borrow().map_err(|_| {
-                        throw_err(&ctx, "重入调用受限：请在回调外查询 emu.jni.registeredNatives()")
+                        throw_err(
+                            &ctx,
+                            "重入调用受限：请在回调外查询 emu.jni.registeredNatives()",
+                        )
                     })?;
                     let entry = h
                         .emus
@@ -334,24 +340,24 @@ pub(super) fn register_jni_dex<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, emu_id: usize, input: Value<'js>| -> rquickjs::Result<f64> {
-                    let ints: Vec<i32> = if let Ok(ta) = TypedArray::<i32>::from_value(input.clone())
-                    {
-                        ta.as_bytes()
-                            .unwrap_or(&[])
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|&c| i32::from_le_bytes(c))
-                            .collect()
-                    } else if let Some(arr) = input.as_array() {
-                        let mut v = Vec::with_capacity(arr.len());
-                        for i in 0..arr.len() {
-                            v.push(arr.get::<f64>(i).unwrap_or(0.0) as i32);
-                        }
-                        v
-                    } else {
-                        return Err(throw_err(&ctx, "newIntArray 需要 Int32Array 或 number[]"));
-                    };
+                    let ints: Vec<i32> =
+                        if let Ok(ta) = TypedArray::<i32>::from_value(input.clone()) {
+                            ta.as_bytes()
+                                .unwrap_or(&[])
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&c| i32::from_le_bytes(c))
+                                .collect()
+                        } else if let Some(arr) = input.as_array() {
+                            let mut v = Vec::with_capacity(arr.len());
+                            for i in 0..arr.len() {
+                                v.push(arr.get::<f64>(i).unwrap_or(0.0) as i32);
+                            }
+                            v
+                        } else {
+                            return Err(throw_err(&ctx, "newIntArray 需要 Int32Array 或 number[]"));
+                        };
                     if let Some(r) = with_active_objects(|objs| objs.add_int_array(ints.clone())) {
                         return Ok(r.0 as f64);
                     }
@@ -732,12 +738,7 @@ pub(super) fn register_jni_dex<'js>(
                         res
                     } else {
                         with_uc(&ctx, &host, emu_id, |uc| {
-                            Ok(uc
-                                .get_data()
-                                .jni
-                                .objects
-                                .get_ints(jref)
-                                .map(|v| v.to_vec()))
+                            Ok(uc.get_data().jni.objects.get_ints(jref).map(|v| v.to_vec()))
                         })?
                     };
                     match ints {
@@ -802,8 +803,7 @@ pub(super) fn register_jni_dex<'js>(
                     let sig_str = sig.as_deref().unwrap_or("");
                     let mut val_opt = Some(val);
                     if let Some(res) = with_active_objects(|objs| {
-                        let jval =
-                            js_field_val_to_jvalue(val_opt.take().unwrap(), sig_str, objs)?;
+                        let jval = js_field_val_to_jvalue(val_opt.take().unwrap(), sig_str, objs)?;
                         if let JValue::Object(r) = jval {
                             if !r.is_null() {
                                 objs.new_global(r);
@@ -1064,7 +1064,8 @@ pub(super) fn register_jni_dex<'js>(
                 move |ctx: Ctx<'js>, emu_id: usize, obj_ref: f64| -> rquickjs::Result<Value<'js>> {
                     let r = JObjectRef(obj_ref as u64);
                     let info = if let Some(res) = with_active_objects(|objs| {
-                        objs.get(r).map(|o| (o.class_name().to_string(), object_kind_str(o)))
+                        objs.get(r)
+                            .map(|o| (o.class_name().to_string(), object_kind_str(o)))
                     }) {
                         res
                     } else {
@@ -1183,8 +1184,10 @@ pub(super) fn register_jni_dex<'js>(
                         .ok_or_else(|| throw_err(&ctx, "jni.trace.onEvent 需要函数或 null"))?;
                     let persistent = Persistent::save(&ctx, func);
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        uc.get_data_mut().jni.jni_tracer.set_listener(Some(Box::new(
-                            move |ev| {
+                        uc.get_data_mut()
+                            .jni
+                            .jni_tracer
+                            .set_listener(Some(Box::new(move |ev| {
                                 let Some(raw_ctx) = current_js_ctx() else {
                                     return;
                                 };
@@ -1200,8 +1203,7 @@ pub(super) fn register_jni_dex<'js>(
                                         eprintln!("[JS JNI EVENT ERROR] {}: {detail}", ev.op);
                                     }
                                 }
-                            },
-                        )));
+                            })));
                         Ok(())
                     })
                 },
@@ -1225,7 +1227,9 @@ pub(super) fn register_jni_dex<'js>(
                         let p = PathBuf::from(&raw);
                         if p.is_dir() {
                             let mut dir_entries: Vec<PathBuf> = fs::read_dir(&p)
-                                .map_err(|e| throw_err(&ctx, format!("读取 DEX 目录失败 {raw}: {e}")))?
+                                .map_err(|e| {
+                                    throw_err(&ctx, format!("读取 DEX 目录失败 {raw}: {e}"))
+                                })?
                                 .filter_map(|e| e.ok().map(|ent| ent.path()))
                                 .filter(|fp| {
                                     fp.is_file()
@@ -1258,10 +1262,12 @@ pub(super) fn register_jni_dex<'js>(
                                 {
                                     let is_zip = bytes.starts_with(b"PK\x03\x04")
                                         || bytes.starts_with(b"PK\x05\x06")
-                                        || p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
-                                            e.eq_ignore_ascii_case("apk")
-                                                || e.eq_ignore_ascii_case("zip")
-                                        });
+                                        || p.extension().and_then(|s| s.to_str()).is_some_and(
+                                            |e| {
+                                                e.eq_ignore_ascii_case("apk")
+                                                    || e.eq_ignore_ascii_case("zip")
+                                            },
+                                        );
                                     if is_zip {
                                         let entries =
                                             crate::loader::extract_dex_entries_from_apk_bytes(
@@ -1271,7 +1277,10 @@ pub(super) fn register_jni_dex<'js>(
                                         if entries.is_empty() {
                                             return Err(throw_err(
                                                 &ctx,
-                                                format!("APK/ZIP 中未找到 classes*.dex: {}", p.display()),
+                                                format!(
+                                                    "APK/ZIP 中未找到 classes*.dex: {}",
+                                                    p.display()
+                                                ),
                                             ));
                                         }
                                         let data = uc.get_data_mut();
@@ -1332,11 +1341,7 @@ pub(super) fn register_jni_dex<'js>(
                       prefix: Option<String>|
                       -> rquickjs::Result<Vec<String>> {
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        Ok(uc
-                            .get_data()
-                            .jni
-                            .dex_index
-                            .list_classes(prefix.as_deref()))
+                        Ok(uc.get_data().jni.dex_index.list_classes(prefix.as_deref()))
                     })
                 },
             )?,
@@ -1435,7 +1440,8 @@ pub(super) fn register_jni_dex<'js>(
                 move |ctx: Ctx<'_>, emu_id: usize, keep_ref: f64| -> rquickjs::Result<usize> {
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let d = uc.get_data_mut();
-                        Ok(d.jni.pop_local_frame(&mut d.mem, JObjectRef(keep_ref as u64)))
+                        Ok(d.jni
+                            .pop_local_frame(&mut d.mem, JObjectRef(keep_ref as u64)))
                     })
                 },
             )?,
@@ -1447,14 +1453,17 @@ pub(super) fn register_jni_dex<'js>(
         let host = Rc::clone(host);
         native.set(
             "jniObjectCount",
-            Function::new(ctx.clone(), move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<usize> {
-                let h = host.borrow();
-                let entry = h
-                    .emus
-                    .get(emu_id)
-                    .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                Ok(entry.emu.jni().objects.len())
-            })?,
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<usize> {
+                    let h = host.borrow();
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    Ok(entry.emu.jni().objects.len())
+                },
+            )?,
         )?;
     }
 

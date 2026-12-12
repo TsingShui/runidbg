@@ -94,7 +94,11 @@ impl HleTraceEvent {
             ),
             "memset" | "bzero" | "calloc_zero" => format!(
                 "    [HLE {}] dst=0x{:016x} byte=0x{:02x} len={} caller=0x{:016x}",
-                self.op, self.dst, self.src & 0xFF, self.len, self.pc
+                self.op,
+                self.dst,
+                self.src & 0xFF,
+                self.len,
+                self.pc
             ),
             "malloc" | "calloc" | "realloc" | "posix_memalign" => format!(
                 "    [HLE {}] ptr=0x{:016x} size={} caller=0x{:016x}",

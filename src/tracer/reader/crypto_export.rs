@@ -214,7 +214,8 @@ impl TraceReader {
                         }
                     }
                 }
-                if ext.kind == ExtKind::MemRead as u8 && ext.size_or_reg == 4 && (ext.addr & 3) == 0 {
+                if ext.kind == ExtKind::MemRead as u8 && ext.size_or_reg == 4 && (ext.addr & 3) == 0
+                {
                     let v32 = (val & 0xFFFF_FFFF) as u32;
                     if v32 != 0 {
                         if let Some(&tidx) = crc32_ieee_inv.get(&v32) {
@@ -249,9 +250,9 @@ impl TraceReader {
                     let page = ext.addr & !0xFF;
                     let off = (ext.addr & 0xFF) as u8;
                     let b = (val & 0xFF) as usize;
-                    let need_split = rc4_active
-                        .get(&page)
-                        .is_some_and(|cur| ext.seq_low32.saturating_sub(cur.last_seq) > RC4_WINDOW_GAP);
+                    let need_split = rc4_active.get(&page).is_some_and(|cur| {
+                        ext.seq_low32.saturating_sub(cur.last_seq) > RC4_WINDOW_GAP
+                    });
                     if need_split {
                         if let Some(old) = rc4_active.remove(&page) {
                             rc4_finished.push(old);
@@ -344,7 +345,11 @@ impl TraceReader {
                         if access_end <= cand.base || ext.addr >= cand_end {
                             continue;
                         }
-                        let table = if cand.is_inv { &AES_INV_SBOX } else { &AES_SBOX };
+                        let table = if cand.is_inv {
+                            &AES_INV_SBOX
+                        } else {
+                            &AES_SBOX
+                        };
                         let mut bad_hit = false;
                         for (bi, &b) in bytes.iter().take(sz).enumerate() {
                             let a = ext.addr.wrapping_add(bi as u64);
@@ -374,7 +379,11 @@ impl TraceReader {
                     if cand.reads.is_empty() {
                         continue;
                     }
-                    let table = if cand.is_inv { &AES_INV_SBOX } else { &AES_SBOX };
+                    let table = if cand.is_inv {
+                        &AES_INV_SBOX
+                    } else {
+                        &AES_SBOX
+                    };
                     let map = seq_to_idx.get_or_insert_with(|| self.build_seq_index_map());
                     let mut idx_reads: Vec<(usize, u64, u8)> = cand
                         .reads
@@ -399,36 +408,37 @@ impl TraceReader {
                         "AES (S-Box)"
                     };
 
-                    let emit_cluster = |groups: &mut Vec<CryptoHitGroup>,
-                                            s: usize,
-                                            e: usize,
-                                            pc: u64,
-                                            hits: usize,
-                                            offs: &[u64; 4],
-                                            non_ascii: &[u64; 4]| {
-                        let matched_distinct: u32 = offs.iter().map(|w| w.count_ones()).sum();
-                        let non_ascii_distinct: u32 =
-                            non_ascii.iter().map(|w| w.count_ones()).sum();
-                        let min_non_ascii = if matched_distinct >= 8 { 2 } else { 1 };
-                        if matched_distinct < 6 || non_ascii_distinct < min_non_ascii {
-                            return;
-                        }
-                        let pos = bad_idxs.partition_point(|&b| b < s);
-                        if pos < bad_idxs.len() && bad_idxs[pos] <= e {
-                            return;
-                        }
-                        let (in_addrs, out_addrs) = self.infer_window_io_buffers(s, e);
-                        groups.push(CryptoHitGroup {
-                            algorithm: algo,
-                            start_idx: s,
-                            end_idx: e,
-                            first_pc: pc,
-                            hit_count: hits,
-                            distinct_constants: vec![matched_distinct, non_ascii_distinct],
-                            input_addrs: in_addrs,
-                            output_addrs: out_addrs,
-                        });
-                    };
+                    let emit_cluster =
+                        |groups: &mut Vec<CryptoHitGroup>,
+                         s: usize,
+                         e: usize,
+                         pc: u64,
+                         hits: usize,
+                         offs: &[u64; 4],
+                         non_ascii: &[u64; 4]| {
+                            let matched_distinct: u32 = offs.iter().map(|w| w.count_ones()).sum();
+                            let non_ascii_distinct: u32 =
+                                non_ascii.iter().map(|w| w.count_ones()).sum();
+                            let min_non_ascii = if matched_distinct >= 8 { 2 } else { 1 };
+                            if matched_distinct < 6 || non_ascii_distinct < min_non_ascii {
+                                return;
+                            }
+                            let pos = bad_idxs.partition_point(|&b| b < s);
+                            if pos < bad_idxs.len() && bad_idxs[pos] <= e {
+                                return;
+                            }
+                            let (in_addrs, out_addrs) = self.infer_window_io_buffers(s, e);
+                            groups.push(CryptoHitGroup {
+                                algorithm: algo,
+                                start_idx: s,
+                                end_idx: e,
+                                first_pc: pc,
+                                hit_count: hits,
+                                distinct_constants: vec![matched_distinct, non_ascii_distinct],
+                                input_addrs: in_addrs,
+                                output_addrs: out_addrs,
+                            });
+                        };
 
                     let mut cur_start = idx_reads[0].0;
                     let mut cur_end = idx_reads[0].0;
@@ -714,12 +724,12 @@ impl TraceReader {
             let mut cur_pc = 0u64;
             let mut cur_hits = 0usize;
             let mut cur_consts: BTreeSet<u32> = BTreeSet::new();
-            let min_consts = if matches!(algo, "CRC32" | "AES (ARMv8-CE)" | "Simon-128" | "TEA/XTEA")
-            {
-                1
-            } else {
-                2
-            };
+            let min_consts =
+                if matches!(algo, "CRC32" | "AES (ARMv8-CE)" | "Simon-128" | "TEA/XTEA") {
+                    1
+                } else {
+                    2
+                };
 
             for (idx, pc, c) in events {
                 if cur_hits == 0 {
@@ -774,13 +784,23 @@ impl TraceReader {
         let sha1_ranges: Vec<(usize, usize)> = groups
             .iter()
             .filter(|g| g.algorithm == "SHA-1")
-            .map(|g| (g.start_idx.saturating_sub(500), g.end_idx.saturating_add(500)))
+            .map(|g| {
+                (
+                    g.start_idx.saturating_sub(500),
+                    g.end_idx.saturating_add(500),
+                )
+            })
             .collect();
         // 如果某窗口同时命中查表 CRC32 与单常量 CRC32（如 table[0x80] == 0xedb88320），保留查表命中避免重复报出
         let crc_tbl_ranges: Vec<(usize, usize)> = groups
             .iter()
             .filter(|g| matches!(g.algorithm, "CRC32 (Table)" | "CRC32C (Table)"))
-            .map(|g| (g.start_idx.saturating_sub(256), g.end_idx.saturating_add(256)))
+            .map(|g| {
+                (
+                    g.start_idx.saturating_sub(256),
+                    g.end_idx.saturating_add(256),
+                )
+            })
             .collect();
         groups.retain(|g| {
             if g.algorithm == "MD5" {
@@ -972,7 +992,11 @@ impl TraceReader {
         (coalesce(&read_bytes), coalesce(&written_bytes))
     }
 
-    pub(super) fn attribute_pre_exec(&self, raw_idx: usize, raw_rec: TraceRecord) -> (usize, TraceRecord) {
+    pub(super) fn attribute_pre_exec(
+        &self,
+        raw_idx: usize,
+        raw_rec: TraceRecord,
+    ) -> (usize, TraceRecord) {
         if raw_idx > 0 {
             if let Some(prev) = self.get(raw_idx - 1) {
                 if raw_rec.seq_low32 == prev.seq_low32.wrapping_add(1) {

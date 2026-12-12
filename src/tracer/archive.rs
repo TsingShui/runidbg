@@ -375,11 +375,7 @@ impl TraceArchive {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_name = format!(
-            ".rtrace_tmp_{}_{}.part",
-            std::process::id(),
-            nanos
-        );
+        let tmp_name = format!(".rtrace_tmp_{}_{}.part", std::process::id(), nanos);
         let tmp_path = parent_dir.join(tmp_name);
         let write_res = (|| -> io::Result<()> {
             let tmp_file = OpenOptions::new()
@@ -405,7 +401,8 @@ impl TraceArchive {
             return Err(e.into());
         }
 
-        let archive_file_len = (RTRACE_HEADER_SIZE + meta_bytes.len() + idx_payload.len() + ext_payload.len()) as u64;
+        let archive_file_len =
+            (RTRACE_HEADER_SIZE + meta_bytes.len() + idx_payload.len() + ext_payload.len()) as u64;
         Ok(TraceArchiveInfo {
             version: RTRACE_VERSION,
             flags,
@@ -616,7 +613,9 @@ impl TraceArchive {
 
         for d in &discovered {
             if same_path(&d.idx_path, out_path)
-                || d.ext_path.as_ref().is_some_and(|ep| same_path(ep, out_path))
+                || d.ext_path
+                    .as_ref()
+                    .is_some_and(|ep| same_path(ep, out_path))
             {
                 return Err(invalid_data("输出 .rtrace 路径不能与输入线程流文件相同"));
             }
@@ -891,9 +890,7 @@ impl TraceArchive {
             Some(want) => threads
                 .iter()
                 .position(|t| t.tid == want)
-                .ok_or_else(|| {
-                    invalid_data(format!(".rtrace v2 归档中未找到线程 tid={want}"))
-                })?,
+                .ok_or_else(|| invalid_data(format!(".rtrace v2 归档中未找到线程 tid={want}")))?,
         };
         let mut offset = payload_start;
         for entry in &threads[..target_pos] {
@@ -1007,7 +1004,8 @@ impl TraceArchive {
             };
 
             let encoded_mods = encode_modules_meta(&info.modules);
-            let mod_lines = (!encoded_mods.is_empty()).then(|| encoded_mods.replace(';', "\n") + "\n");
+            let mod_lines =
+                (!encoded_mods.is_empty()).then(|| encoded_mods.replace(';', "\n") + "\n");
 
             let mut manifest_entries: Vec<(u64, PathBuf, Option<PathBuf>, u64, u64)> =
                 Vec::with_capacity(decoded_threads.len());
@@ -1056,10 +1054,11 @@ impl TraceArchive {
                 ));
             }
 
-            let level_str = info
-                .recorded_level
-                .as_deref()
-                .unwrap_or(if info.has_ext { "full" } else { "fast" });
+            let level_str = info.recorded_level.as_deref().unwrap_or(if info.has_ext {
+                "full"
+            } else {
+                "fast"
+            });
             let manifest_json = format_unpacked_threads_manifest(level_str, &manifest_entries);
             let manifest_out = out_dir.join("threads.json");
             if let Err(e) = write_unpack_file(&manifest_out, manifest_json.as_bytes(), overwrite) {
@@ -1153,9 +1152,7 @@ fn build_bounded_archive_meta(
     if let Some(fname) = source_idx_name {
         meta.insert("source_idx".to_string(), sanitize_meta_value(fname));
     }
-    let clean_note = note
-        .map(sanitize_meta_value)
-        .filter(|s| !s.is_empty());
+    let clean_note = note.map(sanitize_meta_value).filter(|s| !s.is_empty());
     if let Some(ref n) = clean_note {
         meta.insert("note".to_string(), n.clone());
     }
@@ -1457,13 +1454,10 @@ fn read_and_validate_header_meta_toc<R: Read>(
         }
         let has_ext = (flags & RTRACE_FLAG_HAS_EXT) != 0;
         if !has_ext && (ext_raw_len != 0 || ext_comp_len != 0 || ext_crc32 != 0) {
-            return Err(invalid_data(
-                ".rtrace 未置位 HAS_EXT 但扩展流长度/CRC 非零",
-            ));
+            return Err(invalid_data(".rtrace 未置位 HAS_EXT 但扩展流长度/CRC 非零"));
         }
         let compressed = (flags & RTRACE_FLAG_DEFLATE) != 0;
-        if !compressed
-            && (idx_comp_len != idx_raw_len || (has_ext && ext_comp_len != ext_raw_len))
+        if !compressed && (idx_comp_len != idx_raw_len || (has_ext && ext_comp_len != ext_raw_len))
         {
             return Err(invalid_data(
                 ".rtrace 未压缩模式下 comp_len 必须严格等于 raw_len",
@@ -1500,9 +1494,7 @@ fn read_and_validate_header_meta_toc<R: Read>(
         .checked_add(RTRACE_V2_TOC_HEADER_SIZE as u64)
         .ok_or_else(|| invalid_data(".rtrace v2 TOC 偏移溢出"))?;
     if file_len < min_toc_end {
-        return Err(invalid_data(
-            ".rtrace v2 文件长度不足以容纳线程 TOC 头部",
-        ));
+        return Err(invalid_data(".rtrace v2 文件长度不足以容纳线程 TOC 头部"));
     }
     let mut toc_hdr = [0u8; RTRACE_V2_TOC_HEADER_SIZE];
     reader.read_exact(&mut toc_hdr)?;
@@ -1580,7 +1572,8 @@ fn read_and_validate_header_meta_toc<R: Read>(
     for i in 0..thread_count {
         let base = i * RTRACE_V2_TOC_ENTRY_SIZE;
         let tid = u64::from_le_bytes(toc_entries_buf[base..base + 8].try_into().unwrap());
-        let t_idx_raw = u64::from_le_bytes(toc_entries_buf[base + 8..base + 16].try_into().unwrap());
+        let t_idx_raw =
+            u64::from_le_bytes(toc_entries_buf[base + 8..base + 16].try_into().unwrap());
         let t_idx_comp =
             u64::from_le_bytes(toc_entries_buf[base + 16..base + 24].try_into().unwrap());
         let t_idx_crc =
@@ -1632,8 +1625,7 @@ fn read_and_validate_header_meta_toc<R: Read>(
                 ".rtrace v2 线程 tid={tid} ext_records ({t_ext_records}) 与 ext_raw_len 计算值 ({expected_ext}) 不一致"
             )));
         }
-        if !has_ext && (t_ext_raw != 0 || t_ext_comp != 0 || t_ext_crc != 0 || t_ext_records != 0)
-        {
+        if !has_ext && (t_ext_raw != 0 || t_ext_comp != 0 || t_ext_crc != 0 || t_ext_records != 0) {
             return Err(invalid_data(format!(
                 ".rtrace v2 未置位 HAS_EXT 但线程 tid={tid} 存在非零扩展流字段"
             )));
@@ -1839,7 +1831,11 @@ pub(crate) fn discover_thread_dir(
                 ))
             })?;
             let ext_path = if let Some(ref ep_raw) = entry.ext_path {
-                resolve_thread_file_in_dir(dir, Some(ep_raw.as_str()), &format!("tid_{}.ext", entry.tid))
+                resolve_thread_file_in_dir(
+                    dir,
+                    Some(ep_raw.as_str()),
+                    &format!("tid_{}.ext", entry.tid),
+                )
             } else {
                 None
             };
@@ -1878,7 +1874,10 @@ pub(crate) fn discover_thread_dir(
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(rest) = fname.strip_prefix("tid_").and_then(|s| s.strip_suffix(".idx")) else {
+        let Some(rest) = fname
+            .strip_prefix("tid_")
+            .and_then(|s| s.strip_suffix(".idx"))
+        else {
             continue;
         };
         let Ok(tid) = rest.parse::<u64>() else {
@@ -2211,7 +2210,8 @@ fn parse_threads_manifest_json(
                             return Err(invalid_data("threads.json 线程对象格式错误"));
                         }
                     }
-                    let tid = tid.ok_or_else(|| invalid_data("threads.json 线程项缺少 tid 字段"))?;
+                    let tid =
+                        tid.ok_or_else(|| invalid_data("threads.json 线程项缺少 tid 字段"))?;
                     threads.push(ParsedManifestThread {
                         tid,
                         idx_path,
@@ -2350,7 +2350,9 @@ fn sanitize_file_stem(raw: &str, strict: bool) -> EmuResult<String> {
         || trimmed_raw.contains('\0')
         || trimmed_raw.contains("..")
     {
-        return Err(invalid_data(format!("无效或不安全的解包文件名前缀: `{raw}`")));
+        return Err(invalid_data(format!(
+            "无效或不安全的解包文件名前缀: `{raw}`"
+        )));
     }
     let out: String = if strict {
         if !trimmed_raw
@@ -2376,7 +2378,9 @@ fn sanitize_file_stem(raw: &str, strict: bool) -> EmuResult<String> {
     };
     let final_stem = out.trim_matches('.');
     if final_stem.is_empty() || final_stem.contains("..") {
-        return Err(invalid_data(format!("无效或不安全的解包文件名前缀: `{raw}`")));
+        return Err(invalid_data(format!(
+            "无效或不安全的解包文件名前缀: `{raw}`"
+        )));
     }
     let base_upper = final_stem
         .split('.')
@@ -2544,13 +2548,15 @@ mod tests {
         assert_eq!(inspected.threads, packed.threads);
 
         // load_buffers loads primary/first thread (tid=1001)
-        let (idx_primary, ext_primary, info_primary) = TraceArchive::load_buffers(&v2_path).unwrap();
+        let (idx_primary, ext_primary, info_primary) =
+            TraceArchive::load_buffers(&v2_path).unwrap();
         assert_eq!(idx_primary.len(), 3 * size_of::<TraceRecord>());
         assert_eq!(ext_primary.as_ref().unwrap().len(), size_of::<ExtRecord>());
         assert!(info_primary.is_multi_thread);
 
         // load_thread_buffers random-access seek to tid=2002
-        let (idx_2002, ext_2002, _) = TraceArchive::load_thread_buffers(&v2_path, Some(2002)).unwrap();
+        let (idx_2002, ext_2002, _) =
+            TraceArchive::load_thread_buffers(&v2_path, Some(2002)).unwrap();
         assert_eq!(idx_2002.len(), 2 * size_of::<TraceRecord>());
         assert_eq!(ext_2002.as_ref().unwrap().len(), 2 * size_of::<ExtRecord>());
         assert!(TraceArchive::load_thread_buffers(&v2_path, Some(7777)).is_err());

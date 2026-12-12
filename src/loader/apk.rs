@@ -228,7 +228,10 @@ fn parse_axml_string_pool(chunk: &[u8]) -> Vec<String> {
                     out.push(String::new());
                     continue;
                 };
-                ((((first & 0x7fff) as usize) << 16) | (second as usize), pos + 4)
+                (
+                    (((first & 0x7fff) as usize) << 16) | (second as usize),
+                    pos + 4,
+                )
             } else {
                 (first as usize, pos + 2)
             };

@@ -118,12 +118,19 @@ fn parse_seq_range(s: &str) -> Result<(Option<usize>, Option<usize>)> {
     let start = if lhs.trim().is_empty() {
         None
     } else {
-        Some(lhs.trim().parse::<usize>().with_context(|| format!("无效的起始序号: {lhs}"))?)
+        Some(
+            lhs.trim()
+                .parse::<usize>()
+                .with_context(|| format!("无效的起始序号: {lhs}"))?,
+        )
     };
     let end = if rhs.trim().is_empty() {
         None
     } else {
-        let raw_end = rhs.trim().parse::<usize>().with_context(|| format!("无效的结束序号: {rhs}"))?;
+        let raw_end = rhs
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("无效的结束序号: {rhs}"))?;
         if inclusive_end {
             Some(raw_end)
         } else {
@@ -144,7 +151,10 @@ fn parse_seq_range(s: &str) -> Result<(Option<usize>, Option<usize>)> {
 fn parse_stop_mem(s: &str) -> Result<(u64, usize)> {
     if let Some((a, l)) = s.split_once(':') {
         let addr = parse_u64_hex_or_dec(a.trim())?;
-        let len = l.trim().parse::<usize>().with_context(|| format!("无效的 --stop-mem 长度: {l}"))?;
+        let len = l
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("无效的 --stop-mem 长度: {l}"))?;
         if len == 0 || len > 65536 {
             bail!("--stop-mem 长度必须在 1..=65536 之间");
         }
@@ -675,7 +685,9 @@ fn tape_slice_command(args: &[String]) -> Result<()> {
                         level = runidbg_arm64_emu_tracer::tracer::TraceLevel::Full;
                         level_name = "full";
                     }
-                    other => bail!("tape slice 无效的 --level 值 `{other}`（支持 fast|reg_delta|full）"),
+                    other => {
+                        bail!("tape slice 无效的 --level 值 `{other}`（支持 fast|reg_delta|full）")
+                    }
                 }
             }
             "--simd" => {
@@ -901,7 +913,8 @@ fn tape_slice_command(args: &[String]) -> Result<()> {
             }
         }
     } else {
-        let summary = player.trace_slice_to_dir_with_options(start, end, &slice_opts, &final_out)?;
+        let summary =
+            player.trace_slice_to_dir_with_options(start, end, &slice_opts, &final_out)?;
         if json_out {
             let ext_s = summary.ext_path.as_ref().map(|p| p.display().to_string());
             println!(
@@ -1066,7 +1079,9 @@ fn debug_gdb_command(args: &[String]) -> Result<()> {
                 pkg = Some(take_flag_value(args, &mut i, "debug", "--pkg")?.to_string());
             }
             "--tape" => {
-                tape_path = Some(PathBuf::from(take_flag_value(args, &mut i, "debug", "--tape")?));
+                tape_path = Some(PathBuf::from(take_flag_value(
+                    args, &mut i, "debug", "--tape",
+                )?));
             }
             "--checkpoint" => {
                 let raw = take_flag_value(args, &mut i, "debug", "--checkpoint")?;
@@ -1076,9 +1091,7 @@ fn debug_gdb_command(args: &[String]) -> Result<()> {
                 let raw = take_flag_value(args, &mut i, "debug", "--backend")?;
                 let kind: runidbg_arm64_emu_tracer::BackendKind = raw.parse()?;
                 if !kind.supports_gdb() {
-                    bail!(
-                        "GDB 调试模式仅支持 `unicorn` 后端，后端 `{kind}` 仅限仿真模式使用"
-                    );
+                    bail!("GDB 调试模式仅支持 `unicorn` 后端，后端 `{kind}` 仅限仿真模式使用");
                 }
             }
             other if other.starts_with("--") => bail!("debug 未知参数: {other}"),
@@ -1118,13 +1131,13 @@ fn debug_gdb_command(args: &[String]) -> Result<()> {
                     }
                     runidbg_arm64_emu_tracer::TapeSelector::Label(ref lbl) => {
                         if player.seek_bookmark(lbl).is_err() {
-                            let cp = checkpoints.iter().rev().find(|c| c.label == *lbl).ok_or_else(
-                                || {
-                                    anyhow::anyhow!(
-                                        "时间旅行磁带中未找到书签或检查点标签 `{lbl}`"
-                                    )
-                                },
-                            )?;
+                            let cp = checkpoints
+                                .iter()
+                                .rev()
+                                .find(|c| c.label == *lbl)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("时间旅行磁带中未找到书签或检查点标签 `{lbl}`")
+                                })?;
                             player.seek_insn(cp.insn_count)?;
                         }
                     }
@@ -1290,9 +1303,7 @@ fn pack_command(args: &[String]) -> Result<()> {
             }
         }
         let info = runidbg_arm64_emu_tracer::tracer::TraceArchive::pack_thread_dir(
-            &idx_path,
-            &final_out,
-            &opts,
+            &idx_path, &final_out, &opts,
         )?;
         println!(
             "已打包多线程 Trace 归档 (.rtrace v2, {} 个线程) 到 {}",
@@ -1341,7 +1352,9 @@ fn unpack_command(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--out-dir" | "-o" => {
                 let flag = args[i].as_str();
-                out_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "unpack", flag)?));
+                out_dir = Some(PathBuf::from(take_flag_value(
+                    args, &mut i, "unpack", flag,
+                )?));
             }
             "--stem" => {
                 stem = Some(take_flag_value(args, &mut i, "unpack", "--stem")?.to_string());
@@ -1718,9 +1731,7 @@ fn format_taint_json(
     let mems: Vec<String> = report
         .tainted_mem_ranges
         .iter()
-        .map(|&(a, l, m)| {
-            format!("{{\"addr\":\"0x{a:x}\",\"len\":{l},\"tag_mask\":\"0x{m:x}\"}}")
-        })
+        .map(|&(a, l, m)| format!("{{\"addr\":\"0x{a:x}\",\"len\":{l},\"tag_mask\":\"0x{m:x}\"}}"))
         .collect();
     let steps: Vec<String> = report
         .steps
@@ -1787,7 +1798,10 @@ fn decompile_command(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--ext" => {
                 ext_path = Some(PathBuf::from(take_flag_value(
-                    args, &mut i, "decompile", "--ext",
+                    args,
+                    &mut i,
+                    "decompile",
+                    "--ext",
                 )?));
             }
             "--tid" => {
@@ -1806,9 +1820,7 @@ fn decompile_command(args: &[String]) -> Result<()> {
                 }
             }
             "--reg" => {
-                target_reg = Some(
-                    take_flag_value(args, &mut i, "decompile", "--reg")?.to_string(),
-                );
+                target_reg = Some(take_flag_value(args, &mut i, "decompile", "--reg")?.to_string());
             }
             "--at" => {
                 let v = take_flag_value(args, &mut i, "decompile", "--at")?;
@@ -1878,7 +1890,10 @@ fn decompile_command(args: &[String]) -> Result<()> {
             }
             "--out" => {
                 out_path = Some(PathBuf::from(take_flag_value(
-                    args, &mut i, "decompile", "--out",
+                    args,
+                    &mut i,
+                    "decompile",
+                    "--out",
                 )?));
             }
             other => bail!("decompile 未知参数: {other}"),
@@ -1935,7 +1950,11 @@ fn decompile_command(args: &[String]) -> Result<()> {
             } else {
                 false
             };
-            if is_multi { tid } else { None }
+            if is_multi {
+                tid
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1948,10 +1967,8 @@ fn decompile_command(args: &[String]) -> Result<()> {
             .to_string();
         opened_refs.push((label, rr));
     }
-    let ref_slices: Vec<(&str, &TraceReader)> = opened_refs
-        .iter()
-        .map(|(l, r)| (l.as_str(), r))
-        .collect();
+    let ref_slices: Vec<(&str, &TraceReader)> =
+        opened_refs.iter().map(|(l, r)| (l.as_str(), r)).collect();
     let report = reader.decompile_slice_with_refs(&seed, &opts, &ref_slices);
     let summary = report.format_summary();
     if let Some(out) = out_path {
@@ -2003,9 +2020,8 @@ fn vm_command(args: &[String]) -> Result<()> {
                 )?)?);
             }
             "--dispatcher" => {
-                dispatcher_spec = Some(
-                    take_flag_value(args, &mut i, "vm", "--dispatcher")?.to_string(),
-                );
+                dispatcher_spec =
+                    Some(take_flag_value(args, &mut i, "vm", "--dispatcher")?.to_string());
             }
             "--merge-by-bcmem" => {
                 opts.merge_by_bcmem = true;
@@ -2026,7 +2042,8 @@ fn vm_command(args: &[String]) -> Result<()> {
                 opts.bc_ptr_addr = Some(parse_u64_hex_or_dec(v)?);
             }
             "--base-reg" => {
-                base_reg_name = Some(take_flag_value(args, &mut i, "vm", "--base-reg")?.to_string());
+                base_reg_name =
+                    Some(take_flag_value(args, &mut i, "vm", "--base-reg")?.to_string());
             }
             "--reg-count" => {
                 let v = take_flag_value(args, &mut i, "vm", "--reg-count")?;
@@ -2134,7 +2151,10 @@ fn vm_command(args: &[String]) -> Result<()> {
     if json_out {
         println!("{}", format_vm_json(&report, base_addr, &resolver));
     } else {
-        print!("{}", report.format_summary_with_resolver(base_addr, Some(&resolver)));
+        print!(
+            "{}",
+            report.format_summary_with_resolver(base_addr, Some(&resolver))
+        );
     }
     Ok(())
 }
@@ -2166,10 +2186,7 @@ fn format_vm_json(
         .map(|&p| format!("\"0x{p:x}\""))
         .collect();
     let rec_base = match &report.recommended_base_reg {
-        Some((r, sz, hits)) => format!(
-            "{{\"reg\":{},\"size\":{sz},\"hits\":{hits}}}",
-            json_str(r)
-        ),
+        Some((r, sz, hits)) => format!("{{\"reg\":{},\"size\":{sz},\"hits\":{hits}}}", json_str(r)),
         None => "null".to_string(),
     };
     let handlers: Vec<String> = report
@@ -2327,9 +2344,10 @@ fn collect_trace_files_in_dir(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
         .collect();
     if !packed_stems.is_empty() {
         dir_files.retain(|p| {
-            let is_raw = p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("idx") || e.eq_ignore_ascii_case("trace")
-            });
+            let is_raw = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("idx") || e.eq_ignore_ascii_case("trace"));
             !(is_raw && p.file_stem().is_some_and(|s| packed_stems.contains(s)))
         });
     }
@@ -2385,7 +2403,8 @@ fn batch_diff_command(args: &[String]) -> Result<()> {
                     let preg = runidbg_arm64_emu_tracer::tracer::parse_gpr_slot(ptr_s.trim())
                         .ok_or_else(|| anyhow::anyhow!("无效的 --buf 指针寄存器: {ptr_s}"))?;
                     opts.buf_ptr_reg = Some(preg);
-                    if let Some(lreg) = runidbg_arm64_emu_tracer::tracer::parse_gpr_slot(len_s.trim())
+                    if let Some(lreg) =
+                        runidbg_arm64_emu_tracer::tracer::parse_gpr_slot(len_s.trim())
                     {
                         opts.buf_len_reg = Some(lreg);
                     } else {
@@ -2435,7 +2454,10 @@ fn batch_diff_command(args: &[String]) -> Result<()> {
         }
     }
     if trace_paths.len() < 2 {
-        bail!("batch-diff 至少需要 2 份轨迹文件（当前 {} 份）", trace_paths.len());
+        bail!(
+            "batch-diff 至少需要 2 份轨迹文件（当前 {} 份）",
+            trace_paths.len()
+        );
     }
     let mut opened: Vec<(String, TraceReader)> = Vec::with_capacity(trace_paths.len());
     for p in &trace_paths {
@@ -2531,7 +2553,8 @@ fn triage_command(args: &[String]) -> Result<()> {
                 )?)?);
             }
             "--base" => {
-                base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "triage", "--base")?)?;
+                base_addr =
+                    parse_u64_hex_or_dec(take_flag_value(args, &mut i, "triage", "--base")?)?;
             }
             "--elf" => {
                 let spec = take_flag_value(args, &mut i, "triage", "--elf")?;
@@ -2721,7 +2744,9 @@ fn mem_command(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--ext" => {
-                ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "mem", "--ext")?));
+                ext_path = Some(PathBuf::from(take_flag_value(
+                    args, &mut i, "mem", "--ext",
+                )?));
             }
             "--tid" => {
                 tid = Some(parse_u64_hex_or_dec(take_flag_value(
@@ -2754,7 +2779,9 @@ fn mem_command(args: &[String]) -> Result<()> {
                 i += 1;
             }
             "--out" => {
-                out_path = Some(PathBuf::from(take_flag_value(args, &mut i, "mem", "--out")?));
+                out_path = Some(PathBuf::from(take_flag_value(
+                    args, &mut i, "mem", "--out",
+                )?));
             }
             other => bail!("mem 未知参数: {other}"),
         }
@@ -2850,7 +2877,9 @@ fn strings_command(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--ext" => {
-                ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "strings", "--ext")?));
+                ext_path = Some(PathBuf::from(take_flag_value(
+                    args, &mut i, "strings", "--ext",
+                )?));
             }
             "--tid" => {
                 tid = Some(parse_u64_hex_or_dec(take_flag_value(
@@ -2858,7 +2887,8 @@ fn strings_command(args: &[String]) -> Result<()> {
                 )?)?);
             }
             "--base" => {
-                base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "strings", "--base")?)?;
+                base_addr =
+                    parse_u64_hex_or_dec(take_flag_value(args, &mut i, "strings", "--base")?)?;
             }
             "--elf" => {
                 let spec = take_flag_value(args, &mut i, "strings", "--elf")?;
@@ -2877,7 +2907,8 @@ fn strings_command(args: &[String]) -> Result<()> {
                     .clamp(2, 4096);
             }
             "--seq-range" => {
-                let (s, e) = parse_seq_range(take_flag_value(args, &mut i, "strings", "--seq-range")?)?;
+                let (s, e) =
+                    parse_seq_range(take_flag_value(args, &mut i, "strings", "--seq-range")?)?;
                 opts.min_seq = s.map(|v| v.min(u32::MAX as usize) as u32);
                 opts.max_seq = e.map(|v| v.min(u32::MAX as usize) as u32);
             }
@@ -2906,7 +2937,8 @@ fn strings_command(args: &[String]) -> Result<()> {
                 i += 1;
             }
             "--filter" => {
-                opts.filter = Some(take_raw_flag_value(args, &mut i, "strings", "--filter")?.to_string());
+                opts.filter =
+                    Some(take_raw_flag_value(args, &mut i, "strings", "--filter")?.to_string());
             }
             "--sort" => {
                 opts.sort_by = match take_flag_value(args, &mut i, "strings", "--sort")? {
@@ -2976,7 +3008,10 @@ fn strings_command(args: &[String]) -> Result<()> {
             items.join(",")
         );
     } else {
-        print!("{}", format_strings_report(&hits, &resolver, reader.len(), reader.ext_len()));
+        print!(
+            "{}",
+            format_strings_report(&hits, &resolver, reader.len(), reader.ext_len())
+        );
     }
     Ok(())
 }
@@ -3000,7 +3035,9 @@ fn funcs_command(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--ext" => {
-                ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "funcs", "--ext")?));
+                ext_path = Some(PathBuf::from(take_flag_value(
+                    args, &mut i, "funcs", "--ext",
+                )?));
             }
             "--tid" => {
                 tid = Some(parse_u64_hex_or_dec(take_flag_value(
@@ -3008,7 +3045,8 @@ fn funcs_command(args: &[String]) -> Result<()> {
                 )?)?);
             }
             "--base" => {
-                opts.base_addr = parse_u64_hex_or_dec(take_flag_value(args, &mut i, "funcs", "--base")?)?;
+                opts.base_addr =
+                    parse_u64_hex_or_dec(take_flag_value(args, &mut i, "funcs", "--base")?)?;
             }
             "--elf" => {
                 let spec = take_flag_value(args, &mut i, "funcs", "--elf")?;
@@ -3016,7 +3054,8 @@ fn funcs_command(args: &[String]) -> Result<()> {
                     .push(parse_elf_source_spec(spec).map_err(|e| anyhow::anyhow!(e))?);
             }
             "--seq-range" => {
-                let (s, e) = parse_seq_range(take_flag_value(args, &mut i, "funcs", "--seq-range")?)?;
+                let (s, e) =
+                    parse_seq_range(take_flag_value(args, &mut i, "funcs", "--seq-range")?)?;
                 opts.min_seq = s.map(|v| v.min(u32::MAX as usize) as u32);
                 opts.max_seq = e.map(|v| v.min(u32::MAX as usize) as u32);
             }
@@ -3079,7 +3118,9 @@ fn regs_command(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--ext" => {
-                ext_path = Some(PathBuf::from(take_flag_value(args, &mut i, "regs", "--ext")?));
+                ext_path = Some(PathBuf::from(take_flag_value(
+                    args, &mut i, "regs", "--ext",
+                )?));
             }
             "--tid" => {
                 tid = Some(parse_u64_hex_or_dec(take_flag_value(
@@ -3346,7 +3387,8 @@ fn main() -> Result<()> {
                 pc_filter_spec = Some(take_flag_value(&args, &mut i, cmd, "--pc")?.to_string());
             }
             "--ascii" => {
-                ascii_filter = Some(take_raw_flag_value(&args, &mut i, cmd, "--ascii")?.to_string());
+                ascii_filter =
+                    Some(take_raw_flag_value(&args, &mut i, cmd, "--ascii")?.to_string());
             }
             "--bytes" => {
                 bytes_filter = Some(parse_hex_bytes(take_flag_value(
@@ -3354,9 +3396,7 @@ fn main() -> Result<()> {
                 )?)?);
             }
             "--base" => {
-                base_addr = parse_u64_hex_or_dec(take_flag_value(
-                    &args, &mut i, cmd, "--base",
-                )?)?;
+                base_addr = parse_u64_hex_or_dec(take_flag_value(&args, &mut i, cmd, "--base")?)?;
             }
             "--elf" => {
                 let spec = take_flag_value(&args, &mut i, cmd, "--elf")?;
@@ -3426,8 +3466,8 @@ fn main() -> Result<()> {
             let end = range_end.min(start.saturating_add(limit));
 
             // 若打印窗口内含 `svc #0`，前向维护 X0..X8 并按需精确重建 C 字符串以自动内联翻译系统调用与路径参数
-            let has_svc_in_window = (start..end)
-                .any(|idx| reader.get(idx).is_some_and(|r| r.opcode == 0xd400_0001));
+            let has_svc_in_window =
+                (start..end).any(|idx| reader.get(idx).is_some_and(|r| r.opcode == 0xd400_0001));
             let mut live_regs: [Option<u64>; 32] = if has_svc_in_window {
                 reader.reconstruct_regs_at(start).0
             } else {
@@ -3479,7 +3519,8 @@ fn main() -> Result<()> {
                                     }
                                     buf.push(b);
                                 }
-                                (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned())
+                                (!buf.is_empty())
+                                    .then(|| String::from_utf8_lossy(&buf).into_owned())
                             });
                             format!(" ; [SVC] {decoded}")
                         } else {
@@ -3495,8 +3536,8 @@ fn main() -> Result<()> {
                     );
                     if has_svc_in_window {
                         let next_rec = reader.get(idx + 1);
-                        let next_gap = next_rec
-                            .is_some_and(|n| n.seq_low32 != rec.seq_low32.wrapping_add(1));
+                        let next_gap =
+                            next_rec.is_some_and(|n| n.seq_low32 != rec.seq_low32.wrapping_add(1));
                         if next_gap {
                             live_regs = [None; 32];
                         } else {
@@ -3579,7 +3620,12 @@ fn main() -> Result<()> {
                     println!(
                         "#{idx:06}{} {}",
                         format_rel(pc),
-                        decode_instruction_with_options(pc, op, Some((reg_id, target)), show_opcode)
+                        decode_instruction_with_options(
+                            pc,
+                            op,
+                            Some((reg_id, target)),
+                            show_opcode
+                        )
                     );
                 }
                 if reader.has_ext() {
@@ -3747,7 +3793,11 @@ fn main() -> Result<()> {
                     let cnt = node.insn_count();
                     let pct = (cnt as f64) * 100.0 / (total as f64);
                     let caller_str = if node.caller_pc != 0 {
-                        format!(" <- from 0x{:016x}{}", node.caller_pc, format_rel(node.caller_pc))
+                        format!(
+                            " <- from 0x{:016x}{}",
+                            node.caller_pc,
+                            format_rel(node.caller_pc)
+                        )
                     } else {
                         String::new()
                     };
@@ -3910,11 +3960,17 @@ fn main() -> Result<()> {
                     reader.ext_len(),
                     top_bl.len()
                 );
-                println!("\n=== Top {} 热点调用目标 (BL) ===", top_n.min(top_bl.len()));
+                println!(
+                    "\n=== Top {} 热点调用目标 (BL) ===",
+                    top_n.min(top_bl.len())
+                );
                 for (addr, cnt) in top_bl.into_iter().take(top_n) {
                     println!("  0x{addr:016x}{}  x{cnt}", format_rel(addr));
                 }
-                println!("\n=== Top {} 热点指令地址 (PC) ===", top_n.min(top_pcs.len()));
+                println!(
+                    "\n=== Top {} 热点指令地址 (PC) ===",
+                    top_n.min(top_pcs.len())
+                );
                 for (addr, cnt) in top_pcs.into_iter().take(top_n) {
                     println!("  0x{addr:016x}{}  x{cnt}", format_rel(addr));
                 }
@@ -4043,10 +4099,7 @@ mod tests {
 
     #[test]
     fn test_parse_pc_range_and_default_rtrace_out() {
-        assert_eq!(
-            parse_pc_range("0x1000..0x2000").unwrap(),
-            (0x1000, 0x2000)
-        );
+        assert_eq!(parse_pc_range("0x1000..0x2000").unwrap(), (0x1000, 0x2000));
         assert_eq!(parse_pc_range("100..200").unwrap(), (100, 200));
         assert!(parse_pc_range("0x2000..0x1000").is_err());
         assert!(parse_pc_range("0x1000..0x1000").is_err());
@@ -4167,7 +4220,11 @@ mod tests {
         pack_command(&s(&[mt_dir.to_str().unwrap()])).unwrap();
         let default_mt_arc = work.0.join("slice_mt.rtrace");
         assert!(default_mt_arc.is_file());
-        assert!(TraceArchive::inspect(&default_mt_arc).unwrap().is_multi_thread);
+        assert!(
+            TraceArchive::inspect(&default_mt_arc)
+                .unwrap()
+                .is_multi_thread
+        );
 
         // 8. unpack --info and unpack on v2 .rtrace
         unpack_command(&s(&[default_mt_arc.to_str().unwrap(), "--info"])).unwrap();

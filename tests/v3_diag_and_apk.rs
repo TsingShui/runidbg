@@ -20,7 +20,8 @@ fn test_phase2_env_diag_and_apk_loader() {
     {
         let file = std::fs::File::create(&apk_path).expect("create apk");
         let mut zw = ZipWriter::new(file);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         zw.start_file("AndroidManifest.xml", opts).unwrap();
         zw.write_all(br#"<manifest package="com.runidbg.demoapk" android:versionName="1.0"/>"#)

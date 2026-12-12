@@ -19,7 +19,10 @@ fn unique_temp_prefix(tag: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("runidbg_decomp_{tag}_{}_{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "runidbg_decomp_{tag}_{}_{nanos}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -52,9 +55,8 @@ fn trace_good64_snippet(
         emu.cpu_mut().mem_write(sbox_buf, sbox_bytes).unwrap();
     }
 
-    let tracer =
-        BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 16384, TraceLevel::Full)
-            .expect("create BinaryTracer");
+    let tracer = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 16384, TraceLevel::Full)
+        .expect("create BinaryTracer");
     emu.set_tracer(tracer).unwrap();
     emu.attach_tracer(code_base, code_base + 0x1000).unwrap();
 
@@ -81,8 +83,8 @@ fn test_slice_decompile_crypto_rotr_bswap_sbox_and_spill_elimination() {
     // 输入 4 字节小端 u32 = 0x11223344
     let input_u32 = 0x1122_3344u32;
     let sbox: [u8; 16] = [
-        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,
-        0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76,
     ];
 
     // 真实 ARM64 汇编：混入大量死代码、栈 spill、手写 ROTR32、S-Box 查表与 BSWAP32
@@ -465,7 +467,10 @@ fn test_slice_decompile_audit_regressions() {
         rep_u.format_summary()
     );
     let smt_u = rep_u.smt2.as_deref().unwrap();
-    assert!(smt_u.contains("concat"), "64-bit Bswap/Rbit 应展开为完整 concat");
+    assert!(
+        smt_u.contains("concat"),
+        "64-bit Bswap/Rbit 应展开为完整 concat"
+    );
     assert!(smt_u.contains("ite"), "64-bit Clz 应展开为完整 ite 链");
     if Command::new("cc").arg("--version").output().is_ok() {
         let c_file = idx_u.parent().unwrap().join("bitops64.c");

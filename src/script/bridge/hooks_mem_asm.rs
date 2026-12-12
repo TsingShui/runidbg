@@ -197,7 +197,9 @@ pub(super) fn register_hooks_mem_asm<'js>(
         native.set(
             "isDefaultFreezeLayout",
             Function::new(ctx.clone(), move || {
-                host.try_borrow().map(|h| h.default_freeze_layout).unwrap_or(false)
+                host.try_borrow()
+                    .map(|h| h.default_freeze_layout)
+                    .unwrap_or(false)
             })?,
         )?;
     }
@@ -533,7 +535,8 @@ pub(super) fn register_hooks_mem_asm<'js>(
                             uc.mem_write(a, slice)
                                 .map_err(|e| throw_err(&ctx, format!("memPatch 失败: {e:?}")))?;
                             let _ = uc.flush_cache(a, a.saturating_add(slice.len() as u64));
-                            uc.get_data_mut().invalidate_all_tracer_insn_range(a, slice.len());
+                            uc.get_data_mut()
+                                .invalidate_all_tracer_insn_range(a, slice.len());
                         }
                         Ok(slice.len())
                     })
@@ -549,14 +552,19 @@ pub(super) fn register_hooks_mem_asm<'js>(
             "memNop",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, addr: f64, count: usize| -> rquickjs::Result<usize> {
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      addr: f64,
+                      count: usize|
+                      -> rquickjs::Result<usize> {
                     let bytes = encode_arm64_nop(count.max(1));
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let a = addr as u64;
                         uc.mem_write(a, &bytes)
                             .map_err(|e| throw_err(&ctx, format!("memNop 失败: {e:?}")))?;
                         let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
-                        uc.get_data_mut().invalidate_all_tracer_insn_range(a, bytes.len());
+                        uc.get_data_mut()
+                            .invalidate_all_tracer_insn_range(a, bytes.len());
                         Ok(bytes.len())
                     })
                 },
@@ -588,7 +596,8 @@ pub(super) fn register_hooks_mem_asm<'js>(
                         uc.mem_write(a, &bytes)
                             .map_err(|e| throw_err(&ctx, format!("memRet 失败: {e:?}")))?;
                         let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
-                        uc.get_data_mut().invalidate_all_tracer_insn_range(a, bytes.len());
+                        uc.get_data_mut()
+                            .invalidate_all_tracer_insn_range(a, bytes.len());
                         Ok(bytes.len())
                     })
                 },
@@ -602,7 +611,10 @@ pub(super) fn register_hooks_mem_asm<'js>(
             "asmEncode",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, source: String, pc: Value<'js>| -> rquickjs::Result<TypedArray<'js, u8>> {
+                move |ctx: Ctx<'js>,
+                      source: String,
+                      pc: Value<'js>|
+                      -> rquickjs::Result<TypedArray<'js, u8>> {
                     let base_pc = js_addr_to_u64_strict(&ctx, &pc)?;
                     let bytes = crate::good64::assemble(&source, base_pc)
                         .map_err(|e| throw_err(&ctx, format!("good64 汇编失败: {e}")))?;
@@ -671,10 +683,12 @@ pub(super) fn register_hooks_mem_asm<'js>(
                         .map_err(|e| throw_err(&ctx, format!("good64 汇编失败: {e}")))?;
                     with_uc(&ctx, &host, emu_id, |uc| {
                         if !bytes.is_empty() {
-                            uc.mem_write(a, &bytes)
-                                .map_err(|e| throw_err(&ctx, format!("memPatchAsm 写入失败: {e:?}")))?;
+                            uc.mem_write(a, &bytes).map_err(|e| {
+                                throw_err(&ctx, format!("memPatchAsm 写入失败: {e:?}"))
+                            })?;
                             let _ = uc.flush_cache(a, a.saturating_add(bytes.len() as u64));
-                            uc.get_data_mut().invalidate_all_tracer_insn_range(a, bytes.len());
+                            uc.get_data_mut()
+                                .invalidate_all_tracer_insn_range(a, bytes.len());
                         }
                         Ok(bytes.len())
                     })
@@ -747,7 +761,10 @@ pub(super) fn register_hooks_mem_asm<'js>(
             "regGetBigInt",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, name: String| -> rquickjs::Result<BigInt<'js>> {
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      name: String|
+                      -> rquickjs::Result<BigInt<'js>> {
                     let reg = parse_reg_name(&name)
                         .ok_or_else(|| throw_err(&ctx, format!("未知寄存器: {name}")))?;
                     let val = with_uc(&ctx, &host, emu_id, |uc| {
@@ -902,8 +919,8 @@ pub(super) fn register_hooks_mem_asm<'js>(
                                     return Err(throw_err(
                                         &ctx,
                                         format!(
-                                            "hook.mem pcRange 无效: lo(0x{pc_lo:x}) > hi(0x{pc_hi:x})"
-                                        ),
+                                        "hook.mem pcRange 无效: lo(0x{pc_lo:x}) > hi(0x{pc_hi:x})"
+                                    ),
                                     ));
                                 }
                                 Some((pc_lo, pc_hi))
@@ -923,7 +940,9 @@ pub(super) fn register_hooks_mem_asm<'js>(
                             handles
                                 .native_hooks
                                 .borrow_mut()
-                                .add_mem_hook(emu_id, uc, begin, end, read, write, filter, persistent)
+                                .add_mem_hook(
+                                    emu_id, uc, begin, end, read, write, filter, persistent,
+                                )
                                 .map_err(|e| throw_err(&ctx, e))
                         })?;
                     let out = Object::new(ctx.clone())?;
@@ -1020,7 +1039,11 @@ pub(super) fn register_hooks_mem_asm<'js>(
                       func: Function<'js>|
                       -> rquickjs::Result<usize> {
                     let persistent = Persistent::save(&ctx, func);
-                    let key = if nr < 0.0 { SYSCALL_WILDCARD } else { nr as u64 };
+                    let key = if nr < 0.0 {
+                        SYSCALL_WILDCARD
+                    } else {
+                        nr as u64
+                    };
                     let handles = get_emu_handles(&ctx, &handles_table, emu_id)?;
                     with_unicorn_only(&ctx, &host, emu_id, "hook.syscall", |uc| {
                         Ok(handles

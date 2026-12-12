@@ -83,7 +83,8 @@ fn dynarmic_zstd_20_rounds_and_neon_cross_page_parity() {
         let ver_ptr = emu.call_symbol(&module, "ZSTD_versionString", &[]).unwrap();
         assert!(read_guest_cstr(emu.cpu(), ver_ptr, 64).starts_with("1.5."));
 
-        let payload = b"ARM64_DYNARMIC_ZSTD_WILDCOPY_128BIT_CROSS_PAGE_PAYLOAD_0123456789!".repeat(400);
+        let payload =
+            b"ARM64_DYNARMIC_ZSTD_WILDCOPY_128BIT_CROSS_PAGE_PAYLOAD_0123456789!".repeat(400);
         let bound = emu
             .call_symbol(&module, "ZSTD_compressBound", &[payload.len() as u64])
             .unwrap();
@@ -133,8 +134,14 @@ fn dynarmic_zstd_20_rounds_and_neon_cross_page_parity() {
 
     let (uc_comp, uc_out, uc_ms) = run_zstd(BackendKind::Unicorn);
     let (dy_comp, dy_out, dy_ms) = run_zstd(BackendKind::Dynarmic);
-    assert_eq!(uc_comp, dy_comp, "ZSTD compressed output must be bit-identical");
-    assert_eq!(uc_out, dy_out, "ZSTD decompressed output must be bit-identical");
+    assert_eq!(
+        uc_comp, dy_comp,
+        "ZSTD compressed output must be bit-identical"
+    );
+    assert_eq!(
+        uc_out, dy_out,
+        "ZSTD decompressed output must be bit-identical"
+    );
     eprintln!(
         "[bench] ZSTD 20 rounds: Unicorn={uc_ms:.2}ms, Dynarmic={dy_ms:.2}ms, speedup={:.2}x",
         uc_ms / dy_ms.max(0.001)
@@ -283,7 +290,8 @@ fn dynarmic_hle_pc_redirect_fault_pc_and_neon_128bit_cross_page() {
         neon_bytes.extend_from_slice(&i.to_le_bytes());
     }
     emu.cpu_mut().mem_write(code_base, &neon_bytes).unwrap();
-    emu.call_address(code_base, &[src_cross, dst_cross]).unwrap();
+    emu.call_address(code_base, &[src_cross, dst_cross])
+        .unwrap();
     assert_eq!(emu.cpu().mem_read_as_vec(dst_cross, 16).unwrap(), pattern);
 
     // 2. 验证 HLE PC 重定向（setjmp / longjmp + pthread_create / pthread_join）
@@ -329,7 +337,10 @@ fn dynarmic_hle_pc_redirect_fault_pc_and_neon_128bit_cross_page() {
         .expect_err("unmapped read must fail");
     match err {
         EmuError::GuestCrash(report) => {
-            assert_eq!(report.pc, fault_fn, "fault PC must not drift to RET_MAGIC_ADDR");
+            assert_eq!(
+                report.pc, fault_fn,
+                "fault PC must not drift to RET_MAGIC_ADDR"
+            );
             assert_ne!(report.pc, RET_MAGIC_ADDR);
         }
         other => panic!("expected GuestCrash, got {other:?}"),
@@ -358,10 +369,8 @@ fn dynarmic_js_backend_selection_and_metasec_parity() {
     use runidbg_arm64_emu_tracer::script::JsSession;
 
     // 1. JS 指定 backend: "dynarmic" + 验证 Unicorn-only hook.code / trace.start 返回明确错误且不落盘
-    let trace_tmp = std::env::temp_dir().join(format!(
-        "runidbg_non_uc_trace_{}.idx",
-        std::process::id()
-    ));
+    let trace_tmp =
+        std::env::temp_dir().join(format!("runidbg_non_uc_trace_{}.idx", std::process::id()));
     let _ = std::fs::remove_file(&trace_tmp);
     let script = format!(
         r#"
@@ -406,9 +415,7 @@ fn dynarmic_js_backend_selection_and_metasec_parity() {
     assert_eq!(v["supportsGdb"].as_bool(), Some(false));
     assert!(v["ver"].as_u64().unwrap_or(0) > 0);
     assert!(
-        v["hookErr"]
-            .as_str()
-            .is_some_and(|s| s.contains("unicorn")),
+        v["hookErr"].as_str().is_some_and(|s| s.contains("unicorn")),
         "expected unicorn-only guard error, got: {:?}",
         v["hookErr"]
     );
@@ -580,7 +587,8 @@ fn dynarmic_conscrypt_boringssl_and_cronet_143_parity() {
                 method: &runidbg_arm64_emu_tracer::jni::MethodDesc,
                 _args: &[JValue],
             ) -> JObjectRef {
-                if class_name == "org/chromium/base/JNIUtils" && method.name == "getSplitClassLoader"
+                if class_name == "org/chromium/base/JNIUtils"
+                    && method.name == "getSplitClassLoader"
                 {
                     return ctx.objects.add_local(JObject::Custom {
                         class_name: "java/lang/ClassLoader".to_string(),
@@ -608,7 +616,9 @@ fn dynarmic_conscrypt_boringssl_and_cronet_143_parity() {
         let module = emu.load_library(cronet_path).unwrap();
         assert_eq!(emu.call_jni_onload(&module).unwrap(), Some(0x0001_0006));
         assert!(emu.jni().registered_natives.len() >= 100);
-        let engine = emu.call_symbol(&module, "Cronet_Engine_Create", &[]).unwrap();
+        let engine = emu
+            .call_symbol(&module, "Cronet_Engine_Create", &[])
+            .unwrap();
         assert_ne!(engine, 0);
         let ver_ptr = emu
             .call_symbol(&module, "Cronet_Engine_GetVersionString", &[engine])
@@ -631,9 +641,18 @@ fn kvm_and_hypervisor_platform_guards_and_capabilities() {
     assert!(!BackendKind::Kvm.supports_gdb());
     assert!(!BackendKind::Hypervisor.supports_trace());
     assert!(!BackendKind::Hypervisor.supports_gdb());
-    assert_eq!("dynarmic".parse::<BackendKind>().unwrap(), BackendKind::Dynarmic);
-    assert_eq!("hyper".parse::<BackendKind>().unwrap(), BackendKind::Hypervisor);
-    assert_eq!("hvf".parse::<BackendKind>().unwrap(), BackendKind::Hypervisor);
+    assert_eq!(
+        "dynarmic".parse::<BackendKind>().unwrap(),
+        BackendKind::Dynarmic
+    );
+    assert_eq!(
+        "hyper".parse::<BackendKind>().unwrap(),
+        BackendKind::Hypervisor
+    );
+    assert_eq!(
+        "hvf".parse::<BackendKind>().unwrap(),
+        BackendKind::Hypervisor
+    );
 
     // 平台条件编译校验：Linux 默认编译 unicorn+dynarmic+kvm，macOS 默认编译 unicorn+dynarmic+hypervisor
     let compiled = BackendKind::compiled_backends();
@@ -665,11 +684,12 @@ fn kvm_and_hypervisor_platform_guards_and_capabilities() {
     }
 
     // 非 Linux aarch64 宿主机请求 KVM 应返回清晰 Backend 错误
-    #[cfg(all(feature = "kvm", not(all(target_os = "linux", target_arch = "aarch64"))))]
+    #[cfg(all(
+        feature = "kvm",
+        not(all(target_os = "linux", target_arch = "aarch64"))
+    ))]
     {
-        let res = AndroidEmulator::builder()
-            .backend(BackendKind::Kvm)
-            .build();
+        let res = AndroidEmulator::builder().backend(BackendKind::Kvm).build();
         assert!(matches!(res, Err(EmuError::Backend(_))));
     }
 
@@ -757,11 +777,10 @@ fn kvm_and_hypervisor_platform_guards_and_capabilities() {
                 emu.cpu_mut()
                     .mem_write(split_base + 0x2000, b"PAGE2")
                     .unwrap();
-                emu.cpu_mut().mem_unmap(split_base + 0x1000, 0x1000).unwrap();
-                assert_eq!(
-                    emu.cpu().mem_read_as_vec(split_base, 5).unwrap(),
-                    b"PAGE0"
-                );
+                emu.cpu_mut()
+                    .mem_unmap(split_base + 0x1000, 0x1000)
+                    .unwrap();
+                assert_eq!(emu.cpu().mem_read_as_vec(split_base, 5).unwrap(), b"PAGE0");
                 assert_eq!(
                     emu.cpu().mem_read_as_vec(split_base + 0x2000, 5).unwrap(),
                     b"PAGE2"
@@ -844,7 +863,9 @@ fn kvm_and_hypervisor_platform_guards_and_capabilities() {
             }
             Err(EmuError::Backend(msg)) => {
                 assert!(
-                    msg.contains("HV_DENIED") || msg.contains("entitlement") || msg.contains("Hypervisor"),
+                    msg.contains("HV_DENIED")
+                        || msg.contains("entitlement")
+                        || msg.contains("Hypervisor"),
                     "unexpected hypervisor error: {msg}"
                 );
             }

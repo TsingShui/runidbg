@@ -40,7 +40,12 @@ fn test_crypto_scan_short_window_crc32_table_lookup() {
 
     // 仅执行 2 次查表读取（模拟短窗口 CRC32，验证 hits >= 2 且表基址精确对齐即可报出）
     tracer.record_step(code_base, 0xd503_201f, &regs); // nop
-    tracer.record_mem_access(false, tbl_base + 5 * 4, 4, u64::from(build_crc32_ieee_entry(5)));
+    tracer.record_mem_access(
+        false,
+        tbl_base + 5 * 4,
+        4,
+        u64::from(build_crc32_ieee_entry(5)),
+    );
     regs[0] = u64::from(build_crc32_ieee_entry(5));
     tracer.record_step(code_base + 4, 0xd503_201f, &regs);
     tracer.record_mem_access(
@@ -78,10 +83,7 @@ fn test_crypto_scan_short_window_crc32_table_lookup() {
 
 #[test]
 fn test_batch_diff_classifies_const_mono_enum_dyn() {
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_v060_batchdiff_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_v060_batchdiff_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -153,7 +155,11 @@ fn test_batch_diff_classifies_const_mono_enum_dyn() {
         .args(["triage", dir.to_str().unwrap(), "--json"])
         .output()
         .expect("run runidbg-cli triage");
-    assert!(out_triage.status.success(), "triage failed: {:?}", out_triage);
+    assert!(
+        out_triage.status.success(),
+        "triage failed: {:?}",
+        out_triage
+    );
     let triage_stdout = String::from_utf8_lossy(&out_triage.stdout);
     assert!(triage_stdout.contains("\"total\":4"), "{triage_stdout}");
 
@@ -161,7 +167,11 @@ fn test_batch_diff_classifies_const_mono_enum_dyn() {
         .args(["batch-diff", dir.to_str().unwrap(), "--json"])
         .output()
         .expect("run runidbg-cli batch-diff");
-    assert!(out_bdiff.status.success(), "batch-diff failed: {:?}", out_bdiff);
+    assert!(
+        out_bdiff.status.success(),
+        "batch-diff failed: {:?}",
+        out_bdiff
+    );
     let bdiff_stdout = String::from_utf8_lossy(&out_bdiff.stdout);
     assert!(
         bdiff_stdout.contains("\"const_count\":2") && bdiff_stdout.contains("\"mono_count\":1"),
@@ -234,8 +244,10 @@ fn test_decompile_with_ref_trace_prevents_false_rodata_folding_and_svc_inline() 
             .0
     };
 
-    let tmp_a = std::env::temp_dir().join(format!("runidbg_v060_ref_a_{}.rtrace", std::process::id()));
-    let tmp_b = std::env::temp_dir().join(format!("runidbg_v060_ref_b_{}.rtrace", std::process::id()));
+    let tmp_a =
+        std::env::temp_dir().join(format!("runidbg_v060_ref_a_{}.rtrace", std::process::id()));
+    let tmp_b =
+        std::env::temp_dir().join(format!("runidbg_v060_ref_b_{}.rtrace", std::process::id()));
     fs::write(&tmp_a, build_trace(code_a, &words_a, 0x41, 0x93)).unwrap();
     fs::write(&tmp_b, build_trace(code_b, &words_b, 0x41, 0x2F)).unwrap(); // mask_b 在第二份样本变化！
 
@@ -256,11 +268,8 @@ fn test_decompile_with_ref_trace_prevents_false_rodata_folding_and_svc_inline() 
     );
 
     // 传入跨 ASLR 参考轨迹后，mask_addr 被识别为动态输入，不再误折叠，同时仍保持 bit-exact verify=PASS！
-    let joint = ra.decompile_slice_with_refs(
-        &TaintSeed::Reg { reg_id: 0 },
-        &opts,
-        &[("ref_b", &rb)],
-    );
+    let joint =
+        ra.decompile_slice_with_refs(&TaintSeed::Reg { reg_id: 0 }, &opts, &[("ref_b", &rb)]);
     assert_eq!(joint.verified, Some(true));
     assert!(
         joint.ref_dynamic_prevented >= 1,
@@ -274,11 +283,8 @@ fn test_decompile_with_ref_trace_prevents_false_rodata_folding_and_svc_inline() 
     );
 
     // 回归测试：以自身为参考轨迹时，不应误判任何常量字节为动态（ref_dynamic_prevented == 0）
-    let self_ref = ra.decompile_slice_with_refs(
-        &TaintSeed::Reg { reg_id: 0 },
-        &opts,
-        &[("self", &ra)],
-    );
+    let self_ref =
+        ra.decompile_slice_with_refs(&TaintSeed::Reg { reg_id: 0 }, &opts, &[("self", &ra)]);
     assert_eq!(self_ref.verified, Some(true));
     assert_eq!(
         self_ref.ref_dynamic_prevented, 0,
@@ -291,10 +297,7 @@ fn test_decompile_with_ref_trace_prevents_false_rodata_folding_and_svc_inline() 
 
 #[test]
 fn test_cli_regs_relative_pc_strings_stats_and_pc_buf_batch_diff() {
-    let dir = std::env::temp_dir().join(format!(
-        "runidbg_v060_cli_extras_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("runidbg_v060_cli_extras_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -383,7 +386,11 @@ fn test_cli_regs_relative_pc_strings_stats_and_pc_buf_batch_diff() {
         .args(["search", first, "--pc", "libdemo.so+0x10"])
         .output()
         .expect("run search");
-    assert!(out_search.status.success(), "search failed: {:?}", out_search);
+    assert!(
+        out_search.status.success(),
+        "search failed: {:?}",
+        out_search
+    );
     let search_out = String::from_utf8_lossy(&out_search.stdout);
     assert!(
         search_out.contains("70000010") && search_out.contains("libdemo.so+0x10"),
@@ -429,7 +436,11 @@ fn test_cli_regs_relative_pc_strings_stats_and_pc_buf_batch_diff() {
         ])
         .output()
         .expect("run batch-diff --pc --buf");
-    assert!(out_bd.status.success(), "batch-diff --pc --buf failed: {:?}", out_bd);
+    assert!(
+        out_bd.status.success(),
+        "batch-diff --pc --buf failed: {:?}",
+        out_bd
+    );
     let bd_json = String::from_utf8_lossy(&out_bd.stdout);
     assert!(
         bd_json.contains("\"aligned_len\":6")
@@ -441,10 +452,8 @@ fn test_cli_regs_relative_pc_strings_stats_and_pc_buf_batch_diff() {
     );
 
     // 6) 回归测试：多模块场景下 batch-diff --pc libsecond.so+0x10 --buf x0:x1 --input 正确解析第二模块且支持纯只读输入缓冲
-    let dir2 = std::env::temp_dir().join(format!(
-        "runidbg_v060_multimod_ro_{}",
-        std::process::id()
-    ));
+    let dir2 =
+        std::env::temp_dir().join(format!("runidbg_v060_multimod_ro_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir2);
     fs::create_dir_all(&dir2).unwrap();
     let ro_frames: [[u8; 4]; 3] = [
@@ -502,7 +511,11 @@ fn test_cli_regs_relative_pc_strings_stats_and_pc_buf_batch_diff() {
         ])
         .output()
         .expect("run multi-module readonly batch-diff");
-    assert!(out_ro.status.success(), "ro batch-diff failed: {:?}", out_ro);
+    assert!(
+        out_ro.status.success(),
+        "ro batch-diff failed: {:?}",
+        out_ro
+    );
     let ro_json = String::from_utf8_lossy(&out_ro.stdout);
     assert!(
         ro_json.contains("\"aligned_len\":4")

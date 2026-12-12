@@ -235,7 +235,10 @@ fn is_android_multidex_name(name: &str) -> bool {
     if name.contains('/') {
         return false;
     }
-    let Some(mid) = name.strip_prefix("classes").and_then(|s| s.strip_suffix(".dex")) else {
+    let Some(mid) = name
+        .strip_prefix("classes")
+        .and_then(|s| s.strip_suffix(".dex"))
+    else {
         return false;
     };
     mid.is_empty() || mid.bytes().all(|b| b.is_ascii_digit())
@@ -356,9 +359,7 @@ fn decode_mutf8(bytes: &[u8]) -> String {
             let b = bytes[i + 1];
             let c = bytes[i + 2];
             units.push(
-                ((u16::from(a & 0x0F)) << 12)
-                    | ((u16::from(b & 0x3F)) << 6)
-                    | u16::from(c & 0x3F),
+                ((u16::from(a & 0x0F)) << 12) | ((u16::from(b & 0x3F)) << 6) | u16::from(c & 0x3F),
             );
             i += 3;
         } else {
@@ -840,18 +841,20 @@ fn clinit_val_to_array_elem(
 ) -> Option<ClinitArrayElem> {
     let is_obj_arr = array_sig.starts_with("[L") || array_sig.starts_with("[[");
     match (array_sig, val) {
-        ("[Z", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Boolean((*v & 1) != 0))),
+        ("[Z", ClinitVal::Int(v)) => {
+            Some(ClinitArrayElem::Concrete(DexValue::Boolean((*v & 1) != 0)))
+        }
         ("[B", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Byte(*v as i8))),
         ("[S", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Short(*v as i16))),
         ("[C", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Char(*v as u16))),
         ("[I", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Int(*v as i32))),
         ("[J", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Long(*v))),
-        ("[F", ClinitVal::Int(v)) => {
-            Some(ClinitArrayElem::Concrete(DexValue::Float(f32::from_bits(*v as u32))))
-        }
-        ("[D", ClinitVal::Int(v)) => {
-            Some(ClinitArrayElem::Concrete(DexValue::Double(f64::from_bits(*v as u64))))
-        }
+        ("[F", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Float(
+            f32::from_bits(*v as u32),
+        ))),
+        ("[D", ClinitVal::Int(v)) => Some(ClinitArrayElem::Concrete(DexValue::Double(
+            f64::from_bits(*v as u64),
+        ))),
         (_, ClinitVal::Int(0)) if is_obj_arr => Some(ClinitArrayElem::Concrete(DexValue::Null)),
         (_, ClinitVal::String(s)) if is_obj_arr => {
             Some(ClinitArrayElem::Concrete(DexValue::String(s.clone())))
@@ -929,14 +932,49 @@ fn dalvik_insn_units(u0: u16) -> Option<usize> {
                 None
             }
         }
-        0x01 | 0x04 | 0x07 | 0x0A..=0x12 | 0x1D | 0x1E | 0x21 | 0x27 | 0x28 | 0x7B..=0x8F
+        0x01
+        | 0x04
+        | 0x07
+        | 0x0A..=0x12
+        | 0x1D
+        | 0x1E
+        | 0x21
+        | 0x27
+        | 0x28
+        | 0x7B..=0x8F
         | 0xB0..=0xCF => Some(1),
-        0x02 | 0x05 | 0x08 | 0x13 | 0x15 | 0x16 | 0x19 | 0x1A | 0x1C | 0x1F | 0x20 | 0x22
-        | 0x23 | 0x29 | 0x2D..=0x3D | 0x44..=0x6D | 0x90..=0xAF | 0xD0..=0xE2 | 0xFE | 0xFF => {
-            Some(2)
-        }
-        0x03 | 0x06 | 0x09 | 0x14 | 0x17 | 0x1B | 0x24..=0x26 | 0x2A..=0x2C | 0x6E..=0x72
-        | 0x74..=0x78 | 0xFC | 0xFD => Some(3),
+        0x02
+        | 0x05
+        | 0x08
+        | 0x13
+        | 0x15
+        | 0x16
+        | 0x19
+        | 0x1A
+        | 0x1C
+        | 0x1F
+        | 0x20
+        | 0x22
+        | 0x23
+        | 0x29
+        | 0x2D..=0x3D
+        | 0x44..=0x6D
+        | 0x90..=0xAF
+        | 0xD0..=0xE2
+        | 0xFE
+        | 0xFF => Some(2),
+        0x03
+        | 0x06
+        | 0x09
+        | 0x14
+        | 0x17
+        | 0x1B
+        | 0x24..=0x26
+        | 0x2A..=0x2C
+        | 0x6E..=0x72
+        | 0x74..=0x78
+        | 0xFC
+        | 0xFD => Some(3),
         0xFA | 0xFB => Some(4),
         0x18 => Some(5),
         _ => None,
@@ -1024,7 +1062,8 @@ fn extract_clinit_static_values(
     let mut regs: HashMap<u16, ClinitVal> = HashMap::new();
     let mut arrays: Vec<ClinitArray> = Vec::new();
     let mut pending_fields: HashMap<String, PendingFieldVal> = HashMap::new();
-    let mut invalidated_fields: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut invalidated_fields: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut pending_result: Option<ClinitVal> = None;
     let mut pc = 0usize;
     let mut steps = 0usize;
@@ -1708,8 +1747,16 @@ fn extract_clinit_static_values(
                 }
             }
             // 其余写入目标寄存器 vAA (8-bit) 的指令（0x62 已在上方专门处理）
-            0x22 | 0x2D..=0x31 | 0x44..=0x4A | 0x60 | 0x61 | 0x63..=0x66 | 0x90..=0xAF
-            | 0xD8..=0xE2 | 0xFE | 0xFF => {
+            0x22
+            | 0x2D..=0x31
+            | 0x44..=0x4A
+            | 0x60
+            | 0x61
+            | 0x63..=0x66
+            | 0x90..=0xAF
+            | 0xD8..=0xE2
+            | 0xFE
+            | 0xFF => {
                 let dst = u0 >> 8;
                 regs.remove(&dst);
                 if matches!(op, 0x45 | 0x61 | 0x9B..=0xA5 | 0xAB..=0xAF) {

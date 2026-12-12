@@ -274,9 +274,28 @@ impl TraceReader {
                         let mnem = insn.op().to_string().to_ascii_lowercase();
                         if !matches!(
                             mnem.as_str(),
-                            "str" | "stur" | "strb" | "sturb" | "strh" | "sturh" | "stp" | "stnp"
-                                | "stlr" | "stlrb" | "stlrh" | "st1" | "cmp" | "cmn" | "tst"
-                                | "cbz" | "cbnz" | "tbz" | "tbnz" | "b" | "br" | "ret"
+                            "str"
+                                | "stur"
+                                | "strb"
+                                | "sturb"
+                                | "strh"
+                                | "sturh"
+                                | "stp"
+                                | "stnp"
+                                | "stlr"
+                                | "stlrb"
+                                | "stlrh"
+                                | "st1"
+                                | "cmp"
+                                | "cmn"
+                                | "tst"
+                                | "cbz"
+                                | "cbnz"
+                                | "tbz"
+                                | "tbnz"
+                                | "b"
+                                | "br"
+                                | "ret"
                         ) && !mnem.starts_with("b.")
                         {
                             match insn.operands().first() {
@@ -301,8 +320,8 @@ impl TraceReader {
                                                 if (slot2 as usize) < 64 {
                                                     lifter.sym_regs[slot2 as usize] = None;
                                                     if slot2 >= 32 {
-                                                        lifter.sym_vec_hi
-                                                            [(slot2 - 32) as usize] = None;
+                                                        lifter.sym_vec_hi[(slot2 - 32) as usize] =
+                                                            None;
                                                     }
                                                 }
                                             }
@@ -382,13 +401,12 @@ impl TraceReader {
                                 let snap: Vec<(u64, Option<u8>)> = (0..len)
                                     .map(|i| {
                                         let s = ev.src.wrapping_add(i);
-                                        let val = lifter.live_mem_bytes.get(&s).copied().or_else(
-                                            || {
+                                        let val =
+                                            lifter.live_mem_bytes.get(&s).copied().or_else(|| {
                                                 (!lifter.ever_written_mem.contains(&s))
                                                     .then(|| lifter.lookup_rodata_byte(s))
                                                     .flatten()
-                                            },
-                                        );
+                                            });
                                         (ev.dst.wrapping_add(i), val)
                                     })
                                     .collect();

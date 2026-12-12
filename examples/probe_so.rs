@@ -3,7 +3,9 @@ use std::env;
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
-use runidbg_arm64_emu_tracer::jni::{JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc};
+use runidbg_arm64_emu_tracer::jni::{
+    JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc,
+};
 use runidbg_arm64_emu_tracer::AndroidEmulator;
 
 struct ProbeJniHandler;
@@ -72,10 +74,22 @@ fn main() -> Result<()> {
                 println!("PASS|deps={dep_count}|jni=none|reg=0");
             }
             Err(e) => {
-                let pc = emu.uc().reg_read(unicorn_engine::RegisterARM64::PC).unwrap_or(0);
-                let lr = emu.uc().reg_read(unicorn_engine::RegisterARM64::LR).unwrap_or(0);
-                let x0 = emu.uc().reg_read(unicorn_engine::RegisterARM64::X0).unwrap_or(0);
-                eprintln!("[DIAG] PC=0x{pc:016x} LR=0x{lr:016x} X0=0x{x0:016x} base=0x{:016x}", module.base_addr);
+                let pc = emu
+                    .uc()
+                    .reg_read(unicorn_engine::RegisterARM64::PC)
+                    .unwrap_or(0);
+                let lr = emu
+                    .uc()
+                    .reg_read(unicorn_engine::RegisterARM64::LR)
+                    .unwrap_or(0);
+                let x0 = emu
+                    .uc()
+                    .reg_read(unicorn_engine::RegisterARM64::X0)
+                    .unwrap_or(0);
+                eprintln!(
+                    "[DIAG] PC=0x{pc:016x} LR=0x{lr:016x} X0=0x{x0:016x} base=0x{:016x}",
+                    module.base_addr
+                );
                 println!("FAIL|jni_onload|{e}");
                 std::process::exit(3);
             }

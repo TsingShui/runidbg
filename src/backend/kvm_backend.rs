@@ -311,7 +311,9 @@ mod imp {
 
         fn watchdog_loop(shared: Arc<(Mutex<KvmWatchdogState>, Condvar)>) {
             let (lock, cvar) = &*shared;
-            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if st.shutdown {
                     return;
@@ -350,7 +352,9 @@ mod imp {
         ) -> KvmWatchdogGuard {
             let (lock, cvar) = &*self.shared;
             {
-                let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.timed_out = false;
                 st.armed = Some(KvmArmedTimer {
                     deadline,
@@ -371,7 +375,9 @@ mod imp {
             if let Some(handle) = self.thread.take() {
                 let (lock, cvar) = &*self.shared;
                 {
-                    let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut st = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.armed = None;
                     st.shutdown = true;
                     cvar.notify_one();
@@ -404,7 +410,9 @@ mod imp {
             }
             self.active = false;
             let (lock, _) = &*self.shared;
-            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.armed = None;
             // 在持锁且已解除 armed 后清零 immediate_exit，防止残留值影响后续 KVM_RUN
             self.immediate_exit.store(0);
@@ -496,9 +504,7 @@ mod imp {
                     close(vm_fd);
                     close(kvm_fd);
                 }
-                return Err(EmuError::Backend(
-                    "KVM_GET_VCPU_MMAP_SIZE 失败".to_string(),
-                ));
+                return Err(EmuError::Backend("KVM_GET_VCPU_MMAP_SIZE 失败".to_string()));
             }
             let run_size = mmap_size as usize;
             let run_ptr = unsafe {
@@ -576,7 +582,11 @@ mod imp {
             };
 
             // 1. 映射 Stage-1 L1+L2 恒等页表（512GB Normal Cacheable WBWA，仅前 2MB 只读保 VBAR_EL1）
-            cpu.mem_map(TTBR0_PAGE_ADDR, TTBR0_TABLES_SIZE as u64, Prot::READ | Prot::WRITE)?;
+            cpu.mem_map(
+                TTBR0_PAGE_ADDR,
+                TTBR0_TABLES_SIZE as u64,
+                Prot::READ | Prot::WRITE,
+            )?;
             let page_tables = build_identity_page_tables();
             cpu.mem_write(TTBR0_PAGE_ADDR, &page_tables)?;
 
@@ -605,9 +615,7 @@ mod imp {
                 addr: (&mut val as *mut u64) as u64,
             };
             if unsafe { ioctl(self.vcpu_fd, KVM_GET_ONE_REG, &reg) } < 0 {
-                return Err(EmuError::Backend(format!(
-                    "KVM_GET_ONE_REG(0x{id:x}) 失败"
-                )));
+                return Err(EmuError::Backend(format!("KVM_GET_ONE_REG(0x{id:x}) 失败")));
             }
             Ok(val)
         }
@@ -618,9 +626,7 @@ mod imp {
                 addr: (&val as *const u64) as u64,
             };
             if unsafe { ioctl(self.vcpu_fd, KVM_SET_ONE_REG, &reg) } < 0 {
-                return Err(EmuError::Backend(format!(
-                    "KVM_SET_ONE_REG(0x{id:x}) 失败"
-                )));
+                return Err(EmuError::Backend(format!("KVM_SET_ONE_REG(0x{id:x}) 失败")));
             }
             Ok(())
         }
@@ -747,9 +753,7 @@ mod imp {
 
                 // struct kvm_run.exit_reason 位于偏移 +8 (u32)
                 let reason = unsafe {
-                    ptr::read_volatile(
-                        self.run_ptr.add(KVM_RUN_EXIT_REASON_OFFSET).cast::<u32>(),
-                    )
+                    ptr::read_volatile(self.run_ptr.add(KVM_RUN_EXIT_REASON_OFFSET).cast::<u32>())
                 };
                 if reason == KVM_EXIT_INTR {
                     if watchdog_guard
@@ -778,8 +782,8 @@ mod imp {
                     // 若 Guest EL0 自身直接执行了 BRK，EL2 KVM_GUESTDBG_USE_SW_BP 会绕过 EL1 直接退回宿主，
                     // 此时 ESR_EL1/ELR_EL1 仍是上一次异常的残留值，不可误判。
                     let pc = self.get_one_reg_u64(REG_PC).unwrap_or(start_pc);
-                    let in_el1_vectors = pc >= VBAR_EL1_ADDR
-                        && pc < VBAR_EL1_ADDR + EL1_VECTOR_TABLE_SIZE as u64;
+                    let in_el1_vectors =
+                        pc >= VBAR_EL1_ADDR && pc < VBAR_EL1_ADDR + EL1_VECTOR_TABLE_SIZE as u64;
                     if !in_el1_vectors {
                         let hsr = unsafe { ptr::read_volatile(self.run_ptr.add(32).cast::<u32>()) };
                         return RunStopReason::IllegalInstruction {
@@ -834,10 +838,12 @@ mod imp {
                     }
                 }
                 KVM_EXIT_HLT => RunStopReason::Stopped,
-                KVM_EXIT_FAIL_ENTRY | KVM_EXIT_INTERNAL_ERROR => RunStopReason::IllegalInstruction {
-                    pc: self.get_one_reg_u64(REG_PC).unwrap_or(start_pc),
-                    detail: format!("KVM exit_reason={exit_reason}"),
-                },
+                KVM_EXIT_FAIL_ENTRY | KVM_EXIT_INTERNAL_ERROR => {
+                    RunStopReason::IllegalInstruction {
+                        pc: self.get_one_reg_u64(REG_PC).unwrap_or(start_pc),
+                        detail: format!("KVM exit_reason={exit_reason}"),
+                    }
+                }
                 other => RunStopReason::IllegalInstruction {
                     pc: self.get_one_reg_u64(REG_PC).unwrap_or(start_pc),
                     detail: format!("KVM 未预期退出码: exit_reason={other}"),

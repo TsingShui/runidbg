@@ -38,7 +38,6 @@ use crate::android::svc::{
 use crate::config::HybridConfig;
 #[cfg(feature = "qbdi")]
 use crate::hybrid::TraceFlushStatus;
-use crate::hybrid::{EmulateError, EmulateOutcome, HookEntry, HybridRuntime};
 #[cfg(feature = "qbdi")]
 use crate::hybrid::{
     classify_symbol_name, current_thread_active_hook_depth, emit_native_hle_events,
@@ -46,11 +45,12 @@ use crate::hybrid::{
     resolve_cxa_guard_abort_in_dso, safe_read_host_bytes, CxaGuardOp, CxaGuardTracker,
     NativeHleKind, SvcArgs, SvcHandler, INCOMING_STACK_ARG_WINDOW, MAX_SYMBOL_CACHE_ENTRIES,
 };
+use crate::hybrid::{EmulateError, EmulateOutcome, HookEntry, HybridRuntime};
 #[cfg(feature = "qbdi")]
 use crate::mem_map::{query_host_region, untag_tbi, MemoryRouter};
+use crate::trampoline::SavedNativeContext;
 #[cfg(feature = "qbdi")]
 use crate::trampoline::{runidbg_with_return_sentinel, ReturnSentinelAnchor};
-use crate::trampoline::SavedNativeContext;
 
 /// 当前二进制是否已编入 QBDI 后端支持（`--features qbdi`）
 #[inline]
@@ -294,7 +294,9 @@ impl CachedNativeSym {
 fn seed_classified_libc_symbols(cache: &mut HashMap<u64, CachedNativeSym>) {
     for_each_libc_ifunc_symbol(|va, name| {
         let (cxa, hle) = classify_symbol_name(name);
-        cache.entry(va).or_insert(CachedNativeSym { cxa, hle, fbase: 0 });
+        cache
+            .entry(va)
+            .or_insert(CachedNativeSym { cxa, hle, fbase: 0 });
     });
 }
 
@@ -338,9 +340,7 @@ struct PooledQbdiVm {
 
 #[cfg(feature = "qbdi")]
 #[allow(clippy::type_complexity)]
-fn compute_hook_filters(
-    hooks: &[Arc<HookEntry>],
-) -> (u64, u64, u64, u64, Vec<(u64, u64, usize)>) {
+fn compute_hook_filters(hooks: &[Arc<HookEntry>]) -> (u64, u64, u64, u64, Vec<(u64, u64, usize)>) {
     let mut fb_min = u64::MAX;
     let mut fb_max = 0u64;
     let mut target_bloom0 = 0u64;
@@ -364,16 +364,18 @@ fn compute_hook_filters(
     if fb_min == u64::MAX {
         fb_min = 0;
     }
-    (fb_min, fb_max, target_bloom0, target_bloom1, target_redirects)
+    (
+        fb_min,
+        fb_max,
+        target_bloom0,
+        target_bloom1,
+        target_redirects,
+    )
 }
 
 #[cfg(feature = "qbdi")]
 impl PooledQbdiVm {
-    fn create(
-        level: TraceLevel,
-        capacity: usize,
-        stack_size: usize,
-    ) -> Result<Self, String> {
+    fn create(level: TraceLevel, capacity: usize, stack_size: usize) -> Result<Self, String> {
         #[cfg(target_os = "android")]
         {
             static INIT_TRACKER: std::sync::Once = std::sync::Once::new();
@@ -574,19 +576,17 @@ impl PooledQbdiVm {
         } else {
             0
         };
-        let (cxa, hle) = if ok != 0
-            && !info.dli_sname.is_null()
-            && info.dli_saddr == canonical as *mut c_void
-        {
-            // SAFETY: dladdr 返回有效 NUL 结尾 C 字符串
-            unsafe { CStr::from_ptr(info.dli_sname) }
-                .to_str()
-                .ok()
-                .map(classify_symbol_name)
-                .unwrap_or((CxaGuardOp::None, None))
-        } else {
-            (CxaGuardOp::None, None)
-        };
+        let (cxa, hle) =
+            if ok != 0 && !info.dli_sname.is_null() && info.dli_saddr == canonical as *mut c_void {
+                // SAFETY: dladdr 返回有效 NUL 结尾 C 字符串
+                unsafe { CStr::from_ptr(info.dli_sname) }
+                    .to_str()
+                    .ok()
+                    .map(classify_symbol_name)
+                    .unwrap_or((CxaGuardOp::None, None))
+            } else {
+                (CxaGuardOp::None, None)
+            };
         let entry = CachedNativeSym { cxa, hle, fbase };
         if self.symbol_cache.len() >= MAX_SYMBOL_CACHE_ENTRIES {
             self.symbol_cache.clear();
@@ -799,9 +799,11 @@ impl ActiveCallState<'_> {
                 );
                 self.pooled.tracer.record_hle_event(ev);
                 if copy_len > 0 {
-                    self.pooled
-                        .tracer
-                        .record_mem_write_slice(ev.dst, &copy_buf[..copy_len], ev.caller_pc);
+                    self.pooled.tracer.record_mem_write_slice(
+                        ev.dst,
+                        &copy_buf[..copy_len],
+                        ev.caller_pc,
+                    );
                 }
             } else {
                 self.pooled.tracer.record_hle_event(ev);
@@ -1315,9 +1317,8 @@ pub(crate) fn run_qbdi_call(
     extern "C" fn qbdi_run_body(raw: *mut c_void) {
         // SAFETY: raw 指向调用方栈帧上独占的 QbdiRunThunk
         let t = unsafe { &mut *(raw as *mut QbdiRunThunk) };
-        t.ok = unsafe {
-            ffi::runidbg_qbdi_vm_run(t.vm_raw, t.start_pc, t.stop_pc, t.io_ctx, t.cbs)
-        };
+        t.ok =
+            unsafe { ffi::runidbg_qbdi_vm_run(t.vm_raw, t.start_pc, t.stop_pc, t.io_ctx, t.cbs) };
     }
     let mut thunk = QbdiRunThunk {
         vm_raw,

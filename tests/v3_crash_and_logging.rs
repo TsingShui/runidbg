@@ -23,9 +23,7 @@ fn test_guest_crash_report_captures_disasm_regs_backtrace_and_breadcrumbs() {
     //   ldr x0, [x9]    (0xf9400120)  <-- 故意触发 READ_UNMAPPED 崩溃
     //   ret             (0xd65f03c0)
     let code: [u8; 12] = [
-        0xa9, 0xd5, 0x9b, 0xd2,
-        0x20, 0x01, 0x40, 0xf9,
-        0xc0, 0x03, 0x5f, 0xd6,
+        0xa9, 0xd5, 0x9b, 0xd2, 0x20, 0x01, 0x40, 0xf9, 0xc0, 0x03, 0x5f, 0xd6,
     ];
     emu.uc_mut().mem_write(fn_addr, &code).expect("patch code");
     let page = fn_addr & !0xfff;
@@ -45,7 +43,10 @@ fn test_guest_crash_report_captures_disasm_regs_backtrace_and_breadcrumbs() {
                 report.pc_location
             );
             assert_eq!(report.x[9], 0xdead);
-            assert!(report.disasm.iter().any(|d| d.is_pc && d.asm.contains("ldr")));
+            assert!(report
+                .disasm
+                .iter()
+                .any(|d| d.is_pc && d.asm.contains("ldr")));
             assert!(!report.backtrace.is_empty());
             assert!(report
                 .breadcrumbs
@@ -128,8 +129,12 @@ fn test_js_last_crash_mcp_last_crash_and_rpc_request_id_sanitization() {
         }
     })
     .to_string();
-    let r2: Value = serde_json::from_str(&mcp.handle_message(&uncaught_crash_req).unwrap()).unwrap();
-    assert_eq!(r2["result"]["isError"], true, "uncaught crash must set isError=true: {r2}");
+    let r2: Value =
+        serde_json::from_str(&mcp.handle_message(&uncaught_crash_req).unwrap()).unwrap();
+    assert_eq!(
+        r2["result"]["isError"], true,
+        "uncaught crash must set isError=true: {r2}"
+    );
     let payload2: Value =
         serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload2["ok"], false);

@@ -527,8 +527,7 @@ fn js_reentrant_hook_attach_and_detach_inside_callback() {
                 throw new Error("WebPGetDecoderVersion failed after deferred runInit");
             }
         "#;
-        JsRunner::run_source_with_args(init_script, &[])
-            .expect("deferred runInit test failed");
+        JsRunner::run_source_with_args(init_script, &[]).expect("deferred runInit test failed");
     }
 }
 
@@ -643,8 +642,7 @@ fn js_static_fields_and_char_array() {
         }
     "#;
 
-    JsRunner::run_source_with_args(script, &[])
-        .expect("static fields and [C char[] test failed");
+    JsRunner::run_source_with_args(script, &[]).expect("static fields and [C char[] test failed");
 }
 
 #[test]
@@ -1692,9 +1690,11 @@ fn js_trace_dump_search_calltree_and_crypto_scan() {
         "calltree(",
         "cryptoScan(",
     ] {
-        assert!(dts.contains(needle), "runidbg.d.ts missing expected declaration: {needle}");
+        assert!(
+            dts.contains(needle),
+            "runidbg.d.ts missing expected declaration: {needle}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
-

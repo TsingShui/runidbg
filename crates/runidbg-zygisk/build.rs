@@ -93,8 +93,7 @@ fn build_qbdi_shim(target_os: &str) {
     }
 
     // 规范化为绝对路径，避免用户传入相对 QBDI_DIR 时在 OUT_DIR 中生成悬空符号链接
-    let canonical_static_lib = std::fs::canonicalize(&static_lib)
-        .expect("canonicalize libQBDI.a");
+    let canonical_static_lib = std::fs::canonicalize(&static_lib).expect("canonicalize libQBDI.a");
     println!("cargo:rerun-if-changed={}", header_path.display());
     println!("cargo:rerun-if-changed={}", canonical_static_lib.display());
 

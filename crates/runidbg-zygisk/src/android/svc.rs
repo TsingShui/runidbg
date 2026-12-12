@@ -326,7 +326,10 @@ pub fn build_android_svc_handler(stealth: bool) -> SvcHandler {
     Arc::new(move |args: &SvcArgs| handle_svc_passthrough(args, stealth))
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux")))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
+))]
 #[inline(never)]
 unsafe fn raw_linux_arm64_syscall(nr: u64, x: &[u64; 6]) -> u64 {
     let ret: u64;
@@ -344,7 +347,10 @@ unsafe fn raw_linux_arm64_syscall(nr: u64, x: &[u64; 6]) -> u64 {
     ret
 }
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux")))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
+))]
 fn handle_svc_passthrough(args: &SvcArgs, stealth: bool) -> Result<SvcResult, String> {
     use runidbg_arm64_emu_tracer::tracer::{ExtKind, HleOpEvent};
 
@@ -617,7 +623,14 @@ fn handle_svc_passthrough(args: &SvcArgs, stealth: bool) -> Result<SvcResult, St
             let n = unsafe {
                 raw_linux_arm64_syscall(
                     SYS_READ,
-                    &[src_fd as u64, chunk.as_mut_ptr() as u64, chunk.len() as u64, 0, 0, 0],
+                    &[
+                        src_fd as u64,
+                        chunk.as_mut_ptr() as u64,
+                        chunk.len() as u64,
+                        0,
+                        0,
+                        0,
+                    ],
                 ) as i64
             };
             if n == -(libc::EINTR as i64) {
@@ -655,7 +668,14 @@ fn handle_svc_passthrough(args: &SvcArgs, stealth: bool) -> Result<SvcResult, St
         let mut mfd = unsafe {
             raw_linux_arm64_syscall(
                 SYS_MEMFD_CREATE,
-                &[name.as_ptr() as u64, MFD_CLOEXEC | MFD_NOEXEC_SEAL, 0, 0, 0, 0],
+                &[
+                    name.as_ptr() as u64,
+                    MFD_CLOEXEC | MFD_NOEXEC_SEAL,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
             ) as i64
         };
         if mfd == -(libc::EINVAL as i64) {
@@ -702,8 +722,7 @@ fn handle_svc_passthrough(args: &SvcArgs, stealth: bool) -> Result<SvcResult, St
 
         // 5. 经 /proc/self/fd/<mfd> 重开为真正的 O_RDONLY FD（继承调用方 O_CLOEXEC | O_NONBLOCK，游标自动位于 0）
         let reopen_path = format!("/proc/self/fd/{mfd}\0");
-        let ro_flags =
-            libc::O_RDONLY | (orig_flags & (libc::O_CLOEXEC | libc::O_NONBLOCK));
+        let ro_flags = libc::O_RDONLY | (orig_flags & (libc::O_CLOEXEC | libc::O_NONBLOCK));
         // SAFETY: raw SYS_openat
         let ro_fd = unsafe {
             raw_linux_arm64_syscall(
@@ -747,7 +766,10 @@ fn handle_svc_passthrough(args: &SvcArgs, stealth: bool) -> Result<SvcResult, St
     })
 }
 
-#[cfg(not(all(target_arch = "aarch64", any(target_os = "android", target_os = "linux"))))]
+#[cfg(not(all(
+    target_arch = "aarch64",
+    any(target_os = "android", target_os = "linux")
+)))]
 fn handle_svc_passthrough(_args: &SvcArgs, _stealth: bool) -> Result<SvcResult, String> {
     Ok(SvcResult {
         ret_x0: (-libc::ENOSYS as i64) as u64,

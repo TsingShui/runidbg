@@ -289,7 +289,12 @@ impl BvArena {
         })
     }
 
-    pub(super) fn sym_mem_byte_epoch(&mut self, addr: u64, epoch: u32, sample: Option<u8>) -> NodeId {
+    pub(super) fn sym_mem_byte_epoch(
+        &mut self,
+        addr: u64,
+        epoch: u32,
+        sample: Option<u8>,
+    ) -> NodeId {
         // 仅复用相同 `(addr, epoch)` 的 SymMemByte；跨越内存写版本必须分配新节点，防止写前/写后别名化与样本污染
         for (i, n) in self.nodes.iter_mut().enumerate() {
             if let BvNode::SymMemByte {
@@ -416,7 +421,15 @@ impl BvArena {
             return self.c(res, width);
         }
         match (op, self.get(x).clone()) {
-            (BvUnOp::Trunc, BvNode::BinOp { op: BvBinOp::Lshr, a: base, b: sh_id, .. }) => {
+            (
+                BvUnOp::Trunc,
+                BvNode::BinOp {
+                    op: BvBinOp::Lshr,
+                    a: base,
+                    b: sh_id,
+                    ..
+                },
+            ) => {
                 if let Some(sh) = self.as_const(sh_id) {
                     let bw = self.width(base);
                     if sh <= 64 && (sh as u16) + u16::from(width) <= u16::from(bw) {
@@ -424,25 +437,68 @@ impl BvArena {
                     }
                 }
             }
-            (BvUnOp::Not, BvNode::UnOp { op: BvUnOp::Not, x: inner, .. })
-            | (BvUnOp::Neg, BvNode::UnOp { op: BvUnOp::Neg, x: inner, .. })
-            | (BvUnOp::Bswap, BvNode::UnOp { op: BvUnOp::Bswap, x: inner, .. })
-            | (BvUnOp::Rbit, BvNode::UnOp { op: BvUnOp::Rbit, x: inner, .. })
-                if self.width(inner) == width =>
-            {
+            (
+                BvUnOp::Not,
+                BvNode::UnOp {
+                    op: BvUnOp::Not,
+                    x: inner,
+                    ..
+                },
+            )
+            | (
+                BvUnOp::Neg,
+                BvNode::UnOp {
+                    op: BvUnOp::Neg,
+                    x: inner,
+                    ..
+                },
+            )
+            | (
+                BvUnOp::Bswap,
+                BvNode::UnOp {
+                    op: BvUnOp::Bswap,
+                    x: inner,
+                    ..
+                },
+            )
+            | (
+                BvUnOp::Rbit,
+                BvNode::UnOp {
+                    op: BvUnOp::Rbit,
+                    x: inner,
+                    ..
+                },
+            ) if self.width(inner) == width => {
                 return inner;
             }
-            (BvUnOp::Trunc, BvNode::UnOp { op: BvUnOp::ZExt | BvUnOp::SExt, x: inner, .. })
-                if self.width(inner) == width =>
-            {
+            (
+                BvUnOp::Trunc,
+                BvNode::UnOp {
+                    op: BvUnOp::ZExt | BvUnOp::SExt,
+                    x: inner,
+                    ..
+                },
+            ) if self.width(inner) == width => {
                 return inner;
             }
-            (BvUnOp::Trunc, BvNode::UnOp { op: BvUnOp::ZExt | BvUnOp::SExt, x: inner, .. })
-                if self.width(inner) > width =>
-            {
+            (
+                BvUnOp::Trunc,
+                BvNode::UnOp {
+                    op: BvUnOp::ZExt | BvUnOp::SExt,
+                    x: inner,
+                    ..
+                },
+            ) if self.width(inner) > width => {
                 return self.unop(BvUnOp::Trunc, inner, width);
             }
-            (BvUnOp::ZExt, BvNode::UnOp { op: BvUnOp::ZExt, x: inner, .. }) => {
+            (
+                BvUnOp::ZExt,
+                BvNode::UnOp {
+                    op: BvUnOp::ZExt,
+                    x: inner,
+                    ..
+                },
+            ) => {
                 return self.unop(BvUnOp::ZExt, inner, width);
             }
             _ => {}
@@ -485,7 +541,17 @@ impl BvArena {
         }
         // 基础恒等/吸收律（构造期即化简，防止 DAG 膨胀）
         match (op, self.as_const(b)) {
-            (BvBinOp::Add | BvBinOp::Sub | BvBinOp::Or | BvBinOp::Xor | BvBinOp::Shl | BvBinOp::Lshr | BvBinOp::Ashr | BvBinOp::Ror, Some(0)) => {
+            (
+                BvBinOp::Add
+                | BvBinOp::Sub
+                | BvBinOp::Or
+                | BvBinOp::Xor
+                | BvBinOp::Shl
+                | BvBinOp::Lshr
+                | BvBinOp::Ashr
+                | BvBinOp::Ror,
+                Some(0),
+            ) => {
                 return a;
             }
             (BvBinOp::And | BvBinOp::Mul | BvBinOp::UMulh | BvBinOp::SMulh, Some(0)) => {
@@ -572,11 +638,7 @@ impl BvArena {
         for (i, &bid) in bytes.iter().enumerate().skip(1) {
             let expect_lsb = (i * 8) as u8;
             match self.get(bid) {
-                BvNode::Extract {
-                    x,
-                    lsb,
-                    width: 8,
-                } if *x == base && *lsb == expect_lsb => {}
+                BvNode::Extract { x, lsb, width: 8 } if *x == base && *lsb == expect_lsb => {}
                 _ => return None,
             }
         }
@@ -603,11 +665,7 @@ impl BvArena {
                 if l >= 64 {
                     KnownBits::constant(0, w)
                 } else {
-                    let hi_z = if l == 0 {
-                        0
-                    } else {
-                        !((1u64 << (64 - l)) - 1)
-                    };
+                    let hi_z = if l == 0 { 0 } else { !((1u64 << (64 - l)) - 1) };
                     KnownBits {
                         zero: ((xkb.zero >> l) | hi_z) | !m,
                         one: (xkb.one >> l) & m,
@@ -920,7 +978,8 @@ impl BvArena {
             } => {
                 if let Some(k_raw) = self.as_const(b) {
                     let k = (k_raw % u64::from(bw.max(1))) as u8;
-                    if u16::from(lsb) + u16::from(k) + u16::from(width) <= u16::from(self.width(a)) {
+                    if u16::from(lsb) + u16::from(k) + u16::from(width) <= u16::from(self.width(a))
+                    {
                         return self.simplify_extract_with_kb(a, lsb + k, width, kb_cache);
                     }
                 }
@@ -1063,8 +1122,16 @@ impl BvArena {
                     } = self.get(sx).clone()
                     {
                         if let (
-                            BvNode::UnOp { op: BvUnOp::Not, x: na, .. },
-                            BvNode::UnOp { op: BvUnOp::Not, x: nb, .. },
+                            BvNode::UnOp {
+                                op: BvUnOp::Not,
+                                x: na,
+                                ..
+                            },
+                            BvNode::UnOp {
+                                op: BvUnOp::Not,
+                                x: nb,
+                                ..
+                            },
                         ) = (self.get(a).clone(), self.get(b).clone())
                         {
                             let dual = if bop == BvBinOp::And {
@@ -1244,13 +1311,24 @@ impl BvArena {
     /// 识别是否是 `2 * t`（覆盖 `t << 1`、`t * 2`、`t + t`）
     fn match_twice(&self, id: NodeId) -> Option<NodeId> {
         match self.get(id) {
-            BvNode::BinOp { op: BvBinOp::Shl, a, b, .. } if self.as_const(*b) == Some(1) => {
-                Some(*a)
-            }
-            BvNode::BinOp { op: BvBinOp::Mul, a, b, .. } if self.as_const(*b) == Some(2) => {
-                Some(*a)
-            }
-            BvNode::BinOp { op: BvBinOp::Add, a, b, .. } if a == b => Some(*a),
+            BvNode::BinOp {
+                op: BvBinOp::Shl,
+                a,
+                b,
+                ..
+            } if self.as_const(*b) == Some(1) => Some(*a),
+            BvNode::BinOp {
+                op: BvBinOp::Mul,
+                a,
+                b,
+                ..
+            } if self.as_const(*b) == Some(2) => Some(*a),
+            BvNode::BinOp {
+                op: BvBinOp::Add,
+                a,
+                b,
+                ..
+            } if a == b => Some(*a),
             _ => None,
         }
     }
@@ -1407,8 +1485,7 @@ impl BvArena {
                             let c = self.c(c1 | c2, width);
                             return self.binop(BvBinOp::Or, x, c, width);
                         }
-                        (BvBinOp::Shl, BvBinOp::Shl)
-                        | (BvBinOp::Lshr, BvBinOp::Lshr)
+                        (BvBinOp::Shl, BvBinOp::Shl) | (BvBinOp::Lshr, BvBinOp::Lshr)
                             if c1.saturating_add(c2) < u64::from(width) =>
                         {
                             let c = self.c(c1 + c2, width);
@@ -1425,12 +1502,18 @@ impl BvArena {
             }
             // (~a) + 1 -> -a ; (-a) - 1 -> ~a
             if op == BvBinOp::Add && c2 == 1 {
-                if let BvNode::UnOp { op: BvUnOp::Not, x, .. } = na {
+                if let BvNode::UnOp {
+                    op: BvUnOp::Not, x, ..
+                } = na
+                {
                     return self.unop(BvUnOp::Neg, x, width);
                 }
             }
             if op == BvBinOp::Sub && c2 == 1 {
-                if let BvNode::UnOp { op: BvUnOp::Neg, x, .. } = na {
+                if let BvNode::UnOp {
+                    op: BvUnOp::Neg, x, ..
+                } = na
+                {
                     return self.unop(BvUnOp::Not, x, width);
                 }
             }
@@ -1438,7 +1521,13 @@ impl BvArena {
 
         // 2. XOR 自消去：(x ^ y) ^ y -> x ；a + (-b) -> a - b ；a - (-b) -> a + b
         if op == BvBinOp::Xor {
-            if let BvNode::BinOp { op: BvBinOp::Xor, a: x, b: y, .. } = na {
+            if let BvNode::BinOp {
+                op: BvBinOp::Xor,
+                a: x,
+                b: y,
+                ..
+            } = na
+            {
                 if y == b {
                     return x;
                 }
@@ -1446,7 +1535,13 @@ impl BvArena {
                     return y;
                 }
             }
-            if let BvNode::BinOp { op: BvBinOp::Xor, a: x, b: y, .. } = nb {
+            if let BvNode::BinOp {
+                op: BvBinOp::Xor,
+                a: x,
+                b: y,
+                ..
+            } = nb
+            {
                 if y == a {
                     return x;
                 }
@@ -1456,15 +1551,24 @@ impl BvArena {
             }
         }
         if op == BvBinOp::Add {
-            if let BvNode::UnOp { op: BvUnOp::Neg, x, .. } = nb {
+            if let BvNode::UnOp {
+                op: BvUnOp::Neg, x, ..
+            } = nb
+            {
                 return self.binop(BvBinOp::Sub, a, x, width);
             }
-            if let BvNode::UnOp { op: BvUnOp::Neg, x, .. } = na {
+            if let BvNode::UnOp {
+                op: BvUnOp::Neg, x, ..
+            } = na
+            {
                 return self.binop(BvBinOp::Sub, b, x, width);
             }
         }
         if op == BvBinOp::Sub {
-            if let BvNode::UnOp { op: BvUnOp::Neg, x, .. } = nb {
+            if let BvNode::UnOp {
+                op: BvUnOp::Neg, x, ..
+            } = nb
+            {
                 return self.binop(BvBinOp::Add, a, x, width);
             }
         }
@@ -1486,12 +1590,21 @@ impl BvArena {
                 // MBA-1: (x ^ y) + 2*(x & y) -> x + y
                 for (lhs, rhs) in [(a, b), (b, a)] {
                     if let (
-                        BvNode::BinOp { op: BvBinOp::Xor, a: x1, b: y1, .. },
+                        BvNode::BinOp {
+                            op: BvBinOp::Xor,
+                            a: x1,
+                            b: y1,
+                            ..
+                        },
                         Some(twice_inner),
                     ) = (self.get(lhs).clone(), self.match_twice(rhs))
                     {
-                        if let BvNode::BinOp { op: BvBinOp::And, a: x2, b: y2, .. } =
-                            self.get(twice_inner).clone()
+                        if let BvNode::BinOp {
+                            op: BvBinOp::And,
+                            a: x2,
+                            b: y2,
+                            ..
+                        } = self.get(twice_inner).clone()
                         {
                             if (x1 == x2 && y1 == y2) || (x1 == y2 && y1 == x2) {
                                 return self.binop(BvBinOp::Add, x1, y1, width);
@@ -1500,8 +1613,18 @@ impl BvArena {
                     }
                     // MBA-2: (x | y) + (x & y) -> x + y
                     if let (
-                        BvNode::BinOp { op: BvBinOp::Or, a: x1, b: y1, .. },
-                        BvNode::BinOp { op: BvBinOp::And, a: x2, b: y2, .. },
+                        BvNode::BinOp {
+                            op: BvBinOp::Or,
+                            a: x1,
+                            b: y1,
+                            ..
+                        },
+                        BvNode::BinOp {
+                            op: BvBinOp::And,
+                            a: x2,
+                            b: y2,
+                            ..
+                        },
                     ) = (self.get(lhs).clone(), self.get(rhs).clone())
                     {
                         if (x1 == x2 && y1 == y2) || (x1 == y2 && y1 == x2) {
@@ -1514,11 +1637,20 @@ impl BvArena {
                 // MBA-3: 2*(x | y) - (x ^ y) -> x + y
                 if let (
                     Some(twice_inner),
-                    BvNode::BinOp { op: BvBinOp::Xor, a: x2, b: y2, .. },
+                    BvNode::BinOp {
+                        op: BvBinOp::Xor,
+                        a: x2,
+                        b: y2,
+                        ..
+                    },
                 ) = (self.match_twice(a), nb.clone())
                 {
-                    if let BvNode::BinOp { op: BvBinOp::Or, a: x1, b: y1, .. } =
-                        self.get(twice_inner).clone()
+                    if let BvNode::BinOp {
+                        op: BvBinOp::Or,
+                        a: x1,
+                        b: y1,
+                        ..
+                    } = self.get(twice_inner).clone()
                     {
                         if (x1 == x2 && y1 == y2) || (x1 == y2 && y1 == x2) {
                             return self.binop(BvBinOp::Add, x1, y1, width);
@@ -1527,8 +1659,18 @@ impl BvArena {
                 }
                 // MBA-4: (x | y) - (x & y) -> x ^ y
                 if let (
-                    BvNode::BinOp { op: BvBinOp::Or, a: x1, b: y1, .. },
-                    BvNode::BinOp { op: BvBinOp::And, a: x2, b: y2, .. },
+                    BvNode::BinOp {
+                        op: BvBinOp::Or,
+                        a: x1,
+                        b: y1,
+                        ..
+                    },
+                    BvNode::BinOp {
+                        op: BvBinOp::And,
+                        a: x2,
+                        b: y2,
+                        ..
+                    },
                 ) = (na.clone(), nb.clone())
                 {
                     if (x1 == x2 && y1 == y2) || (x1 == y2 && y1 == x2) {
@@ -1537,12 +1679,21 @@ impl BvArena {
                 }
                 // MBA-5: (x + y) - 2*(x & y) -> x ^ y
                 if let (
-                    BvNode::BinOp { op: BvBinOp::Add, a: x1, b: y1, .. },
+                    BvNode::BinOp {
+                        op: BvBinOp::Add,
+                        a: x1,
+                        b: y1,
+                        ..
+                    },
                     Some(twice_inner),
                 ) = (na.clone(), self.match_twice(b))
                 {
-                    if let BvNode::BinOp { op: BvBinOp::And, a: x2, b: y2, .. } =
-                        self.get(twice_inner).clone()
+                    if let BvNode::BinOp {
+                        op: BvBinOp::And,
+                        a: x2,
+                        b: y2,
+                        ..
+                    } = self.get(twice_inner).clone()
                     {
                         if (x1 == x2 && y1 == y2) || (x1 == y2 && y1 == x2) {
                             return self.binop(BvBinOp::Xor, x1, y1, width);
@@ -1551,7 +1702,12 @@ impl BvArena {
                 }
                 // MBA-6: (x ^ y) - 2*(~x & y) -> x - y
                 if let (
-                    BvNode::BinOp { op: BvBinOp::Xor, a: x1, b: y1, .. },
+                    BvNode::BinOp {
+                        op: BvBinOp::Xor,
+                        a: x1,
+                        b: y1,
+                        ..
+                    },
                     Some(twice_inner),
                 ) = (na.clone(), self.match_twice(b))
                 {
@@ -1573,7 +1729,13 @@ impl BvArena {
                     }
                 }
                 // MBA-8: (x | y) - y -> x & ~y
-                if let BvNode::BinOp { op: BvBinOp::Or, a: x1, b: y1, .. } = na.clone() {
+                if let BvNode::BinOp {
+                    op: BvBinOp::Or,
+                    a: x1,
+                    b: y1,
+                    ..
+                } = na.clone()
+                {
                     if y1 == b {
                         let nb_not = self.unop(BvUnOp::Not, y1, width);
                         return self.binop(BvBinOp::And, x1, nb_not, width);
@@ -1594,7 +1756,12 @@ impl BvArena {
                 }
                 // 分配吸收：(a & b) | (a & ~b) -> a
                 if let (
-                    BvNode::BinOp { op: BvBinOp::And, a: x1, b: y1, .. },
+                    BvNode::BinOp {
+                        op: BvBinOp::And,
+                        a: x1,
+                        b: y1,
+                        ..
+                    },
                     Some((not_part, keep_part)),
                 ) = (na.clone(), self.match_and_not(b))
                 {
@@ -1603,7 +1770,12 @@ impl BvArena {
                     }
                 }
                 if let (
-                    BvNode::BinOp { op: BvBinOp::And, a: x1, b: y1, .. },
+                    BvNode::BinOp {
+                        op: BvBinOp::And,
+                        a: x1,
+                        b: y1,
+                        ..
+                    },
                     Some((not_part, keep_part)),
                 ) = (nb.clone(), self.match_and_not(a))
                 {
@@ -1722,11 +1894,9 @@ impl BvArena {
                 x,
                 ..
             } => self.extract_byte_lane_source(*x),
-            BvNode::Extract {
-                x,
-                lsb,
-                width: 8,
-            } if lsb.is_multiple_of(8) => Some((*x, (*lsb / 8) as usize)),
+            BvNode::Extract { x, lsb, width: 8 } if lsb.is_multiple_of(8) => {
+                Some((*x, (*lsb / 8) as usize))
+            }
             BvNode::UnOp {
                 op: BvUnOp::Trunc,
                 x,
@@ -1821,8 +1991,18 @@ impl BvArena {
         kb_cache: &mut HashMap<NodeId, KnownBits>,
     ) -> Option<(NodeId, u64)> {
         if let (
-            BvNode::BinOp { op: BvBinOp::Lshr, a: x1, b: k1, .. },
-            BvNode::BinOp { op: BvBinOp::Shl, a: x2, b: k2, .. },
+            BvNode::BinOp {
+                op: BvBinOp::Lshr,
+                a: x1,
+                b: k1,
+                ..
+            },
+            BvNode::BinOp {
+                op: BvBinOp::Shl,
+                a: x2,
+                b: k2,
+                ..
+            },
         ) = (rshift, lshift)
         {
             if let (Some(rk), Some(lk)) = (self.as_const(*k1), self.as_const(*k2)) {
@@ -1847,13 +2027,25 @@ impl BvArena {
 
     /// 匹配 `(~not_arg) & other` 或 `other & (~not_arg)`，返回 `(not_arg, other)`
     fn match_and_not(&self, id: NodeId) -> Option<(NodeId, NodeId)> {
-        let BvNode::BinOp { op: BvBinOp::And, a, b, .. } = self.get(id) else {
+        let BvNode::BinOp {
+            op: BvBinOp::And,
+            a,
+            b,
+            ..
+        } = self.get(id)
+        else {
             return None;
         };
-        if let BvNode::UnOp { op: BvUnOp::Not, x, .. } = self.get(*a) {
+        if let BvNode::UnOp {
+            op: BvUnOp::Not, x, ..
+        } = self.get(*a)
+        {
             return Some((*x, *b));
         }
-        if let BvNode::UnOp { op: BvUnOp::Not, x, .. } = self.get(*b) {
+        if let BvNode::UnOp {
+            op: BvUnOp::Not, x, ..
+        } = self.get(*b)
+        {
             return Some((*x, *a));
         }
         None
@@ -1940,7 +2132,10 @@ impl BvArena {
             } => {
                 let vidx = self.eval_sample_rec(*idx, memo)?;
                 // 严禁回退到 sample_out 掩盖索引错误：必须在已观测表项中精确命中
-                let v = self.tables[*table_id].observed_entries.get(&vidx).copied()?;
+                let v = self.tables[*table_id]
+                    .observed_entries
+                    .get(&vidx)
+                    .copied()?;
                 Some(v & width_mask(*width))
             }
             BvNode::AesOp {
@@ -1954,9 +2149,10 @@ impl BvArena {
                 let vslo = self.eval_sample_rec(*state_lo, memo)?;
                 let vshi = self.eval_sample_rec(*state_hi, memo)?;
                 let kv = match (key_lo, key_hi) {
-                    (Some(kl), Some(kh)) => {
-                        Some((self.eval_sample_rec(*kl, memo)?, self.eval_sample_rec(*kh, memo)?))
-                    }
+                    (Some(kl), Some(kh)) => Some((
+                        self.eval_sample_rec(*kl, memo)?,
+                        self.eval_sample_rec(*kh, memo)?,
+                    )),
                     _ => None,
                 };
                 let (rlo, rhi) = eval_aes_op_128(*kind, (vslo, vshi), kv);
@@ -1991,7 +2187,11 @@ fn eval_unop(op: BvUnOp, v: u64, from_w: u8, to_w: u8) -> u64 {
             0 => 0,
             32 => u64::from((v as u32).leading_zeros()),
             64 => u64::from(v.leading_zeros()),
-            _ => u64::from(((v & m) << (64 - to_w)).leading_zeros().min(u32::from(to_w))),
+            _ => u64::from(
+                ((v & m) << (64 - to_w))
+                    .leading_zeros()
+                    .min(u32::from(to_w)),
+            ),
         },
         BvUnOp::ZExt | BvUnOp::Trunc => (v & width_mask(from_w)) & m,
         BvUnOp::SExt => sign_extend_u64(v, from_w, to_w),

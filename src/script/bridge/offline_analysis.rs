@@ -223,8 +223,8 @@ pub(super) fn register_offline_analysis<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Array<'js>> {
-                    let entries = TraceReader::list_threads(&path)
-                        .map_err(|e| throw_err(&ctx, e))?;
+                    let entries =
+                        TraceReader::list_threads(&path).map_err(|e| throw_err(&ctx, e))?;
                     let arr = Array::new(ctx.clone())?;
                     for (i, e) in entries.into_iter().enumerate() {
                         let o = Object::new(ctx.clone())?;
@@ -255,7 +255,10 @@ pub(super) fn register_offline_analysis<'js>(
             "traceSimdDeltas",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, trace_id: usize, seq_index: f64| -> rquickjs::Result<Array<'js>> {
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      seq_index: f64|
+                      -> rquickjs::Result<Array<'js>> {
                     let idx_u64 = require_nonneg_int(&ctx, seq_index, "seqIndex")?;
                     let idx = usize::try_from(idx_u64)
                         .map_err(|_| throw_err(&ctx, "seqIndex 超出平台范围"))?;
@@ -269,7 +272,8 @@ pub(super) fn register_offline_analysis<'js>(
                     let Some(rec) = reader.get(idx) else {
                         return Ok(arr);
                     };
-                    for (i, (reg_idx, val)) in reader.simd_deltas_for(&rec).into_iter().enumerate() {
+                    for (i, (reg_idx, val)) in reader.simd_deltas_for(&rec).into_iter().enumerate()
+                    {
                         let lo = val as u64;
                         let hi = (val >> 64) as u64;
                         let o = Object::new(ctx.clone())?;
@@ -292,7 +296,10 @@ pub(super) fn register_offline_analysis<'js>(
             "traceNzcvDelta",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, trace_id: usize, seq_index: f64| -> rquickjs::Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      seq_index: f64|
+                      -> rquickjs::Result<Value<'js>> {
                     let idx_u64 = require_nonneg_int(&ctx, seq_index, "seqIndex")?;
                     let idx = usize::try_from(idx_u64)
                         .map_err(|_| throw_err(&ctx, "seqIndex 超出平台范围"))?;
@@ -514,7 +521,11 @@ pub(super) fn register_offline_analysis<'js>(
                         .get(trace_id)
                         .and_then(Option::as_ref)
                         .ok_or_else(|| throw_err(&ctx, "无效或已关闭的 traceId"))?;
-                    let cap = if limit.is_finite() && limit > 0.0 { limit as usize } else { 500 };
+                    let cap = if limit.is_finite() && limit > 0.0 {
+                        limit as usize
+                    } else {
+                        500
+                    };
                     let evs = reader.hle_events();
                     let arr = Array::new(ctx.clone())?;
                     for (i, ev) in evs.into_iter().take(cap).enumerate() {
@@ -648,11 +659,12 @@ pub(super) fn register_offline_analysis<'js>(
                       fallback_base_val: Value<'js>|
                       -> rquickjs::Result<Value<'js>> {
                     let pc = js_addr_to_u64_strict(&ctx, &pc_val)?;
-                    let fallback_base = if fallback_base_val.is_undefined() || fallback_base_val.is_null() {
-                        0
-                    } else {
-                        js_addr_to_u64_strict(&ctx, &fallback_base_val)?
-                    };
+                    let fallback_base =
+                        if fallback_base_val.is_undefined() || fallback_base_val.is_null() {
+                            0
+                        } else {
+                            js_addr_to_u64_strict(&ctx, &fallback_base_val)?
+                        };
                     let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
                     let reader = h
                         .trace_readers
@@ -683,7 +695,10 @@ pub(super) fn register_offline_analysis<'js>(
             "traceScanStrings",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Array<'js>> {
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Array<'js>> {
                     let mut scan_opts = crate::tracer::StringScanOptions::default();
                     if let Ok(v) = opts.get::<_, Value<'js>>("minLen") {
                         if !v.is_undefined() && !v.is_null() {
@@ -762,7 +777,9 @@ pub(super) fn register_offline_analysis<'js>(
                             other => {
                                 return Err(throw_err(
                                     &ctx,
-                                    format!("scanStrings 无效 sort 值: {other}（支持 seq|hits|len）"),
+                                    format!(
+                                        "scanStrings 无效 sort 值: {other}（支持 seq|hits|len）"
+                                    ),
                                 ));
                             }
                         };
@@ -831,7 +848,10 @@ pub(super) fn register_offline_analysis<'js>(
                         o.set("lastSeq", hit.last_seq as f64)?;
                         o.set("firstPcHex", format!("0x{:016x}", hit.first_pc))?;
                         o.set("lastPcHex", format!("0x{:016x}", hit.last_pc))?;
-                        if let Some(loc) = resolver.resolve_addr(hit.first_pc).map(|r| r.format_short()) {
+                        if let Some(loc) = resolver
+                            .resolve_addr(hit.first_pc)
+                            .map(|r| r.format_short())
+                        {
                             o.set("location", loc)?;
                         } else {
                             o.set("location", Value::new_null(ctx.clone()))?;
@@ -1024,7 +1044,10 @@ pub(super) fn register_offline_analysis<'js>(
             "traceDump",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Object<'js>> {
                     let skip = opt_nonneg_usize(&ctx, &opts, "skip", 0)?;
                     let limit = opt_nonneg_usize(&ctx, &opts, "limit", 50)?;
                     let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
@@ -1035,7 +1058,9 @@ pub(super) fn register_offline_analysis<'js>(
                         .trace_readers
                         .get(trace_id)
                         .and_then(|o| o.as_ref())
-                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                        .ok_or_else(|| {
+                            throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}"))
+                        })?;
                     if base_addr == 0 {
                         base_addr = reader.archive_base_addr().unwrap_or(0);
                     }
@@ -1144,7 +1169,9 @@ pub(super) fn register_offline_analysis<'js>(
                         .trace_readers
                         .get(trace_id)
                         .and_then(|o| o.as_ref())
-                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                        .ok_or_else(|| {
+                            throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}"))
+                        })?;
                     if base_addr == 0 {
                         base_addr = reader.archive_base_addr().unwrap_or(0);
                     }
@@ -1203,7 +1230,9 @@ pub(super) fn register_offline_analysis<'js>(
                         .trace_readers
                         .get(trace_id)
                         .and_then(|o| o.as_ref())
-                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                        .ok_or_else(|| {
+                            throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}"))
+                        })?;
                     if base_addr == 0 {
                         base_addr = reader.archive_base_addr().unwrap_or(0);
                     }
@@ -1264,7 +1293,9 @@ pub(super) fn register_offline_analysis<'js>(
                         .trace_readers
                         .get(trace_id)
                         .and_then(|o| o.as_ref())
-                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                        .ok_or_else(|| {
+                            throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}"))
+                        })?;
                     if base_addr == 0 {
                         base_addr = reader.archive_base_addr().unwrap_or(0);
                     }
@@ -1310,7 +1341,10 @@ pub(super) fn register_offline_analysis<'js>(
             "traceCalltree",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Object<'js>> {
                     let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
                     let max_depth = opt_nonneg_usize(&ctx, &opts, "maxDepth", 4)?;
                     let min_insns = opt_nonneg_usize(&ctx, &opts, "minInsns", 1000)?;
@@ -1321,7 +1355,9 @@ pub(super) fn register_offline_analysis<'js>(
                         .trace_readers
                         .get(trace_id)
                         .and_then(|o| o.as_ref())
-                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                        .ok_or_else(|| {
+                            throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}"))
+                        })?;
                     if base_addr == 0 {
                         base_addr = reader.archive_base_addr().unwrap_or(0);
                     }
@@ -1387,7 +1423,10 @@ pub(super) fn register_offline_analysis<'js>(
             "traceCryptoScan",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, trace_id: usize, opts: Object<'js>| -> rquickjs::Result<Object<'js>> {
+                move |ctx: Ctx<'js>,
+                      trace_id: usize,
+                      opts: Object<'js>|
+                      -> rquickjs::Result<Object<'js>> {
                     let mut base_addr = opt_addr_u64(&ctx, &opts, "base")?;
 
                     let h = host.try_borrow().map_err(|_| throw_err(&ctx, "不可重入"))?;
@@ -1395,7 +1434,9 @@ pub(super) fn register_offline_analysis<'js>(
                         .trace_readers
                         .get(trace_id)
                         .and_then(|o| o.as_ref())
-                        .ok_or_else(|| throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}")))?;
+                        .ok_or_else(|| {
+                            throw_err(&ctx, format!("无效或已关闭的 traceId: {trace_id}"))
+                        })?;
                     if base_addr == 0 {
                         base_addr = reader.archive_base_addr().unwrap_or(0);
                     }
@@ -1478,7 +1519,10 @@ pub(super) fn register_offline_analysis<'js>(
                         .ok()
                         .filter(|v| !v.is_undefined() && !v.is_null());
                     if reg_val.is_some() && addr_val.is_some() {
-                        return Err(throw_err(&ctx, "taint 的 addr 与 reg 参数互斥，请只提供其中一个"));
+                        return Err(throw_err(
+                            &ctx,
+                            "taint 的 addr 与 reg 参数互斥，请只提供其中一个",
+                        ));
                     }
                     let seed = if let Some(rv) = reg_val {
                         let reg_name = rv
@@ -1565,7 +1609,9 @@ pub(super) fn register_offline_analysis<'js>(
                                         if u == 0 || u > 65536 {
                                             return Err(throw_err(
                                                 &ctx,
-                                                format!("stopMem[].len 必须在 1..=65536 之间，收到 {u}"),
+                                                format!(
+                                                    "stopMem[].len 必须在 1..=65536 之间，收到 {u}"
+                                                ),
                                             ));
                                         }
                                         u as usize
@@ -2655,8 +2701,7 @@ pub(super) fn register_offline_analysis<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, rtrace_path: String| -> rquickjs::Result<Object<'js>> {
-                let info = TraceArchive::inspect(&rtrace_path)
-                    .map_err(|e| throw_err(&ctx, e))?;
+                let info = TraceArchive::inspect(&rtrace_path).map_err(|e| throw_err(&ctx, e))?;
                 archive_info_to_js(&ctx, &info)
             },
         )?,
@@ -2699,7 +2744,9 @@ pub(super) fn register_offline_analysis<'js>(
                     Ok(v) if !v.is_undefined() && !v.is_null() => Some(
                         v.as_string()
                             .and_then(|js| js.to_string().ok())
-                            .ok_or_else(|| throw_err(&ctx, "Trace.unpack 参数 stem 必须为字符串"))?,
+                            .ok_or_else(|| {
+                                throw_err(&ctx, "Trace.unpack 参数 stem 必须为字符串")
+                            })?,
                     ),
                     _ => None,
                 };
@@ -2709,13 +2756,9 @@ pub(super) fn register_offline_analysis<'js>(
                     })?,
                     _ => false,
                 };
-                let res = crate::tracer::TraceArchive::unpack(
-                    &rp,
-                    &dir,
-                    stem.as_deref(),
-                    overwrite,
-                )
-                .map_err(|e| throw_err(&ctx, e))?;
+                let res =
+                    crate::tracer::TraceArchive::unpack(&rp, &dir, stem.as_deref(), overwrite)
+                        .map_err(|e| throw_err(&ctx, e))?;
                 let o = Object::new(ctx.clone())?;
                 o.set("idxPath", res.idx_path.to_string_lossy().as_ref())?;
                 if let Some(ref ep) = res.ext_path {

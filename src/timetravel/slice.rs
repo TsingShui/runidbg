@@ -461,7 +461,9 @@ impl TimeTravelPlayer {
                 let ext_path = out_dir.join(format!("slice_{clamped_start}_{clamped_end}.ext"));
                 let idx_cap = slice_len.max(1);
                 let ext_cap = slice_len.saturating_mul(4).max(8192);
-                let t = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, idx_cap, ext_cap, opts.level)?;
+                let t = BinaryTracer::new_dual_mmap(
+                    &idx_path, &ext_path, idx_cap, ext_cap, opts.level,
+                )?;
                 (t, Some(ext_path))
             }
         };

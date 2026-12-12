@@ -193,7 +193,11 @@ impl TimeTravelPlayer {
         let insn = self.micro_ring[idx].insn;
         let ev_cursor = self.micro_ring[idx].event_cursor;
 
-        if self.emu.restore_snapshot(&self.micro_ring[idx].emu_snap).is_err() {
+        if self
+            .emu
+            .restore_snapshot(&self.micro_ring[idx].emu_snap)
+            .is_err()
+        {
             return Ok(false);
         }
         // 先退出 LiveFork 再调用 restore_tape_state，避免 is_tt_replaying() 返回 false 导致 boot_clock_ns/sysroot_mounts 误走实钟分支
@@ -251,11 +255,7 @@ impl TimeTravelPlayer {
     }
 
     /// 精确前向确定性重放到 `target_insn`（要求 `target_insn >= self.cur_insn`）
-    fn replay_forward_to(
-        &mut self,
-        target_insn: u64,
-        capture_micro_at: &[u64],
-    ) -> EmuResult<()> {
+    fn replay_forward_to(&mut self, target_insn: u64, capture_micro_at: &[u64]) -> EmuResult<()> {
         if target_insn <= self.cur_insn {
             return Ok(());
         }
@@ -334,9 +334,10 @@ impl TimeTravelPlayer {
         let stopped_by_hook = Arc::new(AtomicBool::new(false));
         let stopped_h = Arc::clone(&stopped_by_hook);
         let hook_id = {
-            let uc = self.emu.try_uc_mut().ok_or_else(|| {
-                EmuError::Backend("时间旅行回放仅支持 Unicorn 后端".to_string())
-            })?;
+            let uc = self
+                .emu
+                .try_uc_mut()
+                .ok_or_else(|| EmuError::Backend("时间旅行回放仅支持 Unicorn 后端".to_string()))?;
             uc.get_data_mut().tt_stopped_at_pc = false;
             let id = uc
                 .add_block_hook(0, u64::MAX, move |uc, addr, size| {
@@ -417,9 +418,10 @@ impl TimeTravelPlayer {
         let stopped_by_hook = Arc::new(AtomicBool::new(false));
         let stopped_h = Arc::clone(&stopped_by_hook);
         let hook_id = {
-            let uc = self.emu.try_uc_mut().ok_or_else(|| {
-                EmuError::Backend("时间旅行回放仅支持 Unicorn 后端".to_string())
-            })?;
+            let uc = self
+                .emu
+                .try_uc_mut()
+                .ok_or_else(|| EmuError::Backend("时间旅行回放仅支持 Unicorn 后端".to_string()))?;
             uc.get_data_mut().tt_stopped_at_pc = false;
             uc.add_code_hook(0, u64::MAX, move |uc, addr, _size| {
                 if addr == RET_MAGIC_ADDR {
@@ -507,7 +509,8 @@ impl TimeTravelPlayer {
         let kf_insn = self.tape.keyframe_insn(kf_idx).unwrap_or(0);
 
         // 判断是否可以直接从当前状态小幅前向重放
-        let can_continue_from_cur = !self.live_forked && clamped > self.cur_insn && self.cur_insn >= kf_insn;
+        let can_continue_from_cur =
+            !self.live_forked && clamped > self.cur_insn && self.cur_insn >= kf_insn;
 
         if !can_continue_from_cur {
             // 若在微快照环中找到比关键帧更近的状态，优先用微快照 (<0.1ms!)
@@ -522,15 +525,16 @@ impl TimeTravelPlayer {
         }
 
         // 若目标距离当前大于 8 条指令且需要微快照，在末尾留下密集锚点，让接下来的连续 `rs` 几乎零延迟
-        let anchors: Vec<u64> = if capture_micro_anchors && clamped.saturating_sub(self.cur_insn) > 8 {
-            [64u64, 32, 16, 8, 4, 2]
-                .iter()
-                .filter_map(|&off| clamped.checked_sub(off))
-                .filter(|&a| a > self.cur_insn)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let anchors: Vec<u64> =
+            if capture_micro_anchors && clamped.saturating_sub(self.cur_insn) > 8 {
+                [64u64, 32, 16, 8, 4, 2]
+                    .iter()
+                    .filter_map(|&off| clamped.checked_sub(off))
+                    .filter(|&a| a > self.cur_insn)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         self.replay_forward_to(clamped, &anchors)?;
 
         let pc = self.emu.cpu().reg_read(RegisterARM64::PC)?;
@@ -549,9 +553,7 @@ impl TimeTravelPlayer {
             .rev()
             .find(|(_, l)| l == label)
             .map(|(ins, _)| *ins)
-            .ok_or_else(|| {
-                EmuError::Backend(format!("时间轴中未找到书签 `{label}`"))
-            })?;
+            .ok_or_else(|| EmuError::Backend(format!("时间轴中未找到书签 `{label}`")))?;
         self.seek_insn(target)
     }
 
@@ -687,12 +689,15 @@ impl TimeTravelPlayer {
         }
 
         let mut window_end = self.cur_insn; // 搜索区间 [kf_insn, window_end)
-        let mut kf_idx = self.tape.nearest_keyframe_index(window_end.saturating_sub(1));
+        let mut kf_idx = self
+            .tape
+            .nearest_keyframe_index(window_end.saturating_sub(1));
 
         loop {
             let kf_insn = self.tape.keyframe_insn(kf_idx).unwrap_or(0);
             self.restore_keyframe(kf_idx)?;
-            let last_hit = self.scan_window(kf_insn, window_end, breakpoints, watchpoints, false)?;
+            let last_hit =
+                self.scan_window(kf_insn, window_end, breakpoints, watchpoints, false)?;
             if let Some(stop) = last_hit {
                 let target_insn = match stop {
                     TimeTravelStop::Breakpoint { insn, .. }
@@ -794,7 +799,10 @@ impl TimeTravelPlayer {
                         if !skip_start_bp && bps.contains(&addr) {
                             if !stop_at_first || !found_code.swap(true, Ordering::Relaxed) {
                                 if let Ok(mut g) = hit_code.lock() {
-                                    *g = Some(TimeTravelStop::Breakpoint { insn: cur, pc: addr });
+                                    *g = Some(TimeTravelStop::Breakpoint {
+                                        insn: cur,
+                                        pc: addr,
+                                    });
                                 }
                             }
                             if stop_at_first {
@@ -806,7 +814,9 @@ impl TimeTravelPlayer {
                         }
                         bus_h.fetch_add_insn();
                     })
-                    .map_err(|e| EmuError::Backend(format!("挂载窗口扫描 code_hook 失败: {e:?}")))?;
+                    .map_err(|e| {
+                        EmuError::Backend(format!("挂载窗口扫描 code_hook 失败: {e:?}"))
+                    })?;
 
                 let mem_hook = if !wps.is_empty() {
                     let bus_m = Arc::clone(&self.bus);
@@ -895,8 +905,8 @@ impl TimeTravelPlayer {
                 let d = uc.get_data_mut();
                 d.tt_stopped_at_pc = false;
                 let unhandled = d.vfs.unhandled_intr.take();
-                let is_fault = (r.is_err() && !stopped_by_hook.load(Ordering::Relaxed))
-                    || unhandled.is_some();
+                let is_fault =
+                    (r.is_err() && !stopped_by_hook.load(Ordering::Relaxed)) || unhandled.is_some();
                 d.tracer.flush_pending_at_emu_exit(handle, is_fault);
                 d.tracer.mark_regs_dirty();
                 (r, unhandled)

@@ -14,13 +14,20 @@ fn test_zstd() -> Result<()> {
     println!("[+] ZSTD_versionString() = \"{ver}\"");
     ensure!(ver.starts_with("1.5."), "预期 1.5.x，实际 {ver}");
 
-    let payload: Vec<u8> = b"ARM64_EMU_TRACER_ZSTD_COMPAT_TEST_PAYLOAD_0123456789!@#$"
-        .repeat(300); // 16,800 bytes
+    let payload: Vec<u8> = b"ARM64_EMU_TRACER_ZSTD_COMPAT_TEST_PAYLOAD_0123456789!@#$".repeat(300); // 16,800 bytes
     let bound = emu.call_symbol(&module, "ZSTD_compressBound", &[payload.len() as u64])?;
 
-    let src_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(payload.len() as u64)?;
+    let src_addr = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(payload.len() as u64)?;
     let dst_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(bound)?;
-    let out_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(payload.len() as u64)?;
+    let out_addr = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(payload.len() as u64)?;
     emu.uc_mut().mem_write(src_addr, &payload)?;
 
     let comp_sz = emu.call_symbol(
@@ -63,7 +70,11 @@ fn test_sqlite() -> Result<()> {
     ensure!(ver.starts_with("3."), "预期 SQLite 3.x，实际 {ver}");
 
     let db_path = "/data/user/0/com.example.sdksuite/files/test.db\0";
-    let path_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(db_path.len() as u64)?;
+    let path_addr = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(db_path.len() as u64)?;
     let db_ptr_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(8)?;
     emu.uc_mut().mem_write(path_addr, db_path.as_bytes())?;
 
@@ -76,14 +87,22 @@ fn test_sqlite() -> Result<()> {
 
     let sql = "CREATE TABLE bench (id INTEGER PRIMARY KEY, sdk TEXT, score INT);\
                INSERT INTO bench VALUES (1,'mmkv',95),(2,'zstd',98),(3,'sqlite',99);\0";
-    let sql_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(sql.len() as u64)?;
+    let sql_addr = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(sql.len() as u64)?;
     emu.uc_mut().mem_write(sql_addr, sql.as_bytes())?;
     let rc = emu.call_symbol(&module, "sqlite3_exec", &[db, sql_addr, 0, 0, 0])? as i32;
     println!("[+] sqlite3_exec(CREATE + INSERT) rc={rc}");
     ensure!(rc == 0, "sqlite3_exec 失败: rc={rc}");
 
     let query = "SELECT COUNT(*), SUM(score), MAX(sdk) FROM bench;\0";
-    let q_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(query.len() as u64)?;
+    let q_addr = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(query.len() as u64)?;
     let stmt_ptr_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(8)?;
     emu.uc_mut().mem_write(q_addr, query.as_bytes())?;
     let rc = emu.call_symbol(
@@ -130,7 +149,11 @@ fn test_webp() -> Result<()> {
         31, 32, 16, 72, 218, 31, 122, 141, 249, 23, 16, 20, 249, 63, 218, 252, 7, 95, 36, 224, 7,
         8, 17, 253, 15, 1, 0,
     ];
-    let data_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(webp_data.len() as u64)?;
+    let data_addr = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(webp_data.len() as u64)?;
     let w_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(4)?;
     let h_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(4)?;
     emu.uc_mut().mem_write(data_addr, &webp_data)?;
@@ -215,14 +238,16 @@ fn test_conscrypt() -> Result<()> {
         "address".to_string(),
         runidbg_arm64_emu_tracer::jni::JValue::Long(md_ctx_ptr as i64),
     );
-    let ctx_ref = emu.jni_mut().objects.add_local(
-        runidbg_arm64_emu_tracer::jni::JObject::Custom {
+    let ctx_ref = emu
+        .jni_mut()
+        .objects
+        .add_local(runidbg_arm64_emu_tracer::jni::JObject::Custom {
             class_name: "org/conscrypt/NativeRef$EVP_MD_CTX".to_string(),
             fields,
-        },
-    );
+        });
 
-    let init_ok = emu.call_registered_native(CLS, "EVP_DigestInit_ex", &[ctx_ref.0, evp_md])? as i32;
+    let init_ok =
+        emu.call_registered_native(CLS, "EVP_DigestInit_ex", &[ctx_ref.0, evp_md])? as i32;
     ensure!(init_ok == 1, "EVP_DigestInit_ex 失败: {init_ok}");
 
     let msg = b"hello arm64-emu-tracer";

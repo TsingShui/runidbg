@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use anyhow::{ensure, Result};
-use runidbg_arm64_emu_tracer::jni::{JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc};
+use runidbg_arm64_emu_tracer::jni::{
+    JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc,
+};
 use runidbg_arm64_emu_tracer::memory::read_guest_cstr;
 use runidbg_arm64_emu_tracer::AndroidEmulator;
 
@@ -77,12 +79,25 @@ fn main() -> Result<()> {
         .mem
         .alloc_heap(lang.len() as u64)?;
     emu.uc_mut().mem_write(lang_addr, lang.as_bytes())?;
-    emu.call_symbol(&module, "Cronet_EngineParams_accept_language_set", &[params, lang_addr])?;
-    emu.call_symbol(&module, "Cronet_EngineParams_enable_brotli_set", &[params, 1])?;
+    emu.call_symbol(
+        &module,
+        "Cronet_EngineParams_accept_language_set",
+        &[params, lang_addr],
+    )?;
+    emu.call_symbol(
+        &module,
+        "Cronet_EngineParams_enable_brotli_set",
+        &[params, 1],
+    )?;
 
-    let got_lang_ptr = emu.call_symbol(&module, "Cronet_EngineParams_accept_language_get", &[params])?;
+    let got_lang_ptr = emu.call_symbol(
+        &module,
+        "Cronet_EngineParams_accept_language_get",
+        &[params],
+    )?;
     let got_lang = read_guest_cstr(emu.uc(), got_lang_ptr, 128);
-    let got_brotli = emu.call_symbol(&module, "Cronet_EngineParams_enable_brotli_get", &[params])?;
+    let got_brotli =
+        emu.call_symbol(&module, "Cronet_EngineParams_enable_brotli_get", &[params])?;
     println!("[+] EngineParams: accept_language=\"{got_lang}\", enable_brotli={got_brotli}");
     ensure!(got_lang == "zh-CN,en-US;q=0.9" && got_brotli == 1);
     emu.call_symbol(&module, "Cronet_EngineParams_Destroy", &[params])?;

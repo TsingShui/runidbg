@@ -300,7 +300,11 @@ fn extract_trace_io_buffers(
         i += 1;
     }
 
-    let source = if align_input { &first_read } else { &last_write };
+    let source = if align_input {
+        &first_read
+    } else {
+        &last_write
+    };
     let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut cur_base: Option<u64> = None;
     let mut cur_prev = 0u64;
@@ -396,7 +400,12 @@ fn resolve_align_pc_in_trace(reader: &TraceReader, opts: &BatchDiffOptions) -> O
             .modules()
             .iter()
             .find(|m| m.name == *lib || m.basename() == lib.as_str())
-            .or_else(|| reader.modules().iter().find(|m| m.name.contains(lib.as_str())))?;
+            .or_else(|| {
+                reader
+                    .modules()
+                    .iter()
+                    .find(|m| m.name.contains(lib.as_str()))
+            })?;
         return Some(m.base.wrapping_add(target));
     }
     if opts.align_is_relative {
@@ -536,7 +545,8 @@ pub fn batch_diff_traces(
             .map(|(l, _)| l)
     });
 
-    let mut per_trace_buffers: Vec<(String, u64, Vec<Option<u8>>)> = Vec::with_capacity(traces.len());
+    let mut per_trace_buffers: Vec<(String, u64, Vec<Option<u8>>)> =
+        Vec::with_capacity(traces.len());
     for ((label, _), cands) in traces.iter().zip(all_cands) {
         let picked = target_len
             .and_then(|tl| cands.iter().rfind(|(_, b)| b.len() == tl).cloned())

@@ -31,7 +31,10 @@ enum MatchPlan {
     /// 全通配符（每个合法位置都命中）
     AllWildcards,
     /// 仅 1 个固定字节
-    OneAnchor { off1: usize, b1: u8 },
+    OneAnchor {
+        off1: usize,
+        b1: u8,
+    },
     /// >= 2 个固定字节：双稀缺字节 SIMD 滤波 + 打包块/尾部验证
     TwoAnchors {
         off1: usize,
@@ -293,12 +296,7 @@ impl WildcardMatcher {
 }
 
 #[inline(always)]
-fn verify_rest(
-    haystack: &[u8],
-    pos: usize,
-    chunks: &[PackedChunk8],
-    tail: &[(usize, u8)],
-) -> bool {
+fn verify_rest(haystack: &[u8], pos: usize, chunks: &[PackedChunk8], tail: &[(usize, u8)]) -> bool {
     for c in chunks {
         let start = pos + c.off;
         // 调用方已保证 pos + pat_len <= haystack.len() 且 c.off + 8 <= pat_len
@@ -556,10 +554,7 @@ where
     while pos + 32 <= limit {
         let v1 = _mm256_loadu_si256(ptr.add(pos + off1) as *const __m256i);
         let v2 = _mm256_loadu_si256(ptr.add(pos + off2) as *const __m256i);
-        let m = _mm256_and_si256(
-            _mm256_cmpeq_epi8(v1, splat1),
-            _mm256_cmpeq_epi8(v2, splat2),
-        );
+        let m = _mm256_and_si256(_mm256_cmpeq_epi8(v1, splat1), _mm256_cmpeq_epi8(v2, splat2));
         let mut mask = _mm256_movemask_epi8(m) as u32;
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
@@ -1064,8 +1059,7 @@ impl PagedShadowMem {
             let take = (SHADOW_PAGE_SIZE - page_off).min(bytes.len() - src_off);
             let idx = self.get_or_create_page_idx(page_id);
             let page = &mut self.pages[idx];
-            page.data[page_off..page_off + take]
-                .copy_from_slice(&bytes[src_off..src_off + take]);
+            page.data[page_off..page_off + take].copy_from_slice(&bytes[src_off..src_off + take]);
             page.set_valid_range(page_off, page_off + take);
             cur_addr += take as u64;
             src_off += take;
@@ -1104,10 +1098,9 @@ impl PagedShadowMem {
             return;
         }
         // 地址回绕极端情况走安全逐字节
-        let (Some(src_end), Some(dst_end)) = (
-            src.checked_add(len as u64),
-            dst.checked_add(len as u64),
-        ) else {
+        let (Some(src_end), Some(dst_end)) =
+            (src.checked_add(len as u64), dst.checked_add(len as u64))
+        else {
             self.scratch_bytes.clear();
             self.scratch_valid.clear();
             self.scratch_bytes.reserve(len);

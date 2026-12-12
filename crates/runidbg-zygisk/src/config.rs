@@ -118,7 +118,9 @@ pub fn parse_reg_spec(raw: &str) -> Result<RegSpec, String> {
     } else if let Some(rest) = s.strip_prefix('x') {
         (false, rest)
     } else {
-        return Err(format!("无效的寄存器名 `{raw}`（仅支持 w0..w30 / x0..x30）"));
+        return Err(format!(
+            "无效的寄存器名 `{raw}`（仅支持 w0..w30 / x0..x30）"
+        ));
     };
     if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("无效的寄存器编号 `{raw}`"));
@@ -250,7 +252,10 @@ pub fn parse_str_filter_expr(expr: &str) -> Result<(RegSpec, String), String> {
     let trimmed = expr.trim();
     // 优先匹配 ` contains ` 再匹配 `~=`，避免 `x0 contains foo~=bar` 被 `~=` 提前错拆
     let (reg_part, needle) = if let Some(idx) = trimmed.to_ascii_lowercase().find(" contains ") {
-        (trimmed[..idx].trim(), trimmed[idx + " contains ".len()..].trim())
+        (
+            trimmed[..idx].trim(),
+            trimmed[idx + " contains ".len()..].trim(),
+        )
     } else if let Some((l, r)) = trimmed.split_once("~=") {
         (l.trim(), r.trim())
     } else {
@@ -266,7 +271,10 @@ pub fn parse_str_filter_expr(expr: &str) -> Result<(RegSpec, String), String> {
     if unquoted.is_empty() {
         return Err(format!("字符串过滤子串不能为空: `{expr}`"));
     }
-    Ok((parse_ptr_reg_spec(reg_part, "str_filter")?, unquoted.to_string()))
+    Ok((
+        parse_ptr_reg_spec(reg_part, "str_filter")?,
+        unquoted.to_string(),
+    ))
 }
 
 /// 目标函数切入点规格（支持可选单 Hook `backend` 覆写与轻量级寄存器条件过滤/去重）
@@ -447,9 +455,9 @@ impl HybridConfig {
             "libstdc++.so",
             "libunwind.so",
         ];
-        CPP_RUNTIME_LIBS
-            .iter()
-            .any(|&name| base == name || base.starts_with(name) && base.as_bytes().get(name.len()) == Some(&b'.'))
+        CPP_RUNTIME_LIBS.iter().any(|&name| {
+            base == name || base.starts_with(name) && base.as_bytes().get(name.len()) == Some(&b'.')
+        })
     }
 
     /// 判断给定路径的模块是否应进入 Unicorn 白名单
@@ -741,7 +749,9 @@ fn parse_hook_spec(v: MiniJson) -> Result<HookTargetSpec, String> {
             }
             if let Some(needle) = str_contains_opt {
                 if filter.str_contains.is_some() {
-                    return Err("hook 不能同时配置 `str_filter` 与 `str_reg`/`str_contains`".to_string());
+                    return Err(
+                        "hook 不能同时配置 `str_filter` 与 `str_reg`/`str_contains`".to_string()
+                    );
                 }
                 let reg = str_reg_opt.ok_or_else(|| {
                     "hook 指定 `str_contains` 时必须同时提供 `str_reg`（如 `\"str_reg\": \"x0\"`）"
@@ -998,8 +1008,8 @@ impl<'a> MiniJsonParser<'a> {
         // 按原始字节验证 UTF-8 边界，避免畸形多字节字符导致 `&self.input[..]` 切分 panic
         let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|_| "无效 \\uXXXX 十六进制转义（非 ASCII 字节）".to_string())?;
-        let v = u16::from_str_radix(s, 16)
-            .map_err(|_| format!("无效 \\uXXXX 十六进制转义: `{s}`"))?;
+        let v =
+            u16::from_str_radix(s, 16).map_err(|_| format!("无效 \\uXXXX 十六进制转义: `{s}`"))?;
         self.pos += 4;
         Ok(v)
     }
@@ -1046,8 +1056,7 @@ impl<'a> MiniJsonParser<'a> {
                                 return Err("无效 UTF-16 低代理项".to_string());
                             }
                             let cp = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10)
-                                    | (u32::from(low) - 0xDC00));
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
                             let ch = char::from_u32(cp)
                                 .ok_or_else(|| "无效 Unicode 码点".to_string())?;
                             out.push(ch);

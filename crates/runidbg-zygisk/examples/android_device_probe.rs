@@ -30,8 +30,14 @@ fn main() {
 
     // 1. 验证 dl_iterate_phdr + 纯 Rust ELF64 解析
     let mods = enumerate_loaded_modules();
-    println!("[1/4] dl_iterate_phdr enumerated {} loaded modules", mods.len());
-    assert!(mods.iter().any(|m| m.soname == "libc.so"), "libc.so must be found");
+    println!(
+        "[1/4] dl_iterate_phdr enumerated {} loaded modules",
+        mods.len()
+    );
+    assert!(
+        mods.iter().any(|m| m.soname == "libc.so"),
+        "libc.so must be found"
+    );
 
     // 2. 分配真实 RWX 匿名页并汇编一段综合测试函数：
     //    - 逃逸调用真实 Android bionic malloc / memcpy / gettimeofday / free
@@ -204,7 +210,10 @@ fn main() {
 
     // 5. 真机实测 Hook Android 15 原生 `/system/lib64/libz.so!crc32`（以 `paciasp` 开头，测试 PAC/BTI + 独立 SCS + 纯 Rust ELF64 符号解析 + 回退跳板！）
     let libz_handle = unsafe { libc::dlopen(c"/system/lib64/libz.so".as_ptr(), libc::RTLD_NOW) };
-    assert!(!libz_handle.is_null(), "dlopen /system/lib64/libz.so failed");
+    assert!(
+        !libz_handle.is_null(),
+        "dlopen /system/lib64/libz.so failed"
+    );
     rt.set_config(HybridConfig {
         backend,
         target_libs: vec!["/system/lib64/libz.so".to_string()],
@@ -241,10 +250,17 @@ fn main() {
     println!(
         "[5/5] real libz.so!crc32: emu1=0x{c1:08x} emu2=0x{c2:08x} native_fallback=0x{c3:08x}"
     );
-    assert_eq!(c1, c3, "Unicorn 模拟真实 libz.so!crc32 结果必须与真机原生回退结果完全一致");
+    assert_eq!(
+        c1, c3,
+        "Unicorn 模拟真实 libz.so!crc32 结果必须与真机原生回退结果完全一致"
+    );
     assert_eq!(c2, c3);
     let lz_evs = libz_traces.lock().unwrap();
-    assert_eq!(lz_evs.len(), 2, "max_hits=2 应恰好产出 2 份 libz.so!crc32 .rtrace");
+    assert_eq!(
+        lz_evs.len(),
+        2,
+        "max_hits=2 应恰好产出 2 份 libz.so!crc32 .rtrace"
+    );
     let libz_out = out_dir.join(format!("libz_crc32_device_{backend_tag}.rtrace"));
     std::fs::write(&libz_out, &lz_evs[0].rtrace_bytes).expect("write libz_crc32_device.rtrace");
     println!(

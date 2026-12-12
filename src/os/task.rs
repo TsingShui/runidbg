@@ -47,61 +47,89 @@ pub enum MutexAcquireResult {
 pub enum ThreadBlockState {
     Ready,
     Running,
-    BlockedMutex { mutex: u64, resume_ret: u64 },
+    BlockedMutex {
+        mutex: u64,
+        resume_ret: u64,
+    },
     BlockedCond {
         cond: u64,
         mutex: u64,
         clk_id: i32,
         deadline_ns: Option<u64>,
     },
-    BlockedJoin { target_tid: u64, retval_ptr: u64 },
+    BlockedJoin {
+        target_tid: u64,
+        retval_ptr: u64,
+    },
     BlockedFutex {
         uaddr: u64,
         bitset: u32,
         clk_id: i32,
         deadline_ns: Option<u64>,
     },
-    BlockedRwLock { rwlock: u64, is_write: bool },
+    BlockedRwLock {
+        rwlock: u64,
+        is_write: bool,
+    },
     BlockedSem {
         sem: u64,
         clk_id: i32,
         deadline_ns: Option<u64>,
     },
-    BlockedBarrier { barrier: u64, generation: u64 },
-    Sleeping { wake_ns: u64 },
+    BlockedBarrier {
+        barrier: u64,
+        generation: u64,
+    },
+    Sleeping {
+        wake_ns: u64,
+    },
     Finished(u64),
 }
 
 /// HLE 桩或 Syscall 向外层 `AndroidEmulator` 调度循环提交的让出/阻塞请求
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadYieldRequest {
-    BlockMutex { mutex: u64, resume_ret: u64 },
+    BlockMutex {
+        mutex: u64,
+        resume_ret: u64,
+    },
     BlockCond {
         cond: u64,
         mutex: u64,
         clk_id: i32,
         deadline_ns: Option<u64>,
     },
-    BlockJoin { target_tid: u64, retval_ptr: u64 },
+    BlockJoin {
+        target_tid: u64,
+        retval_ptr: u64,
+    },
     BlockFutex {
         uaddr: u64,
         bitset: u32,
         clk_id: i32,
         deadline_ns: Option<u64>,
     },
-    BlockRwLock { rwlock: u64, is_write: bool },
+    BlockRwLock {
+        rwlock: u64,
+        is_write: bool,
+    },
     BlockSem {
         sem: u64,
         clk_id: i32,
         deadline_ns: Option<u64>,
     },
-    BlockBarrier { barrier: u64, generation: u64 },
+    BlockBarrier {
+        barrier: u64,
+        generation: u64,
+    },
     YieldNow {
         resume_ret: u64,
         wake_ns: Option<u64>,
         from_syscall: bool,
     },
-    ExitWorker { retval: u64 },
+    ExitWorker {
+        retval: u64,
+    },
 }
 
 impl ThreadYieldRequest {
@@ -704,7 +732,12 @@ impl ThreadManager {
     }
 
     fn wake_from_cond(&mut self, tid: u64, mutex: u64, ret_code: u64) {
-        if mutex == 0 || matches!(self.mutex_try_acquire(mutex, tid), MutexAcquireResult::Acquired) {
+        if mutex == 0
+            || matches!(
+                self.mutex_try_acquire(mutex, tid),
+                MutexAcquireResult::Acquired
+            )
+        {
             if let Some(t) = self.threads.get_mut(&tid) {
                 t.state = ThreadBlockState::Ready;
                 t.pending_resume_ret = Some(ret_code);
@@ -1854,7 +1887,10 @@ mod tests {
         tm.mutex_init(m_err, attr_err);
 
         // NORMAL: self-trylock -> Busy (no lock_count bump), single unlock frees mutex
-        assert_eq!(tm.mutex_try_acquire(m_normal, MAIN_THREAD_TID), MutexAcquireResult::Acquired);
+        assert_eq!(
+            tm.mutex_try_acquire(m_normal, MAIN_THREAD_TID),
+            MutexAcquireResult::Acquired
+        );
         assert_eq!(
             tm.mutex_try_acquire_trylock(m_normal, MAIN_THREAD_TID),
             MutexAcquireResult::Busy
@@ -1866,19 +1902,34 @@ mod tests {
         );
 
         // RECURSIVE: self-trylock increments lock_count, requires matching unlocks
-        assert_eq!(tm.mutex_try_acquire(m_rec, MAIN_THREAD_TID), MutexAcquireResult::Acquired);
+        assert_eq!(
+            tm.mutex_try_acquire(m_rec, MAIN_THREAD_TID),
+            MutexAcquireResult::Acquired
+        );
         assert_eq!(
             tm.mutex_try_acquire_trylock(m_rec, MAIN_THREAD_TID),
             MutexAcquireResult::Acquired
         );
         assert_eq!(tm.mutex_unlock(m_rec, MAIN_THREAD_TID), 0);
-        assert_eq!(tm.mutex_try_acquire_trylock(m_rec, 0x1001), MutexAcquireResult::Busy);
+        assert_eq!(
+            tm.mutex_try_acquire_trylock(m_rec, 0x1001),
+            MutexAcquireResult::Busy
+        );
         assert_eq!(tm.mutex_unlock(m_rec, MAIN_THREAD_TID), 0);
-        assert_eq!(tm.mutex_try_acquire_trylock(m_rec, 0x1001), MutexAcquireResult::Acquired);
+        assert_eq!(
+            tm.mutex_try_acquire_trylock(m_rec, 0x1001),
+            MutexAcquireResult::Acquired
+        );
 
         // ERRORCHECK: self-lock and self-trylock return Deadlock
-        assert_eq!(tm.mutex_try_acquire(m_err, MAIN_THREAD_TID), MutexAcquireResult::Acquired);
-        assert_eq!(tm.mutex_try_acquire(m_err, MAIN_THREAD_TID), MutexAcquireResult::Deadlock);
+        assert_eq!(
+            tm.mutex_try_acquire(m_err, MAIN_THREAD_TID),
+            MutexAcquireResult::Acquired
+        );
+        assert_eq!(
+            tm.mutex_try_acquire(m_err, MAIN_THREAD_TID),
+            MutexAcquireResult::Deadlock
+        );
         assert_eq!(
             tm.mutex_try_acquire_trylock(m_err, MAIN_THREAD_TID),
             MutexAcquireResult::Deadlock

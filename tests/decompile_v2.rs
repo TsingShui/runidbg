@@ -62,9 +62,8 @@ fn trace_arm64_words(
         .mem_write(out_buf, &vec![0u8; out_len.max(64)])
         .unwrap();
 
-    let tracer =
-        BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 16384, TraceLevel::Full)
-            .expect("create BinaryTracer");
+    let tracer = BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 16384, TraceLevel::Full)
+        .expect("create BinaryTracer");
     emu.set_tracer(tracer).unwrap();
     emu.attach_tracer(code_base, code_base + 0x1000).unwrap();
     let _ = emu
@@ -96,7 +95,9 @@ fn compile_and_run_c(dir: &std::path::Path, name: &str, source: &str) {
         "C 编译 (-O2 -Wall -Werror) 失败!\nstderr: {}\nsource:\n{source}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let run = Command::new(&bin_file).output().expect("run compiled binary");
+    let run = Command::new(&bin_file)
+        .output()
+        .expect("run compiled binary");
     assert!(
         run.status.success(),
         "编译后的 C 交叉验证失败!\nstderr: {}\nsource:\n{source}",
@@ -254,8 +255,7 @@ fn test_decompile_v2_odd_len_15b_load16_load32_store16_tail() {
     "#;
     let code = good64::assemble(asm, 0x4000_0000).unwrap();
     let in0: [u8; 15] = [
-        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
-        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x09,
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x09,
     ];
     let (idx_path, ext_path, _, _, out_buf, actual_out) =
         trace_arm64_words("odd_15b", &code, &in0, &[], 15);
@@ -272,12 +272,36 @@ fn test_decompile_v2_odd_len_15b_load16_load32_store16_tail() {
     );
     assert_eq!(report.output_len, 15);
     assert_eq!(report.verified, Some(true), "{}", report.format_summary());
-    assert!(report.c_code.contains("LOAD64_LE(in_0)"), "{}", report.c_code);
-    assert!(report.c_code.contains("LOAD32_LE(in_0 + 8)"), "{}", report.c_code);
-    assert!(report.c_code.contains("LOAD16_LE(in_0 + 12)"), "{}", report.c_code);
-    assert!(report.c_code.contains("STORE64_LE(out,"), "{}", report.c_code);
-    assert!(report.c_code.contains("STORE32_LE(out + 8,"), "{}", report.c_code);
-    assert!(report.c_code.contains("STORE16_LE(out + 12,"), "{}", report.c_code);
+    assert!(
+        report.c_code.contains("LOAD64_LE(in_0)"),
+        "{}",
+        report.c_code
+    );
+    assert!(
+        report.c_code.contains("LOAD32_LE(in_0 + 8)"),
+        "{}",
+        report.c_code
+    );
+    assert!(
+        report.c_code.contains("LOAD16_LE(in_0 + 12)"),
+        "{}",
+        report.c_code
+    );
+    assert!(
+        report.c_code.contains("STORE64_LE(out,"),
+        "{}",
+        report.c_code
+    );
+    assert!(
+        report.c_code.contains("STORE32_LE(out + 8,"),
+        "{}",
+        report.c_code
+    );
+    assert!(
+        report.c_code.contains("STORE16_LE(out + 12,"),
+        "{}",
+        report.c_code
+    );
     assert!(report.c_code.contains("out[14] ="), "{}", report.c_code);
 
     let exp_arr = actual_out
@@ -327,12 +351,12 @@ fn test_decompile_v2_neon_128bit_lanes_and_shuffle() {
     ];
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let in0: [u8; 16] = [
-        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
-        0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
+        0x0f,
     ];
     let in1: [u8; 16] = [
-        0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78,
-        0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0,
+        0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef,
+        0xf0,
     ];
 
     let (idx_path, ext_path, _in0_buf, _in1_buf, out_buf, actual_out) =
@@ -454,17 +478,20 @@ fn test_decompile_v2_neon_audit_regressions_ashr8_msl_ld1_fmov_mov_alias_and_opa
     ];
     // 先用 bad64 校验每条手写指令字反汇编准确无误
     for (i, &w) in words.iter().enumerate() {
-        assert!(bad64::decode(w, 0x4000_0000 + (i as u64) * 4).is_ok(), "bad word #{i}: 0x{w:08x}");
+        assert!(
+            bad64::decode(w, 0x4000_0000 + (i as u64) * 4).is_ok(),
+            "bad word #{i}: 0x{w:08x}"
+        );
     }
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     // 刻意包含最高位为 1 的负字节 (0x80, 0xf1, 0xa5, ...) 验证 ASHR8 与 SSHR #8 符号扩展！
     let in0: [u8; 16] = [
-        0x80, 0x7f, 0xf1, 0x12, 0xa5, 0x34, 0x90, 0x56,
-        0xc0, 0x01, 0xfe, 0x22, 0x88, 0x44, 0xd7, 0x09,
+        0x80, 0x7f, 0xf1, 0x12, 0xa5, 0x34, 0x90, 0x56, 0xc0, 0x01, 0xfe, 0x22, 0x88, 0x44, 0xd7,
+        0x09,
     ];
     let in1: [u8; 16] = [
-        0x81, 0x10, 0xff, 0x40, 0x05, 0x99, 0x7e, 0x80,
-        0xaa, 0x55, 0x84, 0x33, 0x70, 0xf0, 0x02, 0xc8,
+        0x81, 0x10, 0xff, 0x40, 0x05, 0x99, 0x7e, 0x80, 0xaa, 0x55, 0x84, 0x33, 0x70, 0xf0, 0x02,
+        0xc8,
     ];
 
     let (idx_path, ext_path, _, _, out_buf, actual_out) =
@@ -529,19 +556,26 @@ int main(void) {{
         0x3D80_0040, // str q0, [x2]
         0xD65F_03C0, // ret
     ];
-    let unmodeled_code: Vec<u8> = unmodeled_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let unmodeled_code: Vec<u8> = unmodeled_words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
     let (u_idx, u_ext, _, _, u_out, _) =
         trace_arm64_words("neon_unmodeled_mul", &unmodeled_code, &in0, &in1, 16);
     let u_reader = TraceReader::open(&u_idx, Some(&u_ext)).unwrap();
     let u_rep = u_reader.decompile_slice(
-        &TaintSeed::Mem { addr: u_out, len: 16 },
+        &TaintSeed::Mem {
+            addr: u_out,
+            len: 16,
+        },
         &DecompileOptions {
             function_name: "uint64_t".to_string(), // 顺便验证 sanitize_c_ident 拦截 typedef 名！
             ..Default::default()
         },
     );
     assert_eq!(
-        u_rep.verified, None,
+        u_rep.verified,
+        None,
         "未建模向量 mul 必须降级为 Opaque (verified=None)，绝不可误走标量乘法:\n{}",
         u_rep.format_summary()
     );
@@ -580,20 +614,20 @@ fn test_decompile_v2_armv8_hardware_aes_encrypt_and_decrypt_rounds() {
     ];
     let enc_code: Vec<u8> = enc_words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let pt: [u8; 16] = [
-        0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
-        0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34,
+        0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07,
+        0x34,
     ];
     let rk0: [u8; 16] = [
-        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
-        0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f,
+        0x3c,
     ];
     let rk1: [u8; 16] = [
-        0xa0, 0xfa, 0xfe, 0x17, 0x88, 0x54, 0x2c, 0xb1,
-        0x23, 0xa3, 0x39, 0x39, 0x2a, 0x6c, 0x76, 0x05,
+        0xa0, 0xfa, 0xfe, 0x17, 0x88, 0x54, 0x2c, 0xb1, 0x23, 0xa3, 0x39, 0x39, 0x2a, 0x6c, 0x76,
+        0x05,
     ];
     let expected_nist_r1: [u8; 16] = [
-        0xa4, 0x9c, 0x7f, 0xf2, 0x68, 0x9f, 0x35, 0x2b,
-        0x6b, 0x5b, 0xea, 0x43, 0x02, 0x6a, 0x50, 0x49,
+        0xa4, 0x9c, 0x7f, 0xf2, 0x68, 0x9f, 0x35, 0x2b, 0x6b, 0x5b, 0xea, 0x43, 0x02, 0x6a, 0x50,
+        0x49,
     ];
     let mut keys = Vec::with_capacity(32);
     keys.extend_from_slice(&rk0);
@@ -729,7 +763,11 @@ int main(void) {{
             ""
         )
     );
-    compile_and_run_c(idx_path.parent().unwrap(), "verify_hw_aes_roundtrip", &combined_harness);
+    compile_and_run_c(
+        idx_path.parent().unwrap(),
+        "verify_hw_aes_roundtrip",
+        &combined_harness,
+    );
 }
 
 #[test]
@@ -745,11 +783,10 @@ fn test_decompile_v2_cli_multi_output_16b_and_validation() {
     "#;
     let code = good64::assemble(asm, 0x4000_0000).unwrap();
     let in0: [u8; 16] = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18,
     ];
-    let (idx_path, ext_path, _, _, out_buf, _) =
-        trace_arm64_words("cli_16b", &code, &in0, &[], 16);
+    let (idx_path, ext_path, _, _, out_buf, _) = trace_arm64_words("cli_16b", &code, &in0, &[], 16);
 
     let cli = Command::new(env!("CARGO_BIN_EXE_runidbg-cli"))
         .args([
@@ -772,7 +809,10 @@ fn test_decompile_v2_cli_multi_output_16b_and_validation() {
         String::from_utf8_lossy(&cli.stderr)
     );
     let cli_out = String::from_utf8_lossy(&cli.stdout);
-    assert!(cli_out.contains("verify=PASS (bit-exact)"), "stdout:\n{cli_out}");
+    assert!(
+        cli_out.contains("verify=PASS (bit-exact)"),
+        "stdout:\n{cli_out}"
+    );
     assert!(
         cli_out.contains("void cli_buf16(const uint8_t *in_0, uint8_t *out)"),
         "stdout:\n{cli_out}"
@@ -812,8 +852,8 @@ fn test_decompile_v2_js_multi_output_16b_and_strict_len() {
     "#;
     let code = good64::assemble(asm, 0x4000_0000).unwrap();
     let in0: [u8; 16] = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18,
     ];
     let (idx_path, ext_path, _, _, out_buf, actual_out) =
         trace_arm64_words("js_16b", &code, &in0, &[], 16);
@@ -865,8 +905,8 @@ fn test_decompile_v2_mcp_multi_output_16b_and_strict_len() {
     "#;
     let code = good64::assemble(asm, 0x4000_0000).unwrap();
     let in0: [u8; 16] = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18,
     ];
     let (idx_path, ext_path, _, _, out_buf, actual_out) =
         trace_arm64_words("mcp_16b", &code, &in0, &[], 16);

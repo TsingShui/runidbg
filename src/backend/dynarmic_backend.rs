@@ -153,12 +153,7 @@ impl MemoryArena {
         }
     }
 
-    fn map_range(
-        &mut self,
-        page_table: &mut [*mut c_void],
-        addr: u64,
-        size: u64,
-    ) -> EmuResult<()> {
+    fn map_range(&mut self, page_table: &mut [*mut c_void], addr: u64, size: u64) -> EmuResult<()> {
         let start = align_down(addr, PAGE_SIZE);
         let end = align_up(addr.saturating_add(size), PAGE_SIZE);
         if end <= start {
@@ -200,7 +195,9 @@ impl MemoryArena {
             }
             let mut cur = start.max(ARENA_SIZE as u64);
             while cur < end {
-                self.high_pages.entry(cur).or_insert_with(|| Box::new([0u8; 4096]));
+                self.high_pages
+                    .entry(cur)
+                    .or_insert_with(|| Box::new([0u8; 4096]));
                 cur += PAGE_SIZE;
             }
         }
@@ -406,15 +403,14 @@ impl MemoryArena {
                 }
                 #[cfg(not(unix))]
                 {
-                    let page = self
-                        .low_pages
-                        .get_mut(&page_base)
-                        .ok_or(EmuError::UnmappedMemory {
-                            addr: cur,
-                            size: chunk,
-                        })?;
-                    page[page_off..page_off + chunk]
-                        .copy_from_slice(&data[offset..offset + chunk]);
+                    let page =
+                        self.low_pages
+                            .get_mut(&page_base)
+                            .ok_or(EmuError::UnmappedMemory {
+                                addr: cur,
+                                size: chunk,
+                            })?;
+                    page[page_off..page_off + chunk].copy_from_slice(&data[offset..offset + chunk]);
                 }
             } else {
                 let page = self
@@ -760,7 +756,10 @@ impl DynarmicCpu {
             .code_cache_size(64 * 1024 * 1024);
 
         // 坑 3 修复：注入 ExclusiveMonitor
-        inject_global_monitor(&mut cfg, exclusive_monitor.as_mut() as *mut ExclusiveMonitor)?;
+        inject_global_monitor(
+            &mut cfg,
+            exclusive_monitor.as_mut() as *mut ExclusiveMonitor,
+        )?;
 
         // 坑 4 修复：只设 tpidr_el0，绝不调用存在上游笔误的 tpidrro_el0
         unsafe {
@@ -1024,7 +1023,13 @@ impl CpuBackend for DynarmicCpu {
         Ok(())
     }
 
-    fn run_simple(&mut self, begin: u64, until: u64, timeout_us: u64, count: usize) -> EmuResult<()> {
+    fn run_simple(
+        &mut self,
+        begin: u64,
+        until: u64,
+        timeout_us: u64,
+        count: usize,
+    ) -> EmuResult<()> {
         let mut pc = begin;
         let max_steps = if count > 0 { count } else { usize::MAX };
         for _ in 0..max_steps {

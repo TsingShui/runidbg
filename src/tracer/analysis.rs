@@ -495,7 +495,9 @@ impl SymbolResolver {
         if self.sorted_symbols.is_empty() {
             return None;
         }
-        let pos = self.sorted_symbols.partition_point(|(start, _, _)| *start <= pc);
+        let pos = self
+            .sorted_symbols
+            .partition_point(|(start, _, _)| *start <= pc);
         let back_limit = pos.saturating_sub(8);
         for idx in (back_limit..pos).rev() {
             let (start, size, ref name) = self.sorted_symbols[idx];
@@ -1127,7 +1129,11 @@ fn record_string_hit(
         }
         StringAcc::ByAddr(map) => {
             // ascii 与 utf8 源自同一单遍扫描器且不可能在同一快照重叠，合并到同一分组防止 RC4 S-Box 交换中间态逃逸去重
-            let enc_group = if encoding == "utf16le" { "utf16le" } else { "utf8" };
+            let enc_group = if encoding == "utf16le" {
+                "utf16le"
+            } else {
+                "utf8"
+            };
             let key = (addr, enc_group);
             if let Some(existing) = map.get_mut(&key) {
                 let total_hits = existing.hit_count.saturating_add(1);
@@ -1635,7 +1641,15 @@ pub fn scan_trace_strings(reader: &TraceReader, opts: &StringScanOptions) -> Vec
                          acc: &mut StringAcc| {
         if let Some(sa) = seg_start.take() {
             if seg_bytes.len() >= min_len {
-                scan_contiguous_segment(reader, sa, seg_bytes, seg_metas, opts, filter_lc.as_deref(), acc);
+                scan_contiguous_segment(
+                    reader,
+                    sa,
+                    seg_bytes,
+                    seg_metas,
+                    opts,
+                    filter_lc.as_deref(),
+                    acc,
+                );
             }
             seg_bytes.clear();
             seg_metas.clear();
@@ -2148,9 +2162,7 @@ fn detect_jni_vtable_call(
     if !env_matches_x0 {
         return None;
     }
-    if off == 0x30
-        && cur_x2.is_some_and(|v| matches!(v, 0x10001 | 0x10002 | 0x10004 | 0x10006))
-    {
+    if off == 0x30 && cur_x2.is_some_and(|v| matches!(v, 0x10001 | 0x10002 | 0x10004 | 0x10006)) {
         // 避免前一次 GetEnv 遗留的陈旧 X2=0x10006 误判后续仅传 (X0, X1) 的 JNIEnv::FindClass：
         // 在最多 256 条指令内回溯（冷路径，仅 off==0x30 且 X2 为 JNI 版本常量时触发）：
         // 1. 先检查调用/返回边界：遇到 RET 或逃逸调用（next_pc == pc+4）说明 X2 为前序调用残留 -> false；
@@ -2410,12 +2422,14 @@ pub fn identify_trace_functions(
             let next_seq_contiguous = next_rec
                 .as_ref()
                 .is_some_and(|nr| nr.seq_low32 == seq_low.wrapping_add(1));
-            if let Some((rid, rval)) = next_rec
-                .as_ref()
-                .filter(|_| next_seq_contiguous)
-                .and_then(|nr| {
-                    (nr.primary_reg_id != 0xFF).then_some((nr.primary_reg_id, nr.primary_reg_val))
-                })
+            if let Some((rid, rval)) =
+                next_rec
+                    .as_ref()
+                    .filter(|_| next_seq_contiguous)
+                    .and_then(|nr| {
+                        (nr.primary_reg_id != 0xFF)
+                            .then_some((nr.primary_reg_id, nr.primary_reg_val))
+                    })
             {
                 if (rid as usize) < 32 {
                     cur_regs[rid as usize] = Some(rval);
@@ -2562,15 +2576,16 @@ pub fn identify_trace_functions(
         if let Some(hles) = hle_by_seq.get(&seq_low) {
             for hle in hles {
                 let name = format!("HLE::{}", hle.op);
-                let stat = ext_calls
-                    .entry((name.clone(), "hle"))
-                    .or_insert_with(|| ExternalCallStat {
-                        name,
-                        kind: "hle",
-                        call_count: 0,
-                        first_idx: idx,
-                        callers: Vec::new(),
-                    });
+                let stat =
+                    ext_calls
+                        .entry((name.clone(), "hle"))
+                        .or_insert_with(|| ExternalCallStat {
+                            name,
+                            kind: "hle",
+                            call_count: 0,
+                            first_idx: idx,
+                            callers: Vec::new(),
+                        });
                 stat.call_count += 1;
                 if stat.callers.len() < 8 && !stat.callers.contains(&hle.pc) {
                     stat.callers.push(hle.pc);
@@ -2586,7 +2601,9 @@ pub fn identify_trace_functions(
         let inline_delta = next_rec
             .as_ref()
             .filter(|_| next_seq_contiguous)
-            .and_then(|nr| (nr.primary_reg_id != 0xFF).then_some((nr.primary_reg_id, nr.primary_reg_val)));
+            .and_then(|nr| {
+                (nr.primary_reg_id != 0xFF).then_some((nr.primary_reg_id, nr.primary_reg_val))
+            });
         let extra_deltas = next_rec
             .as_ref()
             .filter(|nr| next_seq_contiguous && (nr._reserved[0] & 1) != 0)
@@ -2607,9 +2624,9 @@ pub fn identify_trace_functions(
             let target = pc.wrapping_add((imm26 as i64 * 4) as u64);
             let next_pc = next_rec.as_ref().map(|r| r.pc);
             let entered_traced = next_pc == Some(target);
-            let acc = funcs
-                .entry(target)
-                .or_insert_with(|| FuncAcc::new(target, "bl", if entered_traced { idx + 1 } else { idx }));
+            let acc = funcs.entry(target).or_insert_with(|| {
+                FuncAcc::new(target, "bl", if entered_traced { idx + 1 } else { idx })
+            });
             acc.call_count += 1;
             if acc.callers.len() < 16 {
                 acc.callers.insert(pc);
@@ -2671,8 +2688,7 @@ pub fn identify_trace_functions(
                         }
                         if idx + 2 <= end_idx {
                             reader.get(idx + 2).is_some_and(|r2| {
-                                r2.pc == expected_ret
-                                    && r2.seq_low32 == nr_seq.wrapping_add(1)
+                                r2.pc == expected_ret && r2.seq_low32 == nr_seq.wrapping_add(1)
                             })
                         } else {
                             // 恰好截断在桌面端 JNI 桩单条标准 RET（0xD65F_03C0）上
@@ -2776,8 +2792,7 @@ pub fn identify_trace_functions(
                             }
                             just_popped_by_ret = true;
                         }
-                    } else if stack.len() == 1
-                        && next_pc.is_some_and(|np| np != pc.wrapping_add(4))
+                    } else if stack.len() == 1 && next_pc.is_some_and(|np| np != pc.wrapping_add(4))
                     {
                         // 多调用 Trace：顶层入口函数 RET 后跳转至下一次独立调用，立即结算本帧！
                         if let Some(frame) = stack.pop() {
@@ -3023,7 +3038,11 @@ where
                 .and_then(&mut read_cstr)
                 .map(|s| format!("\"{s}\""))
                 .unwrap_or_else(|| fmt_opt(args[1]));
-            format!("{path}, statbuf={}, flags={}", fmt_opt(args[2]), fmt_opt(args[3]))
+            format!(
+                "{path}, statbuf={}, flags={}",
+                fmt_opt(args[2]),
+                fmt_opt(args[3])
+            )
         }
         437 => {
             let path = args[1]

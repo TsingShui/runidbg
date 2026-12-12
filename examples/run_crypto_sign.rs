@@ -12,9 +12,7 @@ fn main() -> Result<()> {
     let salt = b"s3cr3t_s4lt!";
 
     // 1. 构建 Android ARM64 模拟器（开启双流 Full Trace 落盘到 /tmp/crypto_sign.{idx,ext}）
-    let mut emu = AndroidEmulator::builder()
-        .package_name(pkg_name)
-        .build()?;
+    let mut emu = AndroidEmulator::builder().package_name(pkg_name).build()?;
 
     let module = emu.load_library(so_path)?;
     println!(
@@ -69,7 +67,10 @@ fn main() -> Result<()> {
 
     println!("\n=== 真实 AArch64 HMAC-SHA256 模拟执行结果 ===");
     println!("签名输出      : {sig}");
-    println!("执行指令数    : {} (扩展访存/多寄存器事件: {})", stats.total_insns, stats.recorded_ext);
+    println!(
+        "执行指令数    : {} (扩展访存/多寄存器事件: {})",
+        stats.total_insns, stats.recorded_ext
+    );
     println!("Full Trace耗时: {:.3} ms", elapsed.as_secs_f64() * 1000.0);
     println!("双流落盘文件  : {idx_path} & {ext_path}");
 

@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{bail, ensure, Result};
-use runidbg_arm64_emu_tracer::jni::{JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc};
+use runidbg_arm64_emu_tracer::jni::{
+    JObject, JObjectRef, JValue, JniContext, JniHandler, MethodDesc,
+};
 use runidbg_arm64_emu_tracer::memory::read_guest_cstr;
 use runidbg_arm64_emu_tracer::AndroidEmulator;
 
@@ -71,7 +73,10 @@ fn main() -> Result<()> {
     let sysroot = Path::new("/tmp/sscronet_sysroot");
     let so_path = sysroot.join("libsscronet.so");
     if !so_path.exists() {
-        bail!("未找到 {}, 请先准备 libsscronet.so 及其依赖", so_path.display());
+        bail!(
+            "未找到 {}, 请先准备 libsscronet.so 及其依赖",
+            so_path.display()
+        );
     }
 
     let mut emu = AndroidEmulator::builder()
@@ -88,7 +93,10 @@ fn main() -> Result<()> {
         module.symbols.len(),
         module.init_array.len()
     );
-    println!("[+] 已加载模块链 (拓扑顺序): {:?}", emu.linker().load_order());
+    println!(
+        "[+] 已加载模块链 (拓扑顺序): {:?}",
+        emu.linker().load_order()
+    );
 
     // 1. JNI_OnLoad
     if let Some(ver) = emu.call_jni_onload(&module)? {
@@ -119,7 +127,11 @@ fn main() -> Result<()> {
     let creds = emu.call_symbol(&module, "Cronet_AuthCredentials_Create", &[])?;
     ensure!(creds != 0, "Cronet_AuthCredentials_Create 返回 NULL");
     let user = "ttnet_tester\0";
-    let user_addr = emu.uc_mut().get_data_mut().mem.alloc_heap(user.len() as u64)?;
+    let user_addr = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(user.len() as u64)?;
     emu.uc_mut().mem_write(user_addr, user.as_bytes())?;
     emu.call_symbol(
         &module,

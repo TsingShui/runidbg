@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use crate::backend::CpuBackend;
 use goblin::elf::header::EM_AARCH64;
 use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_LOAD, PT_PHDR};
 use goblin::elf::reloc::{
@@ -11,7 +12,6 @@ use goblin::elf::reloc::{
 use goblin::elf::section_header::{SHT_DYNAMIC, SHT_STRTAB};
 use goblin::elf::Elf;
 use unicorn_engine::unicorn_const::Prot;
-use crate::backend::CpuBackend;
 
 use crate::error::{EmuError, EmuResult};
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
@@ -137,9 +137,7 @@ fn apply_elf_repairs(bytes: &mut [u8], plan: &ElfRepairPlan) {
                     else {
                         break;
                     };
-                    let is_dyn = base
-                        .checked_add(4)
-                        .and_then(|o| read_u32_le(bytes, o))
+                    let is_dyn = base.checked_add(4).and_then(|o| read_u32_le(bytes, o))
                         == Some(SHT_DYNAMIC);
                     if !is_dyn {
                         continue;

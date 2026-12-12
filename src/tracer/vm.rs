@@ -74,7 +74,11 @@ impl VmWordLayout {
     pub fn decode(&self, word: u64) -> VmDecodedWord {
         let op = self.op.extract(word);
         let fields = self.fields.iter().map(|f| f.extract(word)).collect();
-        VmDecodedWord { raw: word, op, fields }
+        VmDecodedWord {
+            raw: word,
+            op,
+            fields,
+        }
     }
 
     /// 解析 CLI 布局字符串，格式：`[name:]<op_lsb>:<op_width>[,[name:]<f0_lsb>[:<f0_width>],...]`
@@ -107,11 +111,17 @@ impl VmWordLayout {
                 }
                 [name, lsb, width] => {
                     if !is_ident(name) {
-                        return Err(format!("无效的位域名称 `{name}`（期望标识符如 op/dst/src1）"));
+                        return Err(format!(
+                            "无效的位域名称 `{name}`（期望标识符如 op/dst/src1）"
+                        ));
                     }
                     (*lsb, Some(*width))
                 }
-                _ => return Err(format!("无效的位域段 `{s}`（支持 `<lsb>:<width>` 或 `<name>:<lsb>:<width>`）")),
+                _ => {
+                    return Err(format!(
+                        "无效的位域段 `{s}`（支持 `<lsb>:<width>` 或 `<name>:<lsb>:<width>`）"
+                    ))
+                }
             };
             let lsb = a_str
                 .parse::<u8>()
@@ -483,10 +493,7 @@ impl VmAnalysisReport {
                     String::new()
                 };
                 let reloc = if st.base_relocated {
-                    format!(
-                        " [REGFILE->0x{:x}]",
-                        st.regfile_base.unwrap_or(0)
-                    )
+                    format!(" [REGFILE->0x{:x}]", st.regfile_base.unwrap_or(0))
                 } else {
                     String::new()
                 };
@@ -538,10 +545,8 @@ impl VmAnalysisReport {
                                         .unwrap_or_else(|| "?".to_string())
                                 })
                                 .collect();
-                            let ret_s = ex
-                                .ret_x0
-                                .map(|v| format!(" = 0x{v:x}"))
-                                .unwrap_or_default();
+                            let ret_s =
+                                ex.ret_x0.map(|v| format!(" = 0x{v:x}")).unwrap_or_default();
                             let tgt = fmt_pc(ex.target_pc);
                             let nested_tag = if ex.nested_vmp_dispatchers.is_empty() {
                                 String::new()
@@ -616,7 +621,9 @@ impl VmAnalysisReport {
             let mut rows: Vec<_> = exit_summary.into_iter().collect();
             rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
             for (target, (cnt, sample, is_reentrant, nested_disps)) in rows {
-                let s = sample.map(|x| format!(" | sample: {x}")).unwrap_or_default();
+                let s = sample
+                    .map(|x| format!(" | sample: {x}"))
+                    .unwrap_or_default();
                 let nested_tag = if nested_disps.is_empty() {
                     String::new()
                 } else {
@@ -1346,15 +1353,13 @@ impl TraceReader {
                                     hle.src & 0xFF,
                                     hle.len
                                 ),
-                                "malloc" | "calloc" | "realloc" => format!(
-                                    "HLE::{}(len={}) = 0x{:x}",
-                                    hle.op, hle.len, hle.dst
-                                ),
+                                "malloc" | "calloc" | "realloc" => {
+                                    format!("HLE::{}(len={}) = 0x{:x}", hle.op, hle.len, hle.dst)
+                                }
                                 "free" => format!("HLE::free(0x{:x})", hle.dst),
-                                "rand" | "arc4random" | "lrand48" | "time" => format!(
-                                    "HLE::{}() = 0x{:x}",
-                                    hle.op, hle.src
-                                ),
+                                "rand" | "arc4random" | "lrand48" | "time" => {
+                                    format!("HLE::{}() = 0x{:x}", hle.op, hle.src)
+                                }
                                 "srand" => format!("HLE::srand(seed=0x{:x})", hle.src),
                                 "getrandom" | "gettimeofday" | "clock_gettime" => format!(
                                     "HLE::{}(buf=0x{:x}, len={}) -> 0x{:x}",
@@ -1394,7 +1399,9 @@ impl TraceReader {
                                     live_bc_mem_val = Some(u64::from_le_bytes([fill; 8]));
                                 }
                             }
-                            if let (Some(cfg), Some(base)) = (safe_regfile.as_ref(), current_rf_base) {
+                            if let (Some(cfg), Some(base)) =
+                                (safe_regfile.as_ref(), current_rf_base)
+                            {
                                 apply_regfile_memset(
                                     &mut shadow_rfs,
                                     base,
@@ -1416,7 +1423,9 @@ impl TraceReader {
                                     live_bc_mem_val = None;
                                 }
                             }
-                            if let (Some(cfg), Some(base)) = (safe_regfile.as_ref(), current_rf_base) {
+                            if let (Some(cfg), Some(base)) =
+                                (safe_regfile.as_ref(), current_rf_base)
+                            {
                                 apply_regfile_memcpy(
                                     &mut shadow_rfs,
                                     base,
@@ -1441,18 +1450,21 @@ impl TraceReader {
                 let cur_sp = live_regs[31];
                 // 判断是否为目标函数首部短跳板（如 `[target_pc, target_pc + 0x20]` 内的尾跳转 `br x2`），避免误标 [nested VMP]
                 let is_short_trampoline_br = |target_pc: u64, pc: u64, is_merged: bool| -> bool {
-                    !is_merged && target_pc != 0 && pc >= target_pc && pc <= target_pc.saturating_add(0x20)
+                    !is_merged
+                        && target_pc != 0
+                        && pc >= target_pc
+                        && pc <= target_pc.saturating_add(0x20)
                 };
 
                 // 先回填最内层挂起 BL/BLR 返回值，并在挂起期间检测是否命中已知 VM 派发器（嵌套 VMP / 同解释器重入）
                 let mut ret_consumed = false;
                 if let Some(&(ret_pc, caller_sp, s_idx, ex_idx)) = pending_exit_calls.last() {
-                    if rec_pc == ret_pc
-                        && caller_sp.zip(cur_sp).is_none_or(|(csp, sp)| sp >= csp)
-                    {
+                    if rec_pc == ret_pc && caller_sp.zip(cur_sp).is_none_or(|(csp, sp)| sp >= csp) {
                         pending_exit_calls.pop();
                         ret_consumed = true;
-                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                        if let Some(ex) =
+                            step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx))
+                        {
                             ex.ret_x0 = live_regs[0];
                         }
                     } else if merged_disp_set.contains(&rec_pc)
@@ -1461,7 +1473,9 @@ impl TraceReader {
                         // 非标准尾调用/异常跳回外层解释器且栈帧已退回外层：兜底清理，避免卡死 pending_exit_calls
                         pending_exit_calls.pop();
                     } else if all_disp_pcs.contains(&rec_pc) {
-                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                        if let Some(ex) =
+                            step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx))
+                        {
                             let is_merged = merged_disp_set.contains(&rec_pc);
                             if !is_short_trampoline_br(ex.target_pc, rec_pc, is_merged) {
                                 if is_merged {
@@ -1489,7 +1503,9 @@ impl TraceReader {
                     {
                         reentrant_exit_watch.remove(w_idx);
                         ret_consumed = true;
-                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                        if let Some(ex) =
+                            step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx))
+                        {
                             ex.ret_x0 = live_regs[0];
                         }
                     } else if merged_disp_set.contains(&rec_pc)
@@ -1497,7 +1513,9 @@ impl TraceReader {
                     {
                         reentrant_exit_watch.remove(w_idx);
                     } else if all_disp_pcs.contains(&rec_pc) {
-                        if let Some(ex) = step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx)) {
+                        if let Some(ex) =
+                            step_vm_exits.get_mut(s_idx).and_then(|v| v.get_mut(ex_idx))
+                        {
                             let is_merged = merged_disp_set.contains(&rec_pc);
                             if !is_short_trampoline_br(ex.target_pc, rec_pc, is_merged) {
                                 ex.nested_vmp_reentrant |= is_merged;
@@ -1786,16 +1804,14 @@ impl TraceReader {
             .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
             .map(|((r, sz), hits)| (format_reg_slot(r), sz, hits));
 
-        let recommended_layout = infer_recommended_layout(
-            &bitfield_hist,
-            &step_raw_words,
-            &step_handler_pcs,
-        );
+        let recommended_layout =
+            infer_recommended_layout(&bitfield_hist, &step_raw_words, &step_handler_pcs);
 
         // ── Phase 3: 组装每步 VmStep（计算 bc_step 与指令字解码）、聚合 Handler 分布图及全量 VM-Exit 汇总 ──
         let mut handler_map: BTreeMap<u64, VmHandlerStat> = BTreeMap::new();
         let mut handler_ops: HashMap<u64, BTreeSet<u64>> = HashMap::new();
-        let mut exit_agg: BTreeMap<(&'static str, u64, String), (VmExitCall, usize)> = BTreeMap::new();
+        let mut exit_agg: BTreeMap<(&'static str, u64, String), (VmExitCall, usize)> =
+            BTreeMap::new();
         let max_steps = if opts.max_steps == 0 {
             usize::MAX
         } else {
@@ -1850,17 +1866,19 @@ impl TraceReader {
             let handler_pc = step_handler_pcs[s];
             let arm_insns = step_arm_counts[s];
 
-            let hstat = handler_map.entry(handler_pc).or_insert_with(|| VmHandlerStat {
-                handler_pc,
-                opcodes: Vec::new(),
-                hit_count: 0,
-                min_arm64_insns: usize::MAX,
-                max_arm64_insns: 0,
-                total_arm64_insns: 0,
-                bc_step_hist: BTreeMap::new(),
-                first_step: s,
-                first_trace_idx: hit_indices[s],
-            });
+            let hstat = handler_map
+                .entry(handler_pc)
+                .or_insert_with(|| VmHandlerStat {
+                    handler_pc,
+                    opcodes: Vec::new(),
+                    hit_count: 0,
+                    min_arm64_insns: usize::MAX,
+                    max_arm64_insns: 0,
+                    total_arm64_insns: 0,
+                    bc_step_hist: BTreeMap::new(),
+                    first_step: s,
+                    first_trace_idx: hit_indices[s],
+                });
             hstat.hit_count += 1;
             hstat.min_arm64_insns = hstat.min_arm64_insns.min(arm_insns);
             hstat.max_arm64_insns = hstat.max_arm64_insns.max(arm_insns);
@@ -1914,7 +1932,10 @@ impl TraceReader {
         });
 
         let mut vm_exit_totals: Vec<(VmExitCall, usize)> = exit_agg.into_values().collect();
-        vm_exit_totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.target_pc.cmp(&b.0.target_pc)));
+        vm_exit_totals.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.target_pc.cmp(&b.0.target_pc))
+        });
 
         VmAnalysisReport {
             scanned_insns: window_insns,
@@ -2033,9 +2054,7 @@ impl TraceReader {
             let min_a = addrs[0];
             let max_a = *addrs.last().unwrap();
             if max_a.saturating_sub(min_a) <= 32768
-                && addrs
-                    .iter()
-                    .all(|&a| (a - min_a).is_multiple_of(sz as u64))
+                && addrs.iter().all(|&a| (a - min_a).is_multiple_of(sz as u64))
             {
                 let base_reg = extract_load_base_reg(samples[0].3, load_pc);
                 let score = samples.len() * if sz == 8 { 2 } else { 1 };
@@ -2073,9 +2092,7 @@ impl TraceReader {
             // 仅在进入 VM 调度之后采集 8B 内存写，防止 VM 初始化前的无关写占满 128 槽
             if idx >= first_hit {
                 for m in self.mem_events_for(idx) {
-                    if m.kind == ExtKind::MemWrite as u8
-                        && m.size_or_reg == 8
-                        && m.value >= 0x10000
+                    if m.kind == ExtKind::MemWrite as u8 && m.size_or_reg == 8 && m.value >= 0x10000
                     {
                         let v = mem_write_vals.entry(m.addr).or_default();
                         if v.len() < 128 {

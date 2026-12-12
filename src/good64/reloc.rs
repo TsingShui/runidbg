@@ -331,10 +331,12 @@ pub fn relocate_instructions_with_spans(
             let reloc_end = cur_off + reloc.len() as u64;
             let orig_off = u16::try_from(i * 4)
                 .map_err(|_| anyhow::anyhow!("待重定位指令块过大: orig_off={} 超出 u16", i * 4))?;
-            let reloc_start = u16::try_from(cur_off)
-                .map_err(|_| anyhow::anyhow!("重定位后指令块过大: reloc_start={cur_off} 超出 u16"))?;
-            let reloc_end_u16 = u16::try_from(reloc_end)
-                .map_err(|_| anyhow::anyhow!("重定位后指令块过大: reloc_end={reloc_end} 超出 u16"))?;
+            let reloc_start = u16::try_from(cur_off).map_err(|_| {
+                anyhow::anyhow!("重定位后指令块过大: reloc_start={cur_off} 超出 u16")
+            })?;
+            let reloc_end_u16 = u16::try_from(reloc_end).map_err(|_| {
+                anyhow::anyhow!("重定位后指令块过大: reloc_end={reloc_end} 超出 u16")
+            })?;
             spans.push(RelocatedSpan {
                 orig_off,
                 orig_word: w,

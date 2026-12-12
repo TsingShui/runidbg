@@ -344,10 +344,7 @@ pub(super) fn register_trace_tape_tt<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Array<'js>> {
                     let mut h = host.try_borrow_mut().map_err(|_| {
-                        throw_err(
-                            &ctx,
-                            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用",
-                        )
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
                     })?;
                     let entry = h
                         .emus
@@ -377,10 +374,7 @@ pub(super) fn register_trace_tape_tt<'js>(
                 move |ctx: Ctx<'js>, emu_id: usize, tid_f: f64| -> rquickjs::Result<Object<'js>> {
                     let tid = require_nonneg_int(&ctx, tid_f, "tid")?;
                     let mut h = host.try_borrow_mut().map_err(|_| {
-                        throw_err(
-                            &ctx,
-                            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用",
-                        )
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
                     })?;
                     let reader = {
                         let entry = h
@@ -685,10 +679,9 @@ pub(super) fn register_trace_tape_tt<'js>(
                     let mut mods = entry.modules.borrow_mut();
                     for slot in mods.iter_mut() {
                         if let Some(existing) = slot.as_ref() {
-                            if let Some(fresh) = synced
-                                .iter()
-                                .find(|m| m.name == existing.name && m.base_addr == existing.base_addr)
-                            {
+                            if let Some(fresh) = synced.iter().find(|m| {
+                                m.name == existing.name && m.base_addr == existing.base_addr
+                            }) {
                                 *slot = Some(fresh.clone());
                             } else {
                                 *slot = None;
@@ -813,9 +806,9 @@ pub(super) fn register_trace_tape_tt<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<bool> {
-                    let h = host.try_borrow().map_err(|_| {
-                        throw_err(&ctx, "当前处于重入回调上下文，不可查询录制状态")
-                    })?;
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "当前处于重入回调上下文，不可查询录制状态"))?;
                     let entry = h
                         .emus
                         .get(emu_id)
@@ -832,7 +825,10 @@ pub(super) fn register_trace_tape_tt<'js>(
             "emuRecordStop",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, path: String| -> rquickjs::Result<Object<'js>> {
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      path: String|
+                      -> rquickjs::Result<Object<'js>> {
                     let mut h = host.try_borrow_mut().map_err(|_| {
                         throw_err(&ctx, "当前处于重入回调上下文，不可停止时间旅行录制")
                     })?;
@@ -857,8 +853,7 @@ pub(super) fn register_trace_tape_tt<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Object<'js>> {
-                    let player =
-                        TimeTravelPlayer::open(&path).map_err(|e| throw_err(&ctx, e))?;
+                    let player = TimeTravelPlayer::open(&path).map_err(|e| throw_err(&ctx, e))?;
                     let start_insn = player.start_insn();
                     let total_insns = player.total_insns();
                     let keyframes = player.tape().len();
@@ -906,7 +901,9 @@ pub(super) fn register_trace_tape_tt<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, tt_id: usize| -> rquickjs::Result<bool> {
-                    let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "不可重入"))?;
                     if let Some(slot) = h.time_travels.get_mut(tt_id) {
                         Ok(slot.take().is_some())
                     } else {
@@ -955,7 +952,9 @@ pub(super) fn register_trace_tape_tt<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, tt_id: usize, insn: f64| -> rquickjs::Result<Object<'js>> {
                     let target = require_nonneg_int(&ctx, insn, "target insn")?;
-                    let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "不可重入"))?;
                     let p = get_tt_mut(&ctx, &mut h, tt_id)?;
                     let stop = p.seek_insn(target).map_err(|e| throw_err(&ctx, e))?;
                     tt_stop_to_js(&ctx, p, &stop)
@@ -970,8 +969,13 @@ pub(super) fn register_trace_tape_tt<'js>(
             "ttSeekBookmark",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, tt_id: usize, label: String| -> rquickjs::Result<Object<'js>> {
-                    let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                move |ctx: Ctx<'js>,
+                      tt_id: usize,
+                      label: String|
+                      -> rquickjs::Result<Object<'js>> {
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "不可重入"))?;
                     let p = get_tt_mut(&ctx, &mut h, tt_id)?;
                     let stop = p.seek_bookmark(&label).map_err(|e| throw_err(&ctx, e))?;
                     tt_stop_to_js(&ctx, p, &stop)
@@ -990,7 +994,9 @@ pub(super) fn register_trace_tape_tt<'js>(
                     if !delta.is_finite() || delta.fract() != 0.0 {
                         return Err(throw_err(&ctx, "delta 必须为有限整数"));
                     }
-                    let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "不可重入"))?;
                     let p = get_tt_mut(&ctx, &mut h, tt_id)?;
                     let stop = if delta == 0.0 {
                         p.seek_insn(p.current_insn())
@@ -1025,7 +1031,9 @@ pub(super) fn register_trace_tape_tt<'js>(
                         return Err(throw_err(&ctx, "len 必须为正整数 (>= 1)"));
                     }
                     let wk = parse_watch_kind(&ctx, &kind)?;
-                    let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "不可重入"))?;
                     let p = get_tt_mut(&ctx, &mut h, tt_id)?;
                     let res = if backward {
                         p.find_prev_mem_access(addr, len_u64, wk)
@@ -1097,7 +1105,9 @@ pub(super) fn register_trace_tape_tt<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, tt_id: usize| -> rquickjs::Result<Object<'js>> {
-                    let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "不可重入"))?;
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "不可重入"))?;
                     let p = get_tt_mut(&ctx, &mut h, tt_id)?;
                     let verified = p.verify_determinism().map_err(|e| throw_err(&ctx, e))?;
                     let out = Object::new(ctx.clone())?;

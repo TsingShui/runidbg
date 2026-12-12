@@ -93,8 +93,7 @@ pub(crate) fn encode_int_instruction(
             let crm = if ops.is_empty() {
                 0xFu32 // 默认 sy
             } else if ops.len() == 1 {
-                parse_barrier_domain(&ops[0])
-                    .ok_or_else(|| anyhow!("未知屏障域: '{}'", ops[0]))?
+                parse_barrier_domain(&ops[0]).ok_or_else(|| anyhow!("未知屏障域: '{}'", ops[0]))?
             } else {
                 bail!("{mnemonic} 最多接受 1 个屏障域参数");
             };
@@ -816,7 +815,13 @@ fn encode_add_sub(
     let rn_num = rn.require_gpr_or_sp("add/sub imm")?;
     let op_final = u32::from(actual_sub) << 30;
     Ok(vec![
-        sf | op_final | s | 0x1100_0000 | (sh << 22) | ((imm as u32) << 10) | (rn_num << 5) | rd_num,
+        sf | op_final
+            | s
+            | 0x1100_0000
+            | (sh << 22)
+            | ((imm as u32) << 10)
+            | (rn_num << 5)
+            | rd_num,
     ])
 }
 
@@ -867,11 +872,7 @@ fn encode_adc_sbc(mnemonic: &str, ops: &[String]) -> Result<Vec<u32>> {
     ])
 }
 
-fn encode_logical(
-    mnemonic: &str,
-    ops: &[String],
-    implicit_rd: Option<Reg>,
-) -> Result<Vec<u32>> {
+fn encode_logical(mnemonic: &str, ops: &[String], implicit_rd: Option<Reg>) -> Result<Vec<u32>> {
     let (rd, rn_tok, op2_tok, shift_tok) = if let Some(rd) = implicit_rd {
         if ops.len() != 2 && ops.len() != 3 {
             bail!("需要 2 或 3 个操作数");
@@ -1324,7 +1325,11 @@ fn encode_load_store(
             bail!("ldr 字面量偏移 {delta} 未 4 字节对齐");
         }
         let imm19 = check_signed_bits(delta >> 2, 19, "ldr literal")?;
-        let opc = if rt.is_64 { 0x5800_0000u32 } else { 0x1800_0000u32 };
+        let opc = if rt.is_64 {
+            0x5800_0000u32
+        } else {
+            0x1800_0000u32
+        };
         return Ok(vec![opc | (imm19 << 5) | rt_num]);
     }
 
@@ -1432,9 +1437,9 @@ fn encode_load_store(
                     }
                 }
                 Some(sh) if sh == expected_shift => 1u32,
-                Some(sh) => bail!(
-                    "{mnemonic} 寄存器偏移仅支持移位 #0 或 #{expected_shift}，收到 #{sh}"
-                ),
+                Some(sh) => {
+                    bail!("{mnemonic} 寄存器偏移仅支持移位 #0 或 #{expected_shift}，收到 #{sh}")
+                }
             };
             let rn = base.require_gpr_or_sp(mnemonic)?;
             let rm = index.require_gpr_or_zr(mnemonic)?;
@@ -1474,7 +1479,11 @@ fn encode_load_store_pair(mnemonic: &str, ops: &[String]) -> Result<Vec<u32>> {
     let addr = parse_mem_addr(&ops[2..])?;
     let (mode_bits, base, off) = match addr {
         MemAddr::Offset { base, off } => (
-            if is_np { 0x2800_0000u32 } else { 0x2900_0000u32 },
+            if is_np {
+                0x2800_0000u32
+            } else {
+                0x2900_0000u32
+            },
             base,
             off,
         ),
@@ -1593,7 +1602,11 @@ fn encode_atomic(mnemonic: &str, ops: &[String]) -> Result<Vec<u32>> {
             let rn = parse_zero_base(&ops[2])?;
             let size = if rs.is_64 { 3u32 } else { 2u32 };
             let is_swp = mnemonic.starts_with("swp");
-            let suffix = if is_swp { &mnemonic[3..] } else { &mnemonic[5..] };
+            let suffix = if is_swp {
+                &mnemonic[3..]
+            } else {
+                &mnemonic[5..]
+            };
             let a_bit = u32::from(suffix == "a" || suffix == "al") << 23;
             let r_bit = u32::from(suffix == "l" || suffix == "al") << 22;
             let base = if is_swp {

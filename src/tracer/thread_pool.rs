@@ -47,7 +47,9 @@ impl ThreadTraceMode {
     pub fn dir(&self) -> Option<&Path> {
         match self {
             Self::InMemory { .. } => None,
-            Self::Directory { dir } | Self::DirectoryWithCapacity { dir, .. } => Some(dir.as_path()),
+            Self::Directory { dir } | Self::DirectoryWithCapacity { dir, .. } => {
+                Some(dir.as_path())
+            }
         }
     }
 
@@ -573,7 +575,10 @@ mod tests {
 
         pool.invalidate_all_insn_range(0x4000, 4);
         let (slab_len, reset_pending, pending_cnt) = active.test_cache_slab_state();
-        assert_eq!(slab_len, 2, "slab must stay intact while pending_fast_block is active");
+        assert_eq!(
+            slab_len, 2,
+            "slab must stay intact while pending_fast_block is active"
+        );
         assert!(reset_pending, "slab_reset_pending must be set");
         assert_eq!(pending_cnt, 1);
 
@@ -611,11 +616,9 @@ mod tests {
         )
         .unwrap();
         pool.switch_active_tracer(&mut active, 20).unwrap();
-        assert!(
-            active
-                .code_cache_handle()
-                .ptr_eq(pool.get_inactive(10).unwrap().code_cache_handle())
-        );
+        assert!(active
+            .code_cache_handle()
+            .ptr_eq(pool.get_inactive(10).unwrap().code_cache_handle()));
 
         let _ = pool.finalize_all(&mut active, &[]).unwrap();
         assert!(

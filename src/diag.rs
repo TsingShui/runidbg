@@ -32,7 +32,9 @@ impl EnvDiagSnapshot {
         out.push_str("// 将以下片段粘贴到你的仿真脚本中，按需填写真实返回值：\n\n");
 
         if !self.missing_properties.is_empty() {
-            out.push_str("// 1. 缺失的系统属性 (android.os.SystemProperties / __system_property_get)\n");
+            out.push_str(
+                "// 1. 缺失的系统属性 (android.os.SystemProperties / __system_property_get)\n",
+            );
             for (key, count) in &self.missing_properties {
                 out.push_str(&format!(
                     "emu.vfs.setProperty({key:?}, \"\"); // 命中 {count} 次\n"
@@ -204,10 +206,7 @@ impl EnvDiag {
     }
 
     pub fn snapshot(&self) -> EnvDiagSnapshot {
-        self.data
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.data.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn generate_patch_js(&self) -> String {

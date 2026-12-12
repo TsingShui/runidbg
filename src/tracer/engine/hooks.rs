@@ -85,9 +85,7 @@ where
 
 /// 将精确追踪闭区间列表的起点向下对齐至 4KiB 页边界并合并，确保 `UC_HOOK_BLOCK`
 /// （仅检查 `tb->pc`）绝不会漏掉从页首顺序落入非页对齐 `allow_range` 的基本块。
-pub(crate) fn widen_ranges_to_page_start_for_block_hook(
-    ranges: &[(u64, u64)],
-) -> Vec<(u64, u64)> {
+pub(crate) fn widen_ranges_to_page_start_for_block_hook(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     const PAGE_MASK: u64 = !0xFFFu64;
     if ranges.is_empty() {
         return vec![(0, u64::MAX)];

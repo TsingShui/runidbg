@@ -289,7 +289,10 @@ pub(super) fn register_emu_core<'js>(
             "modExports",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'_>, emu_id: usize, mod_id: usize| -> rquickjs::Result<Vec<String>> {
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      mod_id: usize|
+                      -> rquickjs::Result<Vec<String>> {
                     let handles = get_emu_handles(&ctx, &handles_table, emu_id)?;
                     let mods = handles.modules.borrow();
                     let module = mods
@@ -567,10 +570,7 @@ pub(super) fn register_emu_core<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize, timeout_ms: f64| -> rquickjs::Result<f64> {
                     let mut h = host.try_borrow_mut().map_err(|_| {
-                        throw_err(
-                            &ctx,
-                            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用",
-                        )
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
                     })?;
                     let entry = h
                         .emus
@@ -794,7 +794,10 @@ pub(super) fn register_emu_core<'js>(
         "fsWriteBytes",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, path: String, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
+            move |ctx: Ctx<'js>,
+                  path: String,
+                  bytes: TypedArray<'js, u8>|
+                  -> rquickjs::Result<()> {
                 let slice = bytes.as_bytes().unwrap_or(&[]);
                 fs::write(&path, slice)
                     .map_err(|e| throw_err(&ctx, format!("写入文件失败 {path}: {e}")))
@@ -855,10 +858,7 @@ pub(super) fn register_emu_core<'js>(
                     }
 
                     let src = fs::read_to_string(&canonical).map_err(|e| {
-                        throw_err(
-                            &ctx,
-                            format!("读取模块失败 {}: {e}", canonical.display()),
-                        )
+                        throw_err(&ctx, format!("读取模块失败 {}: {e}", canonical.display()))
                     })?;
                     let mod_dir = canonical
                         .parent()

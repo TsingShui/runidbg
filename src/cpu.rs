@@ -156,14 +156,7 @@ impl CpuContext {
         tls_base: u64,
         tid: u32,
     ) -> EmuResult<u64> {
-        mem.map_labeled(
-            uc,
-            tls_base,
-            TLS_SIZE,
-            Prot::READ | Prot::WRITE,
-            "[tls]",
-            0,
-        )?;
+        mem.map_labeled(uc, tls_base, TLS_SIZE, Prot::READ | Prot::WRITE, "[tls]", 0)?;
 
         let pthread_struct_addr = tls_base + 0x1000;
         let errno_addr = tls_base + 0x2000;

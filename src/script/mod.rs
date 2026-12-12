@@ -185,9 +185,7 @@ impl JsSession {
                 .globals()
                 .get("__asyncSlot")
                 .map_err(|e| format_js_error(&ctx, e))?;
-            let state: String = slot
-                .get("state")
-                .map_err(|e| format_js_error(&ctx, e))?;
+            let state: String = slot.get("state").map_err(|e| format_js_error(&ctx, e))?;
             match state.as_str() {
                 "ok" => slot.get("json").map_err(|e| format_js_error(&ctx, e)),
                 "err" => {
@@ -244,11 +242,7 @@ impl JsRunner {
     }
 
     /// 在指定基准目录下执行 JavaScript 源码（用于 `require()` 相对路径解析）
-    pub fn run_source_with_base(
-        source: &str,
-        cli_args: &[String],
-        base_dir: &Path,
-    ) -> Result<()> {
+    pub fn run_source_with_base(source: &str, cli_args: &[String], base_dir: &Path) -> Result<()> {
         let session = JsSession::new(cli_args, base_dir, false)?;
         session.eval_source(source)
     }
@@ -272,12 +266,8 @@ impl JsRunner {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        let session = JsSession::new_with_freeze_layout(
-            cli_args,
-            &base_dir,
-            false,
-            default_freeze_layout,
-        )?;
+        let session =
+            JsSession::new_with_freeze_layout(cli_args, &base_dir, false, default_freeze_layout)?;
         session.eval_source(&src)
     }
 }
@@ -302,8 +292,7 @@ fn format_js_error(ctx: &Ctx<'_>, err: JsError) -> anyhow::Error {
 pub fn write_type_definitions(dir: impl AsRef<Path>) -> Result<PathBuf> {
     let dir = dir.as_ref();
     if !dir.exists() {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("创建目标目录失败: {}", dir.display()))?;
+        fs::create_dir_all(dir).with_context(|| format!("创建目标目录失败: {}", dir.display()))?;
     }
     let out = dir.join("runidbg.d.ts");
     fs::write(&out, RUNIDBG_DTS).with_context(|| format!("写入 {} 失败", out.display()))?;
