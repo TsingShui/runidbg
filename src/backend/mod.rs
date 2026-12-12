@@ -253,6 +253,16 @@ pub enum CpuContextBlob {
     Generic(Box<GenericCpuContext>),
 }
 
+fn gpr_from_index(idx: u8) -> EmuResult<RegisterARM64> {
+    match idx {
+        0..=30 => Ok(GPR_REGS[idx as usize]),
+        31 => Ok(RegisterARM64::SP),
+        _ => Err(EmuError::Backend(format!(
+            "invalid ARM64 general-purpose register index: {idx}"
+        ))),
+    }
+}
+
 /// 底层 ARM64 CPU 执行后端统一抽象 Trait
 pub trait CpuBackend {
     fn kind(&self) -> BackendKind;
@@ -264,6 +274,14 @@ pub trait CpuBackend {
 
     fn reg_read(&self, reg: RegisterARM64) -> EmuResult<u64>;
     fn reg_write(&mut self, reg: RegisterARM64, val: u64) -> EmuResult<()>;
+
+    fn reg_read_gpr(&self, idx: u8) -> EmuResult<u64> {
+        self.reg_read(gpr_from_index(idx)?)
+    }
+
+    fn reg_write_gpr(&mut self, idx: u8, val: u64) -> EmuResult<()> {
+        self.reg_write(gpr_from_index(idx)?, val)
+    }
 
     fn reg_read_q(&self, idx: u8) -> EmuResult<u128>;
     fn reg_write_q(&mut self, idx: u8, val: u128) -> EmuResult<()>;
@@ -281,7 +299,13 @@ pub trait CpuBackend {
     fn mem_unmap(&mut self, addr: u64, size: u64) -> EmuResult<()>;
     fn mem_protect(&mut self, addr: u64, size: u64, prot: Prot) -> EmuResult<()>;
     fn flush_cache(&mut self, begin: u64, end: u64) -> EmuResult<()>;
-    fn run_simple(&mut self, begin: u64, until: u64, timeout_us: u64, count: usize) -> EmuResult<()>;
+    fn run_simple(
+        &mut self,
+        begin: u64,
+        until: u64,
+        timeout_us: u64,
+        count: usize,
+    ) -> EmuResult<()>;
     fn stop(&mut self) -> EmuResult<()>;
 
     fn is_stop_requested(&self) -> bool {
@@ -460,7 +484,13 @@ impl<B: CpuBackend + ?Sized> CpuBackend for &mut B {
     fn flush_cache(&mut self, begin: u64, end: u64) -> EmuResult<()> {
         (**self).flush_cache(begin, end)
     }
-    fn run_simple(&mut self, begin: u64, until: u64, timeout_us: u64, count: usize) -> EmuResult<()> {
+    fn run_simple(
+        &mut self,
+        begin: u64,
+        until: u64,
+        timeout_us: u64,
+        count: usize,
+    ) -> EmuResult<()> {
         (**self).run_simple(begin, until, timeout_us, count)
     }
     fn stop(&mut self) -> EmuResult<()> {
@@ -535,7 +565,13 @@ impl<C: CpuBackend, D> CpuBackend for ExternalBackend<C, D> {
     fn flush_cache(&mut self, begin: u64, end: u64) -> EmuResult<()> {
         self.cpu.flush_cache(begin, end)
     }
-    fn run_simple(&mut self, begin: u64, until: u64, timeout_us: u64, count: usize) -> EmuResult<()> {
+    fn run_simple(
+        &mut self,
+        begin: u64,
+        until: u64,
+        timeout_us: u64,
+        count: usize,
+    ) -> EmuResult<()> {
         self.cpu.run_simple(begin, until, timeout_us, count)
     }
     fn stop(&mut self) -> EmuResult<()> {
@@ -651,15 +687,21 @@ impl<D: 'static> CpuEngine<D> {
             )),
             #[cfg(feature = "dynarmic")]
             CpuEngine::Dynarmic(ext) => {
-                Ok(ext.cpu.run_until_trap(start_pc, timeout_us, max_instructions))
+                Ok(ext
+                    .cpu
+                    .run_until_trap(start_pc, timeout_us, max_instructions))
             }
             #[cfg(all(feature = "kvm", target_os = "linux"))]
             CpuEngine::Kvm(ext) => {
-                Ok(ext.cpu.run_until_trap(start_pc, timeout_us, max_instructions))
+                Ok(ext
+                    .cpu
+                    .run_until_trap(start_pc, timeout_us, max_instructions))
             }
             #[cfg(all(feature = "hypervisor", target_os = "macos"))]
             CpuEngine::Hypervisor(ext) => {
-                Ok(ext.cpu.run_until_trap(start_pc, timeout_us, max_instructions))
+                Ok(ext
+                    .cpu
+                    .run_until_trap(start_pc, timeout_us, max_instructions))
             }
         }
     }
@@ -699,7 +741,13 @@ impl<D: 'static> CpuBackend for CpuEngine<D> {
     fn flush_cache(&mut self, begin: u64, end: u64) -> EmuResult<()> {
         dispatch_engine_mut!(self, cpu => CpuBackend::flush_cache(cpu, begin, end))
     }
-    fn run_simple(&mut self, begin: u64, until: u64, timeout_us: u64, count: usize) -> EmuResult<()> {
+    fn run_simple(
+        &mut self,
+        begin: u64,
+        until: u64,
+        timeout_us: u64,
+        count: usize,
+    ) -> EmuResult<()> {
         dispatch_engine_mut!(self, cpu => CpuBackend::run_simple(cpu, begin, until, timeout_us, count))
     }
     fn stop(&mut self) -> EmuResult<()> {

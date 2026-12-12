@@ -900,6 +900,15 @@ pub trait JniHandler {
         None
     }
 
+    fn is_assignable_from(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _sub: &str,
+        _sup: &str,
+    ) -> Option<bool> {
+        None
+    }
+
     fn get_superclass(
         &mut self,
         _ctx: &mut JniContext<'_>,

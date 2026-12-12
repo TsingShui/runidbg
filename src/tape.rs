@@ -1388,6 +1388,7 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         encode_dex_class(&mut w, cls)?;
     }
     w.bool(c.jni.strict_find_class);
+    w.bool(c.jni.defer_fields_to_handler);
     w.u64(c.jni.pending_exception.0);
     w.len_u32(c.jni.utf_buffers.len())?;
     for &(addr, r) in &c.jni.utf_buffers {
@@ -1985,6 +1986,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         dex_classes.push(decode_dex_class(r)?);
     }
     let strict_find_class = r.bool()?;
+    let defer_fields_to_handler = r.bool()?;
     let pending_exception = JObjectRef(r.u64()?);
     let (utf_len, utf_cap) = r.read_count(16)?;
     let mut utf_buffers = Vec::with_capacity(utf_cap);
@@ -2009,6 +2011,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         dex_count,
         dex_classes,
         strict_find_class,
+        defer_fields_to_handler,
         pending_exception,
         utf_buffers,
         array_buffers,

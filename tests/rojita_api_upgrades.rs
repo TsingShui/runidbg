@@ -619,3 +619,295 @@ fn test_call_address_ext_fp_stack_and_reentrant() {
     assert_eq!(x0, 1 + 2 + 3 + 4 + 5);
     assert!(insns >= 8);
 }
+
+#[derive(Default)]
+struct DeferFieldHandler {
+    log: Rc<RefCell<Vec<String>>>,
+}
+
+impl JniHandler for DeferFieldHandler {
+    fn get_object_field(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _obj: JObjectRef,
+        field: &FieldDesc,
+    ) -> JObjectRef {
+        self.log
+            .borrow_mut()
+            .push(format!("get_obj:{}", field.name));
+        JObjectRef::NULL
+    }
+
+    fn get_int_field(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _obj: JObjectRef,
+        field: &FieldDesc,
+    ) -> i32 {
+        self.log
+            .borrow_mut()
+            .push(format!("get_int:{}", field.name));
+        123
+    }
+
+    fn set_int_field(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _obj: JObjectRef,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.log
+            .borrow_mut()
+            .push(format!("set_int:{}={value}", field.name));
+    }
+
+    fn get_static_object_field(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+    ) -> JObjectRef {
+        self.log
+            .borrow_mut()
+            .push(format!("get_sobj:{class_name}.{}", field.name));
+        JObjectRef::NULL
+    }
+
+    fn get_static_int_field(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+    ) -> i32 {
+        self.log
+            .borrow_mut()
+            .push(format!("get_sint:{class_name}.{}", field.name));
+        456
+    }
+
+    fn set_static_int_field(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: i32,
+    ) {
+        self.log
+            .borrow_mut()
+            .push(format!("set_sint:{class_name}.{}={value}", field.name));
+    }
+
+    fn is_assignable_from(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        sub: &str,
+        sup: &str,
+    ) -> Option<bool> {
+        if sub == "com/app/Sub" && sup == "com/app/Base" {
+            Some(true)
+        } else if sub == "com/app/Base" && sup == "com/app/Sub" {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn test_debug_hook_linker_heap_and_defer_fields() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut emu = AndroidEmulator::builder()
+        .jni_handler(Box::new(DeferFieldHandler { log: log.clone() }))
+        .build()
+        .unwrap();
+
+    emu.cpu_mut().reg_write_gpr(5, 0x1234_5678).unwrap();
+    assert_eq!(emu.cpu().reg_read_gpr(5).unwrap(), 0x1234_5678);
+    let saved_sp = emu.cpu().reg_read_gpr(31).unwrap();
+    emu.cpu_mut().reg_write_gpr(31, saved_sp - 16).unwrap();
+    assert_eq!(emu.cpu().reg_read_gpr(31).unwrap(), saved_sp - 16);
+    emu.cpu_mut().reg_write_gpr(31, saved_sp).unwrap();
+    assert!(emu.cpu().reg_read_gpr(32).is_err());
+    assert!(emu.cpu_mut().reg_write_gpr(32, 0).is_err());
+
+    let ptr = emu.alloc_heap(128).unwrap();
+    assert_ne!(ptr, 0);
+    emu.cpu_mut().mem_write(ptr, b"heap_ok\0").unwrap();
+    assert_eq!(read_guest_cstr(emu.cpu(), ptr, 16), "heap_ok");
+    assert!(emu.free_heap(ptr));
+    assert!(!emu.free_heap(0xDEAD_BEEF));
+
+    emu.add_search_path(std::env::temp_dir());
+    emu.add_memory_library("libmemdummy.so", vec![0x7f, b'E', b'L', b'F']);
+
+    let code_base = 0x4600_0000u64;
+    emu.uc_mut()
+        .mem_map(code_base, PAGE_SIZE, Prot::READ | Prot::EXEC)
+        .unwrap();
+    let insns: [u32; 4] = [0x9100_0400, 0x9100_0800, 0x9100_0C00, 0xD65F_03C0];
+    let mut code = Vec::new();
+    for insn in insns {
+        code.extend_from_slice(&insn.to_le_bytes());
+    }
+    emu.cpu_mut().mem_write(code_base, &code).unwrap();
+
+    let (fast_x0, _) = emu
+        .call_address_ext_debug(code_base, &[10], &[], &[], 0, &[], |_, _, _| {})
+        .unwrap();
+    assert_eq!(fast_x0, 16);
+
+    let hits = Rc::new(RefCell::new(Vec::new()));
+    let hits_c = hits.clone();
+    let (dbg_x0, dbg_insns) = emu
+        .call_address_ext_debug(
+            code_base,
+            &[10],
+            &[],
+            &[],
+            3,
+            &[(1, code_base + 4), (3, code_base + 12)],
+            move |n, pc, uc| {
+                let cur = uc.reg_read_gpr(0).unwrap();
+                hits_c.borrow_mut().push((n, pc, cur));
+                if n == 1 {
+                    uc.reg_write_gpr(0, cur + 100).unwrap();
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(dbg_x0, 10 + 1 + 100 + 2 + 3);
+    assert!(dbg_insns >= 4);
+    assert_eq!(
+        *hits.borrow(),
+        vec![(1, code_base + 4, 11), (3, code_base + 12, 116)]
+    );
+
+    assert!(!emu.jni().defer_fields_to_handler);
+
+    let mut fields = std::collections::HashMap::new();
+    fields.insert("x".to_string(), JValue::Int(999));
+    fields.insert("tag".to_string(), JValue::Object(JObjectRef(0x77)));
+    let obj = emu.jni_mut().objects.add_local(JObject::Custom {
+        class_name: "com/app/Model".into(),
+        fields,
+    });
+    let model_cls = emu.jni_mut().objects.find_or_create_class("com/app/Model");
+
+    let env_ptr = emu.jni().jni_env_ptr();
+    let get_fid = jni_slot_addr(&emu, 94);
+    let get_obj_f = jni_slot_addr(&emu, 95);
+    let get_int_f = jni_slot_addr(&emu, 100);
+    let set_int_f = jni_slot_addr(&emu, 109);
+    let get_sfid = jni_slot_addr(&emu, 144);
+    let get_sobj_f = jni_slot_addr(&emu, 145);
+    let get_sint_f = jni_slot_addr(&emu, 150);
+    let set_sint_f = jni_slot_addr(&emu, 159);
+    let is_assign = jni_slot_addr(&emu, 11);
+
+    let x_name = write_cstr(&mut emu, "x");
+    let i_sig = write_cstr(&mut emu, "I");
+    let fid_x = emu
+        .call_address(get_fid, &[env_ptr, model_cls.0, x_name, i_sig])
+        .unwrap();
+    let tag_name = write_cstr(&mut emu, "tag");
+    let str_sig = write_cstr(&mut emu, "Ljava/lang/String;");
+    let fid_tag = emu
+        .call_address(get_fid, &[env_ptr, model_cls.0, tag_name, str_sig])
+        .unwrap();
+    let s_name = write_cstr(&mut emu, "S");
+    let sfid_s = emu
+        .call_address(get_sfid, &[env_ptr, model_cls.0, s_name, i_sig])
+        .unwrap();
+    let stag_name = write_cstr(&mut emu, "STAG");
+    let sfid_stag = emu
+        .call_address(get_sfid, &[env_ptr, model_cls.0, stag_name, str_sig])
+        .unwrap();
+
+    emu.call_address(set_sint_f, &[env_ptr, model_cls.0, sfid_s, 888])
+        .unwrap();
+    assert_eq!(
+        emu.call_address(get_sint_f, &[env_ptr, model_cls.0, sfid_s])
+            .unwrap(),
+        888
+    );
+    log.borrow_mut().clear();
+
+    emu.jni_mut().defer_fields_to_handler = true;
+
+    assert_eq!(
+        emu.call_address(get_int_f, &[env_ptr, obj.0, fid_x])
+            .unwrap(),
+        123
+    );
+    assert_eq!(
+        emu.call_address(get_obj_f, &[env_ptr, obj.0, fid_tag])
+            .unwrap(),
+        0
+    );
+    emu.call_address(set_int_f, &[env_ptr, obj.0, fid_x, 321])
+        .unwrap();
+
+    assert_eq!(
+        emu.call_address(get_sint_f, &[env_ptr, model_cls.0, sfid_s])
+            .unwrap(),
+        456
+    );
+    assert_eq!(
+        emu.call_address(get_sobj_f, &[env_ptr, model_cls.0, sfid_stag])
+            .unwrap(),
+        0
+    );
+    emu.call_address(set_sint_f, &[env_ptr, model_cls.0, sfid_s, 654])
+        .unwrap();
+
+    if let Some(JObject::Custom { fields, .. }) = emu.jni().objects.get(obj) {
+        assert_eq!(fields.get("x").and_then(JValue::as_int), Some(999));
+    } else {
+        panic!("expected Custom object");
+    }
+
+    emu.jni_mut().defer_fields_to_handler = false;
+    assert_eq!(
+        emu.call_address(get_sint_f, &[env_ptr, model_cls.0, sfid_s])
+            .unwrap(),
+        888
+    );
+    emu.jni_mut().defer_fields_to_handler = true;
+
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "get_int:x",
+            "get_obj:tag",
+            "set_int:x=321",
+            "get_sint:com/app/Model.S",
+            "get_sobj:com/app/Model.STAG",
+            "set_sint:com/app/Model.S=654",
+        ]
+    );
+
+    let sub_cls = emu.jni_mut().objects.find_or_create_class("com/app/Sub");
+    let base_cls = emu.jni_mut().objects.find_or_create_class("com/app/Base");
+    let other_cls = emu.jni_mut().objects.find_or_create_class("com/app/Other");
+    assert_eq!(
+        emu.call_address(is_assign, &[env_ptr, sub_cls.0, base_cls.0])
+            .unwrap(),
+        JNI_TRUE as u64
+    );
+    assert_eq!(
+        emu.call_address(is_assign, &[env_ptr, base_cls.0, sub_cls.0])
+            .unwrap(),
+        JNI_FALSE as u64
+    );
+    assert_eq!(
+        emu.call_address(is_assign, &[env_ptr, sub_cls.0, other_cls.0])
+            .unwrap(),
+        JNI_FALSE as u64
+    );
+
+    let tape = emu.capture_tape("defer_true").unwrap();
+    emu.jni_mut().defer_fields_to_handler = false;
+    emu.seek_tape(&tape, &TapeSelector::Latest).unwrap();
+    assert!(emu.jni().defer_fields_to_handler);
+}

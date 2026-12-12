@@ -103,6 +103,12 @@ impl EmuState {
     }
 }
 
+struct ExtDebugHook {
+    trace_limit: u32,
+    breakpoints: Vec<(u64, u64)>,
+    on_pause: Box<dyn FnMut(u64, u64, &mut dyn CpuBackend)>,
+}
+
 enum SchedStepResult {
     RetMagic,
     Yield(ThreadYieldRequest),
@@ -1692,18 +1698,44 @@ impl AndroidEmulator {
     fn install_ext_insn_counter(
         &mut self,
         count_insns: bool,
+        debug: Option<ExtDebugHook>,
     ) -> EmuResult<Option<(UcHookId, std::rc::Rc<std::cell::Cell<u64>>)>> {
-        if !count_insns {
+        if !count_insns && debug.is_none() {
             return Ok(None);
         }
         let Some(uc) = self.engine.as_unicorn_mut() else {
+            if debug.as_ref().is_some_and(|d| !d.breakpoints.is_empty()) {
+                return Err(EmuError::Backend(
+                    "call_address_ext_debug breakpoints require Unicorn backend".to_string(),
+                ));
+            }
             return Ok(None);
         };
         let count = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let c = count.clone();
-        let hook = uc.add_code_hook(1, 0, move |_, _, _| {
-            c.set(c.get() + 1);
-        })?;
+        let hook = if let Some(dbg) = debug {
+            let switch = uc.get_data().tracer.switch_handle();
+            let mut stops = dbg.breakpoints.into_iter();
+            let mut next_bp = stops.next();
+            let trace_limit = dbg.trace_limit;
+            let mut on_pause = dbg.on_pause;
+            uc.add_code_hook(1, 0, move |uc, pc, _| {
+                let n = c.get();
+                if next_bp == Some((n, pc)) {
+                    next_bp = stops.next();
+                    on_pause(n, pc, uc);
+                }
+                let next_n = n + 1;
+                c.set(next_n);
+                if trace_limit != 0 && next_n == u64::from(trace_limit) {
+                    switch.set_active(false);
+                }
+            })?
+        } else {
+            uc.add_code_hook(1, 0, move |_, _, _| {
+                c.set(c.get() + 1);
+            })?
+        };
         Ok(Some((hook, count)))
     }
 
@@ -1728,6 +1760,7 @@ impl AndroidEmulator {
         fp: &[u64],
         stack: &[u8],
         count_insns: bool,
+        debug: Option<ExtDebugHook>,
     ) -> EmuResult<(u64, u64)> {
         self.flush_pending_fast_block();
         let outer_ctx = capture_generic_context(&self.engine)?;
@@ -1765,7 +1798,7 @@ impl AndroidEmulator {
                 self.cpu.stack_top
             };
             self.prepare_call_ext_at(nested_sp, gp, fp, stack)?;
-            let counter = self.install_ext_insn_counter(count_insns)?;
+            let counter = self.install_ext_insn_counter(count_insns, debug)?;
             let step_res = self.run_scheduled_step(pc, self.exec_timeout_us, self.max_instructions);
             insn_count = self.finish_ext_insn_counter(counter);
             match step_res? {
@@ -1809,7 +1842,7 @@ impl AndroidEmulator {
 
     /// 调用任意指定地址的函数（重置 `LR = RET_MAGIC_ADDR`），支持全后端协作式多线程调度，返回 `X0`
     pub fn call_address(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
-        self.call_address_inner(pc, args, &[], &[], false)
+        self.call_address_inner(pc, args, &[], &[], false, None)
             .map(|(x0, _)| x0)
     }
 
@@ -1821,7 +1854,29 @@ impl AndroidEmulator {
         fp: &[u64],
         stack: &[u8],
     ) -> EmuResult<(u64, u64)> {
-        self.call_address_inner(pc, gp, fp, stack, true)
+        self.call_address_inner(pc, gp, fp, stack, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_address_ext_debug(
+        &mut self,
+        pc: u64,
+        gp: &[u64],
+        fp: &[u64],
+        stack: &[u8],
+        trace_limit: u32,
+        breakpoints: &[(u64, u64)],
+        on_pause: impl FnMut(u64, u64, &mut dyn CpuBackend) + 'static,
+    ) -> EmuResult<(u64, u64)> {
+        if trace_limit == 0 && breakpoints.is_empty() {
+            return self.call_address_ext(pc, gp, fp, stack);
+        }
+        let debug = ExtDebugHook {
+            trace_limit,
+            breakpoints: breakpoints.to_vec(),
+            on_pause: Box::new(on_pause),
+        };
+        self.call_address_inner(pc, gp, fp, stack, true, Some(debug))
     }
 
     fn call_address_inner(
@@ -1831,9 +1886,10 @@ impl AndroidEmulator {
         fp: &[u64],
         stack: &[u8],
         count_insns: bool,
+        debug: Option<ExtDebugHook>,
     ) -> EmuResult<(u64, u64)> {
         if self.engine.get_data().trampolines.threads.in_scheduler_loop {
-            return self.call_address_reentrant(pc, gp, fp, stack, count_insns);
+            return self.call_address_reentrant(pc, gp, fp, stack, count_insns, debug);
         }
         {
             let d = self.engine.get_data_mut();
@@ -1887,7 +1943,7 @@ impl AndroidEmulator {
         let mut active_tid = MAIN_THREAD_TID;
         let mut cur_pc = pc;
         let mut switches = 0usize;
-        let counter = self.install_ext_insn_counter(count_insns)?;
+        let counter = self.install_ext_insn_counter(count_insns, debug)?;
 
         let call_res = (|| -> EmuResult<u64> {
             loop {
@@ -2004,6 +2060,22 @@ impl AndroidEmulator {
         observer: Option<crate::os::vfs::BufferTransferObserver>,
     ) {
         self.vfs_mut().set_buffer_observer(observer);
+    }
+
+    pub fn add_search_path(&mut self, dir: impl AsRef<Path>) {
+        self.linker.add_search_path(dir);
+    }
+
+    pub fn add_memory_library(&mut self, name: impl Into<String>, bytes: Vec<u8>) {
+        self.linker.add_memory_library(name, bytes);
+    }
+
+    pub fn alloc_heap(&mut self, size: u64) -> EmuResult<u64> {
+        self.engine.get_data_mut().mem.alloc_heap(size)
+    }
+
+    pub fn free_heap(&mut self, ptr: u64) -> bool {
+        self.engine.get_data_mut().mem.free_heap(ptr)
     }
 
     /// 注册一个内置 HLE 跳板符号并返回其可调用地址（适用于无 ELF 重定位的裸代码片段测试与定制 Harness）

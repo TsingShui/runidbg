@@ -1080,6 +1080,19 @@ impl JniHandler for RecordJniHandler {
             |h, c| h.is_instance_of(c, obj, class_name),
         )
     }
+    fn is_assignable_from(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        sub: &str,
+        sup: &str,
+    ) -> Option<bool> {
+        self.record_call(
+            ctx,
+            |opt| opt.map(JValue::Boolean).unwrap_or(JValue::Void),
+            None,
+            |h, c| h.is_assignable_from(c, sub, sup),
+        )
+    }
     fn get_superclass(&mut self, ctx: &mut JniContext<'_>, class_name: &str) -> Option<JObjectRef> {
         self.record_call(
             ctx,
@@ -2135,6 +2148,22 @@ impl JniHandler for ReplayJniHandler {
                 _ => None,
             },
             |f, c| f.is_instance_of(c, obj, class_name),
+        )
+    }
+    fn is_assignable_from(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        sub: &str,
+        sup: &str,
+    ) -> Option<bool> {
+        self.replay_or(
+            ctx,
+            |v| match v {
+                JValue::Void => None,
+                JValue::Boolean(b) => Some(b),
+                _ => None,
+            },
+            |f, c| f.is_assignable_from(c, sub, sup),
         )
     }
     fn get_superclass(&mut self, ctx: &mut JniContext<'_>, class_name: &str) -> Option<JObjectRef> {

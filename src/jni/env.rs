@@ -343,6 +343,7 @@ pub(crate) struct JniTapeState {
     pub dex_count: usize,
     pub dex_classes: Vec<crate::loader::dex::DexClassInfo>,
     pub strict_find_class: bool,
+    pub defer_fields_to_handler: bool,
     pub pending_exception: JObjectRef,
     pub utf_buffers: Vec<(u64, JObjectRef)>,
     pub array_buffers: Vec<(u64, JObjectRef, usize)>,
@@ -387,6 +388,8 @@ pub struct JniVm {
     pub dex_index: DexIndex,
     /// `FindClass` 严格模式：开启且已加载 DEX 时，非系统类不存在返回 `NULL` 并挂 `ClassNotFoundException`
     pub strict_find_class: bool,
+    /// 将字段读写 (`Get/Set*Field`, `Get/SetStatic*Field`) 直接透传给 `JniHandler`，跳过本地字段缓存与内置兜底
+    pub defer_fields_to_handler: bool,
     pub diag: EnvDiag,
     pub breadcrumbs: BreadcrumbRing,
     pub jni_tracer: JniTracer,
@@ -423,6 +426,7 @@ impl JniVm {
             static_fields: HashMap::new(),
             dex_index: DexIndex::new(),
             strict_find_class: false,
+            defer_fields_to_handler: false,
             diag: EnvDiag::new(),
             breadcrumbs: BreadcrumbRing::new(),
             jni_tracer: JniTracer::new(),
@@ -697,6 +701,7 @@ impl JniVm {
             dex_count,
             dex_classes,
             strict_find_class: self.strict_find_class,
+            defer_fields_to_handler: self.defer_fields_to_handler,
             pending_exception: self.pending_exception,
             utf_buffers: self.utf_buffers.iter().map(|(&a, &r)| (a, r)).collect(),
             array_buffers: self
@@ -754,6 +759,7 @@ impl JniVm {
             .collect();
         self.dex_index = DexIndex::from_raw(state.dex_count, state.dex_classes);
         self.strict_find_class = state.strict_find_class;
+        self.defer_fields_to_handler = state.defer_fields_to_handler;
         self.pending_exception = state.pending_exception;
         self.utf_buffers = state.utf_buffers.into_iter().collect();
         self.array_buffers = state
@@ -1246,19 +1252,36 @@ where
             if x1 == x2 {
                 JNI_TRUE
             } else {
-                let (vm, _, _) = get_state(uc.get_data_mut());
+                let (vm, _, vfs) = get_state(uc.get_data_mut());
                 let sub = vm.resolve_class_name(JObjectRef(x1));
                 let sup = vm.resolve_class_name(JObjectRef(x2));
                 if sup == "java/lang/Object" {
                     JNI_TRUE
-                } else if let Some(ok) = vm.dex_index.is_assignable_from(&sub, &sup) {
-                    if ok {
-                        JNI_TRUE
+                } else {
+                    let from_handler = {
+                        let mut ctx = JniContext::new(
+                            &mut vm.objects,
+                            &vm.package_name,
+                            &mut vm.pending_exception,
+                            vfs,
+                        );
+                        vm.handler.is_assignable_from(&mut ctx, &sub, &sup)
+                    };
+                    if let Some(ok) = from_handler {
+                        if ok {
+                            JNI_TRUE
+                        } else {
+                            JNI_FALSE
+                        }
+                    } else if let Some(ok) = vm.dex_index.is_assignable_from(&sub, &sup) {
+                        if ok {
+                            JNI_TRUE
+                        } else {
+                            JNI_FALSE
+                        }
                     } else {
                         JNI_FALSE
                     }
-                } else {
-                    JNI_FALSE
                 }
             }
         }
@@ -1756,10 +1779,20 @@ where
             let (vm, _, vfs) = get_state(uc.get_data_mut());
             if let Some(field) = vm.fields.get(&x2).cloned() {
                 let o = JObjectRef(x1);
-                let out = if let Some(JObject::Custom { fields, .. }) = vm.objects.get(o) {
-                    if let Some(JValue::Object(r)) = fields.get(&field.name).copied() {
-                        set_last_jni_hook_id(None);
-                        vm.objects.retain_local(r).0
+                let out = if !vm.defer_fields_to_handler {
+                    if let Some(JObject::Custom { fields, .. }) = vm.objects.get(o) {
+                        if let Some(JValue::Object(r)) = fields.get(&field.name).copied() {
+                            set_last_jni_hook_id(None);
+                            vm.objects.retain_local(r).0
+                        } else {
+                            let mut ctx = JniContext::new(
+                                &mut vm.objects,
+                                &vm.package_name,
+                                &mut vm.pending_exception,
+                                vfs,
+                            );
+                            vm.handler.get_object_field(&mut ctx, o, &field).0
+                        }
                     } else {
                         let mut ctx = JniContext::new(
                             &mut vm.objects,
@@ -1778,7 +1811,7 @@ where
                     );
                     vm.handler.get_object_field(&mut ctx, o, &field).0
                 };
-                if out == 0 {
+                if out == 0 && !vm.defer_fields_to_handler {
                     let key = format!("{}.{}({})", field.class_name, field.name, field.sig);
                     vm.diag.record_missing_jni_field(&key);
                     vm.breadcrumbs
@@ -1808,59 +1841,73 @@ where
                 0
             }
         }
-        96 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-            if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Boolean(b)) = fields.get(&f.name).copied() {
-                    return u64::from(b);
+        96 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+            if !defer {
+                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                    if let Some(JValue::Boolean(b)) = fields.get(&f.name).copied() {
+                        return u64::from(b);
+                    }
                 }
             }
             u64::from(h.get_boolean_field(ctx, o, f))
         }),
-        97 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-            if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Byte(v)) = fields.get(&f.name).copied() {
-                    return v as i64 as u64;
+        97 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+            if !defer {
+                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                    if let Some(JValue::Byte(v)) = fields.get(&f.name).copied() {
+                        return v as i64 as u64;
+                    }
                 }
             }
             h.get_byte_field(ctx, o, f) as i64 as u64
         }),
-        98 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-            if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Char(v)) = fields.get(&f.name).copied() {
-                    return u64::from(v);
+        98 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+            if !defer {
+                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                    if let Some(JValue::Char(v)) = fields.get(&f.name).copied() {
+                        return u64::from(v);
+                    }
                 }
             }
             u64::from(h.get_char_field(ctx, o, f))
         }),
-        99 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-            if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Short(v)) = fields.get(&f.name).copied() {
-                    return v as i64 as u64;
+        99 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+            if !defer {
+                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                    if let Some(JValue::Short(v)) = fields.get(&f.name).copied() {
+                        return v as i64 as u64;
+                    }
                 }
             }
             h.get_short_field(ctx, o, f) as i64 as u64
         }),
-        100 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-            if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Int(v)) = fields.get(&f.name).copied() {
-                    return v as i64 as u64;
+        100 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+            if !defer {
+                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                    if let Some(JValue::Int(v)) = fields.get(&f.name).copied() {
+                        return v as i64 as u64;
+                    }
                 }
             }
             h.get_int_field(ctx, o, f) as i64 as u64
         }),
-        101 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-            if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Long(v)) = fields.get(&f.name).copied() {
-                    return v as u64;
+        101 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+            if !defer {
+                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                    if let Some(JValue::Long(v)) = fields.get(&f.name).copied() {
+                        return v as u64;
+                    }
                 }
             }
             h.get_long_field(ctx, o, f) as u64
         }),
         102 => {
-            let bits = dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                    if let Some(JValue::Float(v)) = fields.get(&f.name).copied() {
-                        return u64::from(v.to_bits());
+            let bits = dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+                if !defer {
+                    if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                        if let Some(JValue::Float(v)) = fields.get(&f.name).copied() {
+                            return u64::from(v.to_bits());
+                        }
                     }
                 }
                 u64::from(h.get_float_field(ctx, o, f).to_bits())
@@ -1869,10 +1916,12 @@ where
             bits
         }
         103 => {
-            let bits = dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
-                if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                    if let Some(JValue::Double(v)) = fields.get(&f.name).copied() {
-                        return v.to_bits();
+            let bits = dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f, defer| {
+                if !defer {
+                    if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
+                        if let Some(JValue::Double(v)) = fields.get(&f.name).copied() {
+                            return v.to_bits();
+                        }
                     }
                 }
                 h.get_double_field(ctx, o, f).to_bits()
@@ -1903,7 +1952,9 @@ where
             let (vm, _, vfs) = get_state(uc.get_data_mut());
             if let Some(field) = vm.fields.get(&x2).cloned() {
                 let obj = JObjectRef(x1);
-                vm.set_instance_field(obj, &field.name, val);
+                if !vm.defer_fields_to_handler {
+                    vm.set_instance_field(obj, &field.name, val);
+                }
                 if vm.jni_tracer.enabled {
                     let max_len = vm.jni_tracer.max_str_len;
                     let obj_cls = vm
@@ -2011,7 +2062,16 @@ where
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
                 let mut explicit_handled = false;
-                let out = if let Some(JValue::Object(r)) =
+                let out = if vm.defer_fields_to_handler {
+                    explicit_handled = true;
+                    let mut ctx = JniContext::new(
+                        &mut vm.objects,
+                        &vm.package_name,
+                        &mut vm.pending_exception,
+                        vfs.as_deref_mut(),
+                    );
+                    vm.handler.get_static_object_field(&mut ctx, &cls, &field).0
+                } else if let Some(JValue::Object(r)) =
                     vm.get_static_field(&cls, &field.name).copied()
                 {
                     set_last_jni_hook_id(None);
@@ -2100,7 +2160,17 @@ where
             let (vm, _, mut vfs) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Boolean(b)) = vm.get_static_field(&cls, &field.name).copied() {
+                if vm.defer_fields_to_handler {
+                    let mut ctx = JniContext::new(
+                        &mut vm.objects,
+                        &vm.package_name,
+                        &mut vm.pending_exception,
+                        vfs.as_deref_mut(),
+                    );
+                    u64::from(vm.handler.get_static_boolean_field(&mut ctx, &cls, &field))
+                } else if let Some(JValue::Boolean(b)) =
+                    vm.get_static_field(&cls, &field.name).copied()
+                {
                     u64::from(b)
                 } else {
                     set_last_jni_hook_id(None);
@@ -2145,7 +2215,17 @@ where
             let (vm, _, mut vfs) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Byte(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if vm.defer_fields_to_handler {
+                    let mut ctx = JniContext::new(
+                        &mut vm.objects,
+                        &vm.package_name,
+                        &mut vm.pending_exception,
+                        vfs.as_deref_mut(),
+                    );
+                    vm.handler.get_static_byte_field(&mut ctx, &cls, &field) as i64 as u64
+                } else if let Some(JValue::Byte(v)) =
+                    vm.get_static_field(&cls, &field.name).copied()
+                {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2190,7 +2270,17 @@ where
             let (vm, _, mut vfs) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Char(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if vm.defer_fields_to_handler {
+                    let mut ctx = JniContext::new(
+                        &mut vm.objects,
+                        &vm.package_name,
+                        &mut vm.pending_exception,
+                        vfs.as_deref_mut(),
+                    );
+                    u64::from(vm.handler.get_static_char_field(&mut ctx, &cls, &field))
+                } else if let Some(JValue::Char(v)) =
+                    vm.get_static_field(&cls, &field.name).copied()
+                {
                     u64::from(v)
                 } else {
                     set_last_jni_hook_id(None);
@@ -2235,7 +2325,17 @@ where
             let (vm, _, mut vfs) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Short(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if vm.defer_fields_to_handler {
+                    let mut ctx = JniContext::new(
+                        &mut vm.objects,
+                        &vm.package_name,
+                        &mut vm.pending_exception,
+                        vfs.as_deref_mut(),
+                    );
+                    vm.handler.get_static_short_field(&mut ctx, &cls, &field) as i64 as u64
+                } else if let Some(JValue::Short(v)) =
+                    vm.get_static_field(&cls, &field.name).copied()
+                {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2280,7 +2380,16 @@ where
             let (vm, _, mut vfs) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Int(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if vm.defer_fields_to_handler {
+                    let mut ctx = JniContext::new(
+                        &mut vm.objects,
+                        &vm.package_name,
+                        &mut vm.pending_exception,
+                        vfs.as_deref_mut(),
+                    );
+                    vm.handler.get_static_int_field(&mut ctx, &cls, &field) as i64 as u64
+                } else if let Some(JValue::Int(v)) = vm.get_static_field(&cls, &field.name).copied()
+                {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2327,7 +2436,17 @@ where
             let (vm, _, mut vfs) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Long(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if vm.defer_fields_to_handler {
+                    let mut ctx = JniContext::new(
+                        &mut vm.objects,
+                        &vm.package_name,
+                        &mut vm.pending_exception,
+                        vfs.as_deref_mut(),
+                    );
+                    vm.handler.get_static_long_field(&mut ctx, &cls, &field) as u64
+                } else if let Some(JValue::Long(v)) =
+                    vm.get_static_field(&cls, &field.name).copied()
+                {
                     v as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2373,7 +2492,20 @@ where
                 let (vm, _, mut vfs) = get_state(uc.get_data_mut());
                 let cls = vm.resolve_class_name(JObjectRef(x1));
                 if let Some(field) = vm.fields.get(&x2).cloned() {
-                    if let Some(JValue::Float(v)) = vm.get_static_field(&cls, &field.name).copied()
+                    if vm.defer_fields_to_handler {
+                        let mut ctx = JniContext::new(
+                            &mut vm.objects,
+                            &vm.package_name,
+                            &mut vm.pending_exception,
+                            vfs.as_deref_mut(),
+                        );
+                        u64::from(
+                            vm.handler
+                                .get_static_float_field(&mut ctx, &cls, &field)
+                                .to_bits(),
+                        )
+                    } else if let Some(JValue::Float(v)) =
+                        vm.get_static_field(&cls, &field.name).copied()
                     {
                         u64::from(v.to_bits())
                     } else {
@@ -2423,7 +2555,18 @@ where
                 let (vm, _, mut vfs) = get_state(uc.get_data_mut());
                 let cls = vm.resolve_class_name(JObjectRef(x1));
                 if let Some(field) = vm.fields.get(&x2).cloned() {
-                    if let Some(JValue::Double(v)) = vm.get_static_field(&cls, &field.name).copied()
+                    if vm.defer_fields_to_handler {
+                        let mut ctx = JniContext::new(
+                            &mut vm.objects,
+                            &vm.package_name,
+                            &mut vm.pending_exception,
+                            vfs.as_deref_mut(),
+                        );
+                        vm.handler
+                            .get_static_double_field(&mut ctx, &cls, &field)
+                            .to_bits()
+                    } else if let Some(JValue::Double(v)) =
+                        vm.get_static_field(&cls, &field.name).copied()
                     {
                         v.to_bits()
                     } else {
@@ -2491,7 +2634,9 @@ where
             let (vm, _, vfs) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                vm.set_static_field(&cls, &field.name, val);
+                if !vm.defer_fields_to_handler {
+                    vm.set_static_field(&cls, &field.name, val);
+                }
                 if vm.jni_tracer.enabled {
                     let max_len = vm.jni_tracer.max_str_len;
                     let val_s = format_jvalue_summary(&vm.objects, &val, max_len);
@@ -3316,19 +3461,26 @@ fn dispatch_instance_field<B, D, F, H>(
 where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut JniVm, &mut MemoryManager, Option<&mut VirtualFs>),
-    H: FnOnce(&mut dyn JniHandler, &mut JniContext<'_>, JObjectRef, &FieldDesc) -> u64,
+    H: FnOnce(&mut dyn JniHandler, &mut JniContext<'_>, JObjectRef, &FieldDesc, bool) -> u64,
 {
     let (vm, _, vfs) = get_state(uc.get_data_mut());
     let Some(field) = vm.fields.get(&fid_raw).cloned() else {
         return 0;
     };
+    let defer = vm.defer_fields_to_handler;
     let mut ctx = JniContext::new(
         &mut vm.objects,
         &vm.package_name,
         &mut vm.pending_exception,
         vfs,
     );
-    invoke(vm.handler.as_mut(), &mut ctx, JObjectRef(obj_raw), &field)
+    invoke(
+        vm.handler.as_mut(),
+        &mut ctx,
+        JObjectRef(obj_raw),
+        &field,
+        defer,
+    )
 }
 
 /// 将 `DeviceProfile` 自动映射到 `android/os/Build` 与 `android/os/Build$VERSION` 静态字段
